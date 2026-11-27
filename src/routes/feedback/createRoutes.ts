@@ -1,6 +1,9 @@
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { createMiddleware } from "hono/factory";
+import { z } from "zod";
 
+import { getImageUploadConfig } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
 import { jsonBody, operation, optionalSessionSecurity } from "@/routes/openapi/operation";
 import { hasSessionCredentials } from "@/services/auth/betterAuth";
@@ -8,35 +11,69 @@ import { getRequestAuthCredentials } from "@/services/auth/requestCredentials";
 import { parseTrustedFrontendOrigins } from "@/services/auth/rules/frontendOrigins";
 import { resolveAuthUser } from "@/services/auth/session";
 import { inputSchema, sentSchema } from "@/services/feedback/contract/input";
+import { validateUploadImage } from "@/services/ugc/submission/mime";
 import type { AppEnv } from "@/types/app";
+
+const FIELD_BYTES = 8192;
+// Discord's default single-file limit also bounds any future UGC limit override.
+const DISCORD_FILE_BYTES = 20 * 1024 * 1024;
+
+const limitBody = createMiddleware<AppEnv>(async (c, next) => {
+  const mediaType = c.req.header("content-type")?.split(";")[0]?.trim().toLowerCase();
+  if (mediaType !== "application/json" && mediaType !== "multipart/form-data") {
+    throw new ApiError(
+      415,
+      "UNSUPPORTED_MEDIA_TYPE",
+      "Send feedback as JSON or multipart form data.",
+    );
+  }
+  const multipart = mediaType === "multipart/form-data";
+  const uploadConfig = getImageUploadConfig(c.env);
+  const maxFileBytes = Math.min(uploadConfig.maxUploadBytes, DISCORD_FILE_BYTES);
+  return bodyLimit({
+    maxSize: multipart ? maxFileBytes + FIELD_BYTES : FIELD_BYTES,
+    onError: () => {
+      throw multipart
+        ? new ApiError(413, "UPLOAD_SIZE_INVALID", "Upload body size is invalid.", {
+            maxBytes: maxFileBytes,
+          })
+        : new ApiError(413, "BODY_TOO_LARGE", "Feedback request is too large.");
+    },
+  })(c, next);
+});
 
 export function createRoutes() {
   return new Hono<AppEnv<{ requestId: string }>>().post(
     "/",
     operation("submitFeedback", "Feedback", "Post a suggestion to Discord", {
       security: optionalSessionSecurity,
-      requestBody: jsonBody(inputSchema),
+      requestBody: {
+        required: true,
+        content: {
+          ...jsonBody(inputSchema).content,
+          "multipart/form-data": {
+            schema: {
+              type: "object",
+              properties: {
+                ...z.toJSONSchema(inputSchema).properties,
+                file: { type: "string", format: "binary" },
+              },
+              required: ["submissionId", "body"],
+            },
+          },
+        },
+      },
       response: sentSchema,
       errors: [401, 403, 409, 413, 415, 422, 429, 502, 503],
       description:
-        "Use a new UUID per suggestion and reuse it for retries of the same body. With an OEM session, the public UID and nickname appear on the Discord post. A 409 indicates delivery is unconfirmed and the same submission will not start another Discord post during the receipt window.",
+        "Use multipart form data for an optional original image. Reuse the same UUID only for retries of the same suggestion and image. With an OEM session, the public UID and nickname appear on the Discord post. A 409 means delivery is unconfirmed.",
     }),
-    bodyLimit({
-      maxSize: 8192,
-      onError: () => {
-        throw new ApiError(413, "BODY_TOO_LARGE", "Feedback request is too large.");
-      },
-    }),
+    limitBody,
     async (c) => {
       const origin = c.req.header("origin");
       if (origin && !parseTrustedFrontendOrigins(c.env).includes(origin)) {
         throw new ApiError(403, "UNTRUSTED_ORIGIN", "This origin cannot submit feedback.");
       }
-      const contentType = c.req.header("content-type")?.split(";")[0]?.trim().toLowerCase();
-      if (contentType !== "application/json") {
-        throw new ApiError(415, "UNSUPPORTED_MEDIA_TYPE", "Send feedback as JSON.");
-      }
-
       const { OEM_FEEDBACK, OEM_FEEDBACK_RATE_LIMIT } = c.env;
       if (!OEM_FEEDBACK || !OEM_FEEDBACK_RATE_LIMIT) {
         throw new ApiError(503, "FEEDBACK_UNAVAILABLE", "Feedback is temporarily unavailable.");
@@ -47,7 +84,38 @@ export function createRoutes() {
         throw new ApiError(429, "RATE_LIMITED", "Please wait before submitting more feedback.");
       }
 
-      const parsed = inputSchema.safeParse(await c.req.json().catch(() => null));
+      const multipart = c.req
+        .header("content-type")
+        ?.trim()
+        .toLowerCase()
+        .startsWith("multipart/form-data");
+      let input: unknown;
+      let image: File | undefined;
+      if (multipart) {
+        const form = await c.req.formData().catch((error: unknown) => {
+          if (error instanceof TypeError) {
+            throw new ApiError(422, "VALIDATION_ERROR", "Invalid feedback form.");
+          }
+          throw error;
+        });
+        const files = form.getAll("file");
+        if (files.length > 1 || (files.length === 1 && !(files[0] instanceof File))) {
+          throw new ApiError(422, "VALIDATION_ERROR", "Feedback accepts one image file.");
+        }
+        const file = files[0];
+        if (file instanceof File) {
+          const uploadConfig = getImageUploadConfig(c.env);
+          const type = validateUploadImage(file, {
+            ...uploadConfig,
+            maxUploadBytes: Math.min(uploadConfig.maxUploadBytes, DISCORD_FILE_BYTES),
+          });
+          image = type === file.type ? file : new File([file], file.name, { type });
+        }
+        input = { submissionId: form.get("submissionId"), body: form.get("body") };
+      } else {
+        input = await c.req.json().catch(() => null);
+      }
+      const parsed = inputSchema.safeParse(input);
       if (!parsed.success) {
         throw new ApiError(422, "VALIDATION_ERROR", "Invalid suggestion body or submission ID.");
       }
@@ -57,11 +125,22 @@ export function createRoutes() {
         : null;
       const author = user ? { uid: user.publicUid, nickname: user.nickname } : null;
 
-      const response = await OEM_FEEDBACK.fetch("https://feedback.internal/submit", {
+      const payload = JSON.stringify({ ...parsed.data, author });
+      const init: RequestInit = {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ...parsed.data, author }),
-      }).catch(() => null);
+        body: payload,
+      };
+      if (image) {
+        const form = new FormData();
+        form.set("payload", payload);
+        form.set("file", image);
+        init.body = form;
+        delete init.headers;
+      }
+      const response = await OEM_FEEDBACK.fetch("https://feedback.internal/submit", init).catch(
+        () => null,
+      );
       if (!response || response.status === 503) {
         throw new ApiError(503, "FEEDBACK_UNAVAILABLE", "Feedback is temporarily unavailable.");
       }
@@ -71,6 +150,9 @@ export function createRoutes() {
           "FEEDBACK_UNCONFIRMED",
           "Discord has not confirmed the suggestion.",
         );
+      }
+      if (response.status === 413) {
+        throw new ApiError(422, "UPLOAD_SIZE_INVALID", "Upload body size is invalid.");
       }
       if (response.status === 422) {
         throw new ApiError(

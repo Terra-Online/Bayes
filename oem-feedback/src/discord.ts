@@ -8,39 +8,50 @@ export interface DiscordSettings {
 type Delivery =
   | { status: "sent"; threadId: string }
   | { status: "rejected" }
+  | { status: "imageTooLarge" }
   | { status: "unconfirmed" };
 
 export async function postSuggestion(
   settings: DiscordSettings,
   { body, author }: SubmissionInput,
+  image?: File,
 ): Promise<Delivery> {
   const title = body
     .split(/[\r\n]/, 1)[0]!
     .trim()
     .slice(0, 75)
     .replace(/[\uD800-\uDBFF]$/u, "");
+  const payload = JSON.stringify({
+    name: `OEM Suggestion · ${title}`,
+    message: {
+      allowed_mentions: { parse: [] },
+      embeds: [
+        {
+          description: body,
+          author: { name: author ? `${author.nickname} · OEM UID ${author.uid}` : "Guest" },
+        },
+      ],
+      ...(image ? { attachments: [{ id: 0, filename: image.name }] } : {}),
+    },
+  });
+  const headers = new Headers({ authorization: `Bot ${settings.DISCORD_BOT_TOKEN}` });
+  let requestBody: FormData | string = payload;
+  if (image) {
+    const form = new FormData();
+    form.set("payload_json", payload);
+    form.set("files[0]", image);
+    requestBody = form;
+  } else {
+    headers.set("content-type", "application/json");
+  }
   let response: Response;
   try {
     response = await fetch(
       `https://discord.com/api/v10/channels/${settings.DISCORD_FORUM_ID}/threads`,
       {
         method: "POST",
-        headers: {
-          authorization: `Bot ${settings.DISCORD_BOT_TOKEN}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          name: `OEM Suggestion · ${title}`,
-          message: {
-            allowed_mentions: { parse: [] },
-            embeds: [
-              {
-                description: body,
-                author: { name: author ? `${author.nickname} · OEM UID ${author.uid}` : "Guest" },
-              },
-            ],
-          },
-        }),
+        headers,
+        body: requestBody,
         redirect: "manual",
         signal: AbortSignal.timeout(10_000),
       },
@@ -54,7 +65,17 @@ export async function postSuggestion(
 
   if (!response.ok) {
     console.warn("Discord forum request failed", { status: response.status });
-    await response.body?.cancel();
+    if (image && response.status === 400) {
+      const error = (await response.json().catch(() => null)) as { code?: unknown } | null;
+      if (error?.code === 40005) {
+        return { status: "imageTooLarge" };
+      }
+    } else {
+      await response.body?.cancel();
+    }
+    if (image && response.status === 413) {
+      return { status: "imageTooLarge" };
+    }
     // A definitive rejection permits a retry. A timeout or server error can
     // occur after the forum post already exists.
     return {
@@ -65,13 +86,15 @@ export async function postSuggestion(
   const result = (await response.json().catch(() => null)) as {
     id?: unknown;
     parent_id?: unknown;
-    message?: { id?: unknown };
+    message?: { id?: unknown; attachments?: unknown };
   } | null;
   const sent = sentSchema.safeParse({ threadId: result?.id });
+  const attachments = result?.message?.attachments;
   if (
     !sent.success ||
     result?.parent_id !== settings.DISCORD_FORUM_ID ||
-    result?.message?.id !== result.id
+    result?.message?.id !== result.id ||
+    (image && (!Array.isArray(attachments) || !attachments.length))
   ) {
     console.warn("Discord did not confirm the forum post and starter message");
     return { status: "unconfirmed" };

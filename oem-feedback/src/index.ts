@@ -9,13 +9,25 @@ interface Env extends DiscordSettings {
 }
 
 type Receipt = { fingerprint: string; threadId?: string };
+type Attachment = { name: string; type: string; body: ReadableStream<Uint8Array> };
 const RECEIPT_TTL_MS = 24 * 60 * 60 * 1000;
 
 export class Submission extends DurableObject<Env> {
-  async deliver(input: SubmissionInput): Promise<Response> {
+  async deliver(input: SubmissionInput, attachment?: Attachment): Promise<Response> {
+    const bytes = attachment ? await new Response(attachment.body).arrayBuffer() : null;
+    const image =
+      attachment && bytes
+        ? new File([bytes], attachment.name, { type: attachment.type })
+        : undefined;
+    const imageDigest = bytes
+      ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)))
+      : null;
+    const identity = [input.body, input.author?.uid ?? null];
+    // Keep the text-only fingerprint compatible with receipts issued before attachments.
+    const parts = image ? [...identity, image.name, image.type, imageDigest] : identity;
     const digest = await crypto.subtle.digest(
       "SHA-256",
-      new TextEncoder().encode(JSON.stringify([input.body, input.author?.uid ?? null])),
+      new TextEncoder().encode(JSON.stringify(parts)),
     );
     const fingerprint = Array.from(new Uint8Array(digest), (byte) =>
       byte.toString(16).padStart(2, "0"),
@@ -41,10 +53,10 @@ export class Submission extends DurableObject<Env> {
         : new Response(null, { status: 409 });
     }
 
-    const result = await postSuggestion(this.env, input);
-    if (result.status === "rejected") {
+    const result = await postSuggestion(this.env, input, image);
+    if (result.status === "rejected" || result.status === "imageTooLarge") {
       await storage.delete("receipt");
-      return new Response(null, { status: 502 });
+      return new Response(null, { status: result.status === "imageTooLarge" ? 413 : 502 });
     }
     if (result.status === "unconfirmed") {
       return new Response(null, { status: 409 });
@@ -66,10 +78,31 @@ export default {
     if (!env.DISCORD_BOT_TOKEN?.trim()) {
       return new Response(null, { status: 503 });
     }
-    const parsed = submissionSchema.safeParse(await request.json().catch(() => null));
+    let input: unknown;
+    let file: File | undefined;
+    try {
+      if (request.headers.get("content-type")?.startsWith("multipart/form-data")) {
+        const form = await request.formData();
+        const payload = form.get("payload");
+        const image = form.get("file");
+        if (typeof payload !== "string" || !(image instanceof File)) {
+          return new Response(null, { status: 422 });
+        }
+        input = JSON.parse(payload) as unknown;
+        file = image;
+      } else {
+        input = await request.json();
+      }
+    } catch {
+      return new Response(null, { status: 422 });
+    }
+    const parsed = submissionSchema.safeParse(input);
     if (!parsed.success) {
       return new Response(null, { status: 422 });
     }
-    return env.SUBMISSIONS.getByName(parsed.data.submissionId).deliver(parsed.data);
+    return env.SUBMISSIONS.getByName(parsed.data.submissionId).deliver(
+      parsed.data,
+      file && { name: file.name, type: file.type, body: file.stream() },
+    );
   },
 } satisfies ExportedHandler<Env>;

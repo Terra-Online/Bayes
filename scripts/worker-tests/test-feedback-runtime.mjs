@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +19,7 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
   const threadId = "1462378579403735252";
   const sent = [];
   const requests = [];
+  const attachments = [];
   let upstreamStatus = 201;
   const worker = new Miniflare({
     workers: [
@@ -49,9 +50,29 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
         durableObjects: { SUBMISSIONS: { className: "Submission", useSQLite: true } },
         outboundService: async (request) => {
           requests.push({ url: request.url, authorization: request.headers.get("authorization") });
-          sent.push(await request.json());
+          const multipart = request.headers.get("content-type")?.startsWith("multipart/form-data");
+          if (multipart) {
+            const form = await request.formData();
+            const file = form.get("files[0]");
+            assert.ok(file instanceof File);
+            attachments.push({
+              name: file.name,
+              type: file.type,
+              size: file.size,
+              sha256: createHash("sha256")
+                .update(Buffer.from(await file.arrayBuffer()))
+                .digest("hex"),
+            });
+            sent.push(JSON.parse(form.get("payload_json")));
+          } else {
+            sent.push(await request.json());
+          }
           return Response.json(
-            { id: threadId, parent_id: forum, message: { id: threadId } },
+            {
+              id: threadId,
+              parent_id: forum,
+              message: { id: threadId, ...(multipart ? { attachments: [{ id: threadId }] } : {}) },
+            },
             { status: upstreamStatus },
           );
         },
@@ -74,17 +95,25 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
       .bind(new Date(Date.now() + 86400000).toISOString(), now)
       .run();
 
-    const submit = (input, headers = {}) =>
-      worker.dispatchFetch("https://api.opendfieldmap.org/feedback/v1", {
+    const submit = async (input, headers = {}) => {
+      // Node and Miniflare have separate FormData implementations. Encode the
+      // actual HTTP request once so Miniflare receives the browser-style boundary.
+      const request = new Request("https://api.opendfieldmap.org/feedback/v1", {
         method: "POST",
         headers: {
           origin: "https://opendfieldmap.org",
-          "content-type": "application/json",
+          ...(input instanceof FormData ? {} : { "content-type": "application/json" }),
           "cf-connecting-ip": "192.0.2.1",
           ...headers,
         },
-        body: JSON.stringify(input),
+        body: input instanceof FormData ? input : JSON.stringify(input),
       });
+      return worker.dispatchFetch(request.url, {
+        method: request.method,
+        headers: request.headers,
+        body: await request.arrayBuffer(),
+      });
+    };
 
     const body = "**Add a filter**\nDetails @everyone";
     const input = { submissionId: randomUUID(), body };
@@ -129,6 +158,47 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     const retried = await submit(uncertain, separateIp);
     assert.equal(retried.status, 409);
     assert.equal(sent.length, 3);
+
+    const imageId = randomUUID();
+    const makeForm = (file, submissionId = imageId) => {
+      const form = new FormData();
+      form.set("body", "Map error with a screenshot");
+      form.set("submissionId", submissionId);
+      form.set("file", file);
+      return form;
+    };
+    const imageIp = { "cf-connecting-ip": "192.0.2.3" };
+    const bytes = new Uint8Array(15 * 1024 * 1024);
+    bytes.set([137, 80, 78, 71]);
+    bytes[bytes.length - 1] = 63;
+    const image = new File([bytes], "map.png", { type: "image/png" });
+    const imageReply = await submit(makeForm(image), imageIp);
+    assert.equal(imageReply.status, 200, await imageReply.clone().text());
+    assert.deepEqual(attachments[0], {
+      name: "map.png",
+      type: "image/png",
+      size: bytes.length,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+    });
+    assert.deepEqual(sent[3].message.attachments, [{ id: 0, filename: "map.png" }]);
+    assert.equal(sent[3].message.embeds[0].description, "Map error with a screenshot");
+    const imageReplay = await submit(makeForm(image), imageIp);
+    assert.equal(imageReplay.status, 200);
+    const differentImage = new File(["different bytes"], "map.png", { type: "image/png" });
+    const changed = await submit(makeForm(differentImage), imageIp);
+    assert.equal(changed.status, 422);
+    assert.equal(attachments.length, 1);
+
+    const invalidIp = { "cf-connecting-ip": "192.0.2.4" };
+    const invalidType = new File(["unsupported"], "text.txt", { type: "text/plain" });
+    const badMime = await submit(makeForm(invalidType, randomUUID()), invalidIp);
+    assert.equal(badMime.status, 422);
+    assert.equal((await badMime.json()).code, "MIME_NOT_ALLOWED");
+    const oversized = new File([image, "extra bytes"], "map.png", { type: "image/png" });
+    const badSize = await submit(makeForm(oversized, randomUUID()), invalidIp);
+    assert.equal(badSize.status, 422);
+    assert.equal((await badSize.json()).code, "UPLOAD_SIZE_INVALID");
+    assert.equal(attachments.length, 1);
   } finally {
     await worker.dispose();
   }
