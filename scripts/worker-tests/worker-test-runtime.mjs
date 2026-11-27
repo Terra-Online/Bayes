@@ -12,10 +12,14 @@ export const compatibility = {
   compatibilityFlags: ["nodejs_compat"],
 };
 
-export async function bundleFixture(temporary, name) {
+export async function bundleFixture(
+  temporary,
+  name,
+  entryPoint = join(root, `src/test/${name}.worker.ts`),
+) {
   const output = join(temporary, `${name}.mjs`);
   await build({
-    entryPoints: [join(root, `src/test/${name}.worker.ts`)],
+    entryPoints: [entryPoint],
     outfile: output,
     bundle: true,
     format: "esm",

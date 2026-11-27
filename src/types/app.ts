@@ -14,6 +14,8 @@ export interface Bindings {
   OEM_PUBLIC_RATE_LIMIT: RateLimit;
   OEM_AUTH_RATE_LIMIT: RateLimit;
   OEM_BINDING_RATE_LIMIT: RateLimit;
+  OEM_FEEDBACK_RATE_LIMIT?: RateLimit;
+  OEM_FEEDBACK?: Fetcher;
   OEM_MODERATION_Q: Queue<AutoModerationMsg>;
   OEM_TRANSLATION_Q: Queue<TranslationMsg>;
   OEM_WEBHOOK_Q: Queue<WebhookMsg>;

@@ -7,6 +7,7 @@
     "/binding/v1",
     "/doc",
     "/docs",
+    "/feedback/v1",
     "/health/v1",
     "/locator",
     "/me/v1",
