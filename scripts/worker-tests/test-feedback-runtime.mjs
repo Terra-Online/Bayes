@@ -51,18 +51,24 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
         outboundService: async (request) => {
           requests.push({ url: request.url, authorization: request.headers.get("authorization") });
           const multipart = request.headers.get("content-type")?.startsWith("multipart/form-data");
+          const messageAttachments = [];
           if (multipart) {
             const form = await request.formData();
-            const file = form.get("files[0]");
-            assert.ok(file instanceof File);
-            attachments.push({
-              name: file.name,
-              type: file.type,
-              size: file.size,
-              sha256: createHash("sha256")
-                .update(Buffer.from(await file.arrayBuffer()))
-                .digest("hex"),
-            });
+            const files = [...form.keys()].filter((key) => key.startsWith("files["));
+            for (const [index, key] of files.entries()) {
+              assert.equal(key, `files[${index}]`);
+              const file = form.get(key);
+              assert.ok(file instanceof File);
+              attachments.push({
+                name: file.name,
+                type: file.type,
+                size: file.size,
+                sha256: createHash("sha256")
+                  .update(Buffer.from(await file.arrayBuffer()))
+                  .digest("hex"),
+              });
+              messageAttachments.push({ id: String(BigInt(threadId) + BigInt(index)) });
+            }
             sent.push(JSON.parse(form.get("payload_json")));
           } else {
             sent.push(await request.json());
@@ -71,7 +77,7 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
             {
               id: threadId,
               parent_id: forum,
-              message: { id: threadId, ...(multipart ? { attachments: [{ id: threadId }] } : {}) },
+              message: { id: threadId, ...(multipart ? { attachments: messageAttachments } : {}) },
             },
             { status: upstreamStatus },
           );
@@ -160,11 +166,13 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     assert.equal(sent.length, 3);
 
     const imageId = randomUUID();
-    const makeForm = (file, submissionId = imageId) => {
+    const makeForm = (files, submissionId = imageId) => {
       const form = new FormData();
       form.set("body", "Map error with a screenshot");
       form.set("submissionId", submissionId);
-      form.set("file", file);
+      for (const file of files) {
+        form.append("file", file);
+      }
       return form;
     };
     const imageIp = { "cf-connecting-ip": "192.0.2.3" };
@@ -172,7 +180,11 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     bytes.set([137, 80, 78, 71]);
     bytes[bytes.length - 1] = 63;
     const image = new File([bytes], "map.png", { type: "image/png" });
-    const imageReply = await submit(makeForm(image), imageIp);
+    const secondBytes = new Uint8Array(9 * 1024 * 1024);
+    secondBytes.set([137, 80, 78, 71]);
+    secondBytes[secondBytes.length - 1] = 127;
+    const second = new File([secondBytes], "detail.png", { type: "image/png" });
+    const imageReply = await submit(makeForm([image, second]), imageIp);
     assert.equal(imageReply.status, 200, await imageReply.clone().text());
     assert.deepEqual(attachments[0], {
       name: "map.png",
@@ -180,25 +192,42 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
       size: bytes.length,
       sha256: createHash("sha256").update(bytes).digest("hex"),
     });
-    assert.deepEqual(sent[3].message.attachments, [{ id: 0, filename: "map.png" }]);
+    assert.deepEqual(attachments[1], {
+      name: "detail.png",
+      type: "image/png",
+      size: secondBytes.length,
+      sha256: createHash("sha256").update(secondBytes).digest("hex"),
+    });
+    assert.deepEqual(sent[3].message.attachments, [
+      { id: 0, filename: "map.png" },
+      { id: 1, filename: "detail.png" },
+    ]);
     assert.equal(sent[3].message.embeds[0].description, "Map error with a screenshot");
-    const imageReplay = await submit(makeForm(image), imageIp);
+    const imageReplay = await submit(makeForm([image, second]), imageIp);
     assert.equal(imageReplay.status, 200);
-    const differentImage = new File(["different bytes"], "map.png", { type: "image/png" });
-    const changed = await submit(makeForm(differentImage), imageIp);
+    const changed = await submit(makeForm([second, image]), imageIp);
     assert.equal(changed.status, 422);
-    assert.equal(attachments.length, 1);
+    assert.equal(attachments.length, 2);
 
     const invalidIp = { "cf-connecting-ip": "192.0.2.4" };
     const invalidType = new File(["unsupported"], "text.txt", { type: "text/plain" });
-    const badMime = await submit(makeForm(invalidType, randomUUID()), invalidIp);
+    const badMime = await submit(makeForm([invalidType], randomUUID()), invalidIp);
     assert.equal(badMime.status, 422);
     assert.equal((await badMime.json()).code, "MIME_NOT_ALLOWED");
     const oversized = new File([image, "extra bytes"], "map.png", { type: "image/png" });
-    const badSize = await submit(makeForm(oversized, randomUUID()), invalidIp);
+    const badSize = await submit(makeForm([oversized], randomUUID()), invalidIp);
     assert.equal(badSize.status, 422);
     assert.equal((await badSize.json()).code, "UPLOAD_SIZE_INVALID");
-    assert.equal(attachments.length, 1);
+    const small = new File(["extra image"], "extra.png", { type: "image/png" });
+    const badCount = await submit(makeForm(Array(11).fill(small), randomUUID()), invalidIp);
+    assert.equal(badCount.status, 422);
+    assert.equal((await badCount.json()).code, "FEEDBACK_ATTACHMENT_COUNT");
+    const tooLarge = await submit(makeForm([image, second, small], randomUUID()), {
+      "cf-connecting-ip": "192.0.2.5",
+    });
+    assert.equal(tooLarge.status, 422);
+    assert.equal((await tooLarge.json()).code, "FEEDBACK_ATTACHMENT_TOTAL");
+    assert.equal(attachments.length, 2);
   } finally {
     await worker.dispose();
   }

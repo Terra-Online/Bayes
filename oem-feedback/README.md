@@ -2,22 +2,23 @@
 
 Atlos submits to `POST /feedback/v1` on the OEM API. Bayes validates the input,
 rate limits requests, and reads the OEM public UID and nickname from the current
-session when present. It passes the Markdown, optional author, and up to one image
-through the `OEM_FEEDBACK` service binding. Send JSON for text-only submissions or
-multipart form data with a `file` field for an attachment. The image follows the
-UGC MIME and byte limits, capped at Discord's default 20 MiB attachment limit.
+session when present. It passes the Markdown, optional author, and images through
+the `OEM_FEEDBACK` service binding. Send JSON for text-only submissions or
+multipart form data with one `file` field per image. Each image follows the UGC
+MIME and byte limits, capped at Discord's default 20 MiB attachment limit. A
+suggestion allows up to 10 images and 24 MiB of image data in total.
 The delivery Worker has no public route.
 
 The Worker uses the same Discord bot identity as Dovetail (`柔軟山`) and opens
 one post per suggestion in the `#suggestions` forum. The title is derived from
 the first line. The starter message contains the original Markdown and displays
-the OEM public UID and nickname or a guest label. An attachment is forwarded
+the OEM public UID and nickname or a guest label. Attachments are forwarded
 byte-for-byte in the same request and stored by Discord. Bayes and the delivery
-Worker do not store the original in R2 or in a database. Mentions are disabled.
+Worker do not store the originals in R2 or in a database. Mentions are disabled.
 
 Submission receipts expire after 24 hours. Each receipt stores a fingerprint and,
-when confirmed, the Discord thread ID. The fingerprint includes the attachment
-when present. A definitive Discord rejection allows a
+when confirmed, the Discord thread ID. The fingerprint includes the ordered
+attachments when present. A definitive Discord rejection allows a
 retry. An ambiguous result keeps the receipt so resubmitting the same ID cannot
 create another post during that window.
 

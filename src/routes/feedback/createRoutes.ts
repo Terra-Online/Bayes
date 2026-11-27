@@ -10,7 +10,12 @@ import { hasSessionCredentials } from "@/services/auth/betterAuth";
 import { getRequestAuthCredentials } from "@/services/auth/requestCredentials";
 import { parseTrustedFrontendOrigins } from "@/services/auth/rules/frontendOrigins";
 import { resolveAuthUser } from "@/services/auth/session";
-import { inputSchema, sentSchema } from "@/services/feedback/contract/input";
+import {
+  inputSchema,
+  MAX_ATTACHMENTS,
+  MAX_ATTACHMENT_BYTES,
+  sentSchema,
+} from "@/services/feedback/contract/input";
 import { validateUploadImage } from "@/services/ugc/submission/mime";
 import type { AppEnv } from "@/types/app";
 
@@ -28,14 +33,12 @@ const limitBody = createMiddleware<AppEnv>(async (c, next) => {
     );
   }
   const multipart = mediaType === "multipart/form-data";
-  const uploadConfig = getImageUploadConfig(c.env);
-  const maxFileBytes = Math.min(uploadConfig.maxUploadBytes, DISCORD_FILE_BYTES);
   return bodyLimit({
-    maxSize: multipart ? maxFileBytes + FIELD_BYTES : FIELD_BYTES,
+    maxSize: multipart ? MAX_ATTACHMENT_BYTES + FIELD_BYTES : FIELD_BYTES,
     onError: () => {
       throw multipart
-        ? new ApiError(413, "UPLOAD_SIZE_INVALID", "Upload body size is invalid.", {
-            maxBytes: maxFileBytes,
+        ? new ApiError(413, "FEEDBACK_ATTACHMENT_TOTAL", "Feedback attachments are too large.", {
+            maxBytes: MAX_ATTACHMENT_BYTES,
           })
         : new ApiError(413, "BODY_TOO_LARGE", "Feedback request is too large.");
     },
@@ -56,7 +59,11 @@ export function createRoutes() {
               type: "object",
               properties: {
                 ...z.toJSONSchema(inputSchema).properties,
-                file: { type: "string", format: "binary" },
+                file: {
+                  type: "array",
+                  maxItems: MAX_ATTACHMENTS,
+                  items: { type: "string", format: "binary" },
+                },
               },
               required: ["submissionId", "body"],
             },
@@ -66,7 +73,7 @@ export function createRoutes() {
       response: sentSchema,
       errors: [401, 403, 409, 413, 415, 422, 429, 502, 503],
       description:
-        "Use multipart form data for an optional original image. Reuse the same UUID only for retries of the same suggestion and image. With an OEM session, the public UID and nickname appear on the Discord post. A 409 means delivery is unconfirmed.",
+        "Use multipart form data with one file field per image. Reuse the same UUID only for retries of the same suggestion and ordered images. With an OEM session, the public UID and nickname appear on the Discord post. A 409 means delivery is unconfirmed.",
     }),
     limitBody,
     async (c) => {
@@ -90,7 +97,7 @@ export function createRoutes() {
         .toLowerCase()
         .startsWith("multipart/form-data");
       let input: unknown;
-      let image: File | undefined;
+      let images: File[] = [];
       if (multipart) {
         const form = await c.req.formData().catch((error: unknown) => {
           if (error instanceof TypeError) {
@@ -99,17 +106,33 @@ export function createRoutes() {
           throw error;
         });
         const files = form.getAll("file");
-        if (files.length > 1 || (files.length === 1 && !(files[0] instanceof File))) {
-          throw new ApiError(422, "VALIDATION_ERROR", "Feedback accepts one image file.");
+        if (files.length > MAX_ATTACHMENTS) {
+          throw new ApiError(422, "FEEDBACK_ATTACHMENT_COUNT", "Too many feedback attachments.", {
+            maxFiles: MAX_ATTACHMENTS,
+          });
         }
-        const file = files[0];
-        if (file instanceof File) {
-          const uploadConfig = getImageUploadConfig(c.env);
+        const uploadConfig = getImageUploadConfig(c.env);
+        let totalBytes = 0;
+        images = files.map((file) => {
+          if (!(file instanceof File)) {
+            throw new ApiError(422, "VALIDATION_ERROR", "Invalid feedback attachment.");
+          }
           const type = validateUploadImage(file, {
             ...uploadConfig,
             maxUploadBytes: Math.min(uploadConfig.maxUploadBytes, DISCORD_FILE_BYTES),
           });
-          image = type === file.type ? file : new File([file], file.name, { type });
+          totalBytes += file.size;
+          return type === file.type ? file : new File([file], file.name, { type });
+        });
+        if (totalBytes > MAX_ATTACHMENT_BYTES) {
+          throw new ApiError(
+            422,
+            "FEEDBACK_ATTACHMENT_TOTAL",
+            "Feedback attachments are too large.",
+            {
+              maxBytes: MAX_ATTACHMENT_BYTES,
+            },
+          );
         }
         input = { submissionId: form.get("submissionId"), body: form.get("body") };
       } else {
@@ -131,10 +154,12 @@ export function createRoutes() {
         headers: { "content-type": "application/json" },
         body: payload,
       };
-      if (image) {
+      if (images.length) {
         const form = new FormData();
         form.set("payload", payload);
-        form.set("file", image);
+        for (const image of images) {
+          form.append("file", image);
+        }
         init.body = form;
         delete init.headers;
       }

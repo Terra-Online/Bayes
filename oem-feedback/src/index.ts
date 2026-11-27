@@ -13,18 +13,22 @@ type Attachment = { name: string; type: string; body: ReadableStream<Uint8Array>
 const RECEIPT_TTL_MS = 24 * 60 * 60 * 1000;
 
 export class Submission extends DurableObject<Env> {
-  async deliver(input: SubmissionInput, attachment?: Attachment): Promise<Response> {
-    const bytes = attachment ? await new Response(attachment.body).arrayBuffer() : null;
-    const image =
-      attachment && bytes
-        ? new File([bytes], attachment.name, { type: attachment.type })
-        : undefined;
-    const imageDigest = bytes
-      ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)))
-      : null;
-    const identity = [input.body, input.author?.uid ?? null];
-    // Keep the text-only fingerprint compatible with receipts issued before attachments.
-    const parts = image ? [...identity, image.name, image.type, imageDigest] : identity;
+  async deliver(input: SubmissionInput, attachments: Attachment[]): Promise<Response> {
+    const images: File[] = [];
+    const fingerprints: [string, string, number[]][] = [];
+    for (const { body, name, type } of attachments) {
+      const bytes = await new Response(body).arrayBuffer();
+      const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+      images.push(new File([bytes], name, { type }));
+      fingerprints.push([name, type, digest]);
+    }
+    const parts: unknown[] = [input.body, input.author?.uid ?? null];
+    // Keep both the text and single-attachment receipts compatible with the previous format.
+    if (fingerprints.length === 1) {
+      parts.push(...fingerprints[0]!);
+    } else if (fingerprints.length) {
+      parts.push(fingerprints);
+    }
     const digest = await crypto.subtle.digest(
       "SHA-256",
       new TextEncoder().encode(JSON.stringify(parts)),
@@ -53,7 +57,7 @@ export class Submission extends DurableObject<Env> {
         : new Response(null, { status: 409 });
     }
 
-    const result = await postSuggestion(this.env, input, image);
+    const result = await postSuggestion(this.env, input, images);
     if (result.status === "rejected" || result.status === "imageTooLarge") {
       await storage.delete("receipt");
       return new Response(null, { status: result.status === "imageTooLarge" ? 413 : 502 });
@@ -79,17 +83,21 @@ export default {
       return new Response(null, { status: 503 });
     }
     let input: unknown;
-    let file: File | undefined;
+    let files: File[] = [];
     try {
       if (request.headers.get("content-type")?.startsWith("multipart/form-data")) {
         const form = await request.formData();
         const payload = form.get("payload");
-        const image = form.get("file");
-        if (typeof payload !== "string" || !(image instanceof File)) {
+        const images = form.getAll("file");
+        if (
+          typeof payload !== "string" ||
+          !images.length ||
+          !images.every((image) => image instanceof File)
+        ) {
           return new Response(null, { status: 422 });
         }
         input = JSON.parse(payload) as unknown;
-        file = image;
+        files = images;
       } else {
         input = await request.json();
       }
@@ -102,7 +110,7 @@ export default {
     }
     return env.SUBMISSIONS.getByName(parsed.data.submissionId).deliver(
       parsed.data,
-      file && { name: file.name, type: file.type, body: file.stream() },
+      files.map((file) => ({ name: file.name, type: file.type, body: file.stream() })),
     );
   },
 } satisfies ExportedHandler<Env>;

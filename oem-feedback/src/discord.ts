@@ -14,7 +14,7 @@ type Delivery =
 export async function postSuggestion(
   settings: DiscordSettings,
   { body, author }: SubmissionInput,
-  image?: File,
+  images: File[],
 ): Promise<Delivery> {
   const title = body
     .split(/[\r\n]/, 1)[0]!
@@ -31,15 +31,17 @@ export async function postSuggestion(
           author: { name: author ? `${author.nickname} · OEM UID ${author.uid}` : "Guest" },
         },
       ],
-      ...(image ? { attachments: [{ id: 0, filename: image.name }] } : {}),
+      ...(images.length
+        ? { attachments: images.map((image, id) => ({ id, filename: image.name })) }
+        : {}),
     },
   });
   const headers = new Headers({ authorization: `Bot ${settings.DISCORD_BOT_TOKEN}` });
   let requestBody: FormData | string = payload;
-  if (image) {
+  if (images.length) {
     const form = new FormData();
     form.set("payload_json", payload);
-    form.set("files[0]", image);
+    images.forEach((image, id) => form.set(`files[${id}]`, image));
     requestBody = form;
   } else {
     headers.set("content-type", "application/json");
@@ -53,7 +55,7 @@ export async function postSuggestion(
         headers,
         body: requestBody,
         redirect: "manual",
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(images.length ? 30_000 : 10_000),
       },
     );
   } catch (error) {
@@ -65,7 +67,7 @@ export async function postSuggestion(
 
   if (!response.ok) {
     console.warn("Discord forum request failed", { status: response.status });
-    if (image && response.status === 400) {
+    if (images.length && response.status === 400) {
       const error = (await response.json().catch(() => null)) as { code?: unknown } | null;
       if (error?.code === 40005) {
         return { status: "imageTooLarge" };
@@ -73,7 +75,7 @@ export async function postSuggestion(
     } else {
       await response.body?.cancel();
     }
-    if (image && response.status === 413) {
+    if (images.length && response.status === 413) {
       return { status: "imageTooLarge" };
     }
     // A definitive rejection permits a retry. A timeout or server error can
@@ -94,7 +96,7 @@ export async function postSuggestion(
     !sent.success ||
     result?.parent_id !== settings.DISCORD_FORUM_ID ||
     result?.message?.id !== result.id ||
-    (image && (!Array.isArray(attachments) || !attachments.length))
+    (images.length && (!Array.isArray(attachments) || attachments.length !== images.length))
   ) {
     console.warn("Discord did not confirm the forum post and starter message");
     return { status: "unconfirmed" };
