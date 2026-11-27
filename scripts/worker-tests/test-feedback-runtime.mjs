@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { makeSignature } from "better-auth/crypto";
+
 import { migrateNativeDatabase } from "./native-test-database.mjs";
 import { bundleFixture, Miniflare, root } from "./worker-test-runtime.mjs";
 
@@ -17,6 +19,7 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
   ]);
   const forum = "1462378579403735251";
   const threadId = "1462378579403735252";
+  const authSecret = "local-feedback-test-secret-at-least-32-characters";
   const sent = [];
   const requests = [];
   const attachments = [];
@@ -29,7 +32,7 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
         d1Databases: { DB: "feedback-test-db" },
         bindings: {
           BETTER_AUTH_URL: "https://api.opendfieldmap.org",
-          BETTER_AUTH_SECRET: "local-feedback-test-secret-at-least-32-characters",
+          BETTER_AUTH_SECRET: authSecret,
           GOOGLE_CLIENT_ID: "test-google",
           GOOGLE_CLIENT_SECRET: "test-google-secret",
           GITHUB_CLIENT_ID: "test-github",
@@ -228,6 +231,25 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     assert.equal(tooLarge.status, 422);
     assert.equal((await tooLarge.json()).code, "FEEDBACK_ATTACHMENT_TOTAL");
     assert.equal(attachments.length, 2);
+
+    const signature = await makeSignature("feedback-token", authSecret);
+    const browser = {
+      "cf-connecting-ip": "192.0.2.6",
+      cookie: `__Secure-oem-chips.session_token=${encodeURIComponent(`feedback-token.${signature}`)}`,
+    };
+    const validCookie = await submit({ submissionId: randomUUID(), body: "Signed in" }, browser);
+    assert.equal(validCookie.status, 200, await validCookie.clone().text());
+    assert.equal(sent.at(-1).message.embeds[0].author.name, "OEMTester · OEM UID 100001AA");
+    await db
+      .prepare("UPDATE auth_sessions SET expiresAt = ?1 WHERE id = 'feedback-session'")
+      .bind(new Date(Date.now() - 60_000).toISOString())
+      .run();
+    const expiredCookie = await submit(
+      { submissionId: randomUUID(), body: "Session expired" },
+      browser,
+    );
+    assert.equal(expiredCookie.status, 200, await expiredCookie.clone().text());
+    assert.equal(sent.at(-1).message.embeds[0].author.name, "Guest");
   } finally {
     await worker.dispose();
   }

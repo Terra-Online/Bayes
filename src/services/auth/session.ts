@@ -65,13 +65,14 @@ export async function resolveAuthIdentity(
 export async function resolveAuthUser(
   env: Bindings,
   credentials: AuthCredentials,
+  { freshSession = false }: { freshSession?: boolean } = {},
 ): Promise<AuthUser> {
   const lookup = beginAuthLookup(env, credentials);
-  const user = readCached(lookup, lookup.cache.users);
+  const user = freshSession ? undefined : readCached(lookup, lookup.cache.users);
   if (user) {
     return user;
   }
-  const identity = await resolveIdentity(credentials, lookup);
+  const identity = await resolveIdentity(credentials, lookup, freshSession);
   return loadAuthUser(identity, lookup);
 }
 
@@ -217,9 +218,10 @@ function identityFromAuthUser(user: AuthUser): AuthIdentity {
 async function resolveIdentity(
   credentials: AuthCredentials,
   lookup: AuthLookup,
+  freshSession = false,
 ): Promise<AuthIdentity> {
   const { env } = lookup;
-  const cached = readCached(lookup, lookup.cache.identities);
+  const cached = freshSession ? undefined : readCached(lookup, lookup.cache.identities);
   if (cached) {
     return cached;
   }

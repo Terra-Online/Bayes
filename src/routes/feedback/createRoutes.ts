@@ -71,9 +71,9 @@ export function createRoutes() {
         },
       },
       response: sentSchema,
-      errors: [401, 403, 409, 413, 415, 422, 429, 502, 503],
+      errors: [403, 409, 413, 415, 422, 429, 502, 503],
       description:
-        "Use multipart form data with one file field per image. Reuse the same UUID only for retries of the same suggestion and ordered images. With an OEM session, the public UID and nickname appear on the Discord post. A 409 means delivery is unconfirmed.",
+        "Use multipart form data with one file field per image. Reuse the same UUID only for retries of the same suggestion and ordered images. A valid OEM session adds the public UID and nickname. Missing, expired or invalid sessions submit as a guest. A 409 means delivery is unconfirmed.",
     }),
     limitBody,
     async (c) => {
@@ -144,7 +144,18 @@ export function createRoutes() {
       }
       const credentials = getRequestAuthCredentials(c.req.raw);
       const user = hasSessionCredentials(c.env, credentials)
-        ? await resolveAuthUser(c.env, credentials)
+        ? await resolveAuthUser(c.env, credentials, { freshSession: true }).catch(
+            (error: unknown) => {
+              if (
+                error instanceof ApiError &&
+                error.status === 401 &&
+                (error.code === "SESSION_REQUIRED" || error.code === "TOKEN_EXPIRED")
+              ) {
+                return null;
+              }
+              throw error;
+            },
+          )
         : null;
       const author = user ? { uid: user.publicUid, nickname: user.nickname } : null;
 

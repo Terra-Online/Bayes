@@ -1,8 +1,9 @@
 # OEM feedback
 
 Atlos submits to `POST /feedback/v1` on the OEM API. Bayes validates the input,
-rate limits requests, and reads the OEM public UID and nickname from the current
-session when present. It passes the Markdown, optional author, and images through
+rate limits requests, and reads the OEM public UID and nickname from a valid
+session. Missing, expired, or invalid sessions submit as a guest. It passes the
+Markdown, optional author, and images through
 the `OEM_FEEDBACK` service binding. Send JSON for text-only submissions or
 multipart form data with one `file` field per image. Each image follows the UGC
 MIME and byte limits, capped at Discord's default 20 MiB attachment limit. A
