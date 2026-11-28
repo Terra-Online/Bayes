@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import type { SerializedNotificationItem } from "@/repositories/notifications";
+import { replyNotificationSchema } from "@/services/feedback/contract/reply";
 
 export const listQuerySchema = z.object({
   cursor: z.string().max(512).optional(),
@@ -30,10 +31,12 @@ export const notificationItemSchema: z.ZodType<SerializedNotificationItem> = z
       "system.remove_request.resolved",
       "community.comment.reply",
       "community.comment.vote",
+      "community.feedback.reply",
     ]),
     payload: z.object({
       kind: z.enum(["image", "comment"]).optional(),
       messageCount: z.number().optional(),
+      feedbackReply: replyNotificationSchema.optional(),
     }),
     target: z.object({
       submissionId: z.string().nullable(),

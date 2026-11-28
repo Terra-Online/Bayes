@@ -24,6 +24,26 @@ attachments when present. A definitive Discord rejection allows a
 retry. An ambiguous result keeps the receipt so resubmitting the same ID cannot
 create another post during that window.
 
+## Discord replies
+
+Dovetail listens for replies by members who can manage messages in a
+suggestion thread opened by the bot. It signs the JSON request to
+`POST /feedback/v1/discord-replies` with HMAC-SHA256 and retains pending
+deliveries in its local bridge database. Bayes looks up the original OEM
+recipient in D1 and deduplicates the notification by Discord message ID. Replies
+appear in Interactions with the Discord author's name, text, and a link to the
+reply. An attachment-only reply appears with its Discord link.
+
+D1 migration `0041_feedback_threads.sql` adds the routing table. Publish Bayes
+with the migration before enabling the relay, and publish an Atlos build that
+recognizes `community.feedback.reply` before Dovetail starts delivering that type.
+Configure `OEM_FEEDBACK_BRIDGE_SECRET` as a separate shared secret of at least 32
+characters on Bayes and Dovetail. Set Dovetail's `DOVETAIL_FEEDBACK_URL` to the
+full HTTPS callback URL. The Bot token stays on the Discord-facing services.
+
+New signed-in submissions are registered when Discord confirms their posts.
+Guest submissions and posts created before the routing table have no recipient.
+
 ## Release
 
 Deploy the feedback Worker in the same Cloudflare account as Bayes before

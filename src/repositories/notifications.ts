@@ -1,5 +1,9 @@
 import { nanoid } from "nanoid";
 
+import {
+  replyNotificationSchema,
+  type ReplyNotification,
+} from "@/services/feedback/contract/reply";
 import type { AuthUser } from "@/types/app";
 
 import type { SubmissionKind, SubmissionVoteValue, ViewerVoteValue } from "./submission/types";
@@ -11,7 +15,8 @@ export type NotificationType =
   | "system.submission.needs_review"
   | "system.remove_request.resolved"
   | "community.comment.reply"
-  | "community.comment.vote";
+  | "community.comment.vote"
+  | "community.feedback.reply";
 
 export interface NotificationTarget {
   submissionId: string | null;
@@ -144,7 +149,8 @@ function normalizeNotificationType(raw: unknown): NotificationType {
     value === "system.submission.needs_review" ||
     value === "system.remove_request.resolved" ||
     value === "community.comment.reply" ||
-    value === "community.comment.vote"
+    value === "community.comment.vote" ||
+    value === "community.feedback.reply"
   ) {
     return value;
   }
@@ -208,6 +214,29 @@ export function notificationsFromResult(
 
 function serializePayload(payload: Record<string, unknown>): string {
   return JSON.stringify(payload);
+}
+
+export async function createFeedbackReplyNotification(
+  db: D1Database,
+  recipientUserId: string,
+  reply: ReplyNotification,
+): Promise<NotificationRecord | null> {
+  const row = await db
+    .prepare(
+      `INSERT INTO notifications (id, recipient_user_id, category, type, payload_json, dedupe_key, created_at)
+       VALUES (?1, ?2, 'community', 'community.feedback.reply', ?3, ?4, ?5)
+       ON CONFLICT(dedupe_key) DO NOTHING
+       RETURNING ${NOTIFICATION_SELECT_COLUMNS}`,
+    )
+    .bind(
+      nanoid(),
+      recipientUserId,
+      serializePayload({ feedbackReply: reply }),
+      `feedback:discord:${reply.messageId}`,
+      new Date().toISOString(),
+    )
+    .first<Record<string, unknown>>();
+  return row ? mapNotification(row) : null;
 }
 
 function expiresAt(createdAt: string, windowMs = DEFAULT_AGGREGATION_WINDOW_MS): string {
@@ -569,6 +598,10 @@ function minimalPayload(
   type: NotificationType,
   payload: Record<string, unknown>,
 ): Record<string, unknown> {
+  if (type === "community.feedback.reply") {
+    const reply = replyNotificationSchema.safeParse(payload.feedbackReply);
+    return reply.success ? { feedbackReply: reply.data } : {};
+  }
   if (type.startsWith("system.")) {
     return { kind: payload.kind === "comment" ? "comment" : "image" };
   }

@@ -5,6 +5,7 @@ import { z } from "zod";
 
 import { getImageUploadConfig } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
+import { recordFeedbackThread } from "@/repositories/feedback";
 import { jsonBody, operation, optionalSessionSecurity } from "@/routes/openapi/operation";
 import { hasSessionCredentials } from "@/services/auth/betterAuth";
 import { getRequestAuthCredentials } from "@/services/auth/requestCredentials";
@@ -206,6 +207,14 @@ export function createRoutes() {
           409,
           "FEEDBACK_UNCONFIRMED",
           "Discord has not confirmed the suggestion.",
+        );
+      }
+      if (user) {
+        await recordFeedbackThread(
+          c.env.DB,
+          sent.data.threadId,
+          parsed.data.submissionId,
+          user.uid,
         );
       }
       c.header("Cache-Control", "private, no-store");

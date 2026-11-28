@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { makeSignature } from "better-auth/crypto";
 
 import { migrateNativeDatabase } from "./native-test-database.mjs";
-import { bundleFixture, Miniflare, root } from "./worker-test-runtime.mjs";
+import { bundleFixture, Miniflare, root, within } from "./worker-test-runtime.mjs";
 
 test("Bayes and the delivery Worker submit forum posts through their service binding", async (t) => {
   const temporary = await mkdtemp(join(tmpdir(), "bayes-feedback-"));
@@ -20,10 +20,12 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
   const forum = "1462378579403735251";
   const threadId = "1462378579403735252";
   const authSecret = "local-feedback-test-secret-at-least-32-characters";
+  const relaySecret = "test-feedback-relay-secret-at-least-32-characters";
   const sent = [];
   const requests = [];
   const attachments = [];
   let upstreamStatus = 201;
+  let socket;
   const worker = new Miniflare({
     workers: [
       {
@@ -39,8 +41,13 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
           GITHUB_CLIENT_SECRET: "test-github-secret",
           DISCORD_CLIENT_ID: "test-discord",
           DISCORD_CLIENT_SECRET: "test-discord-secret",
+          OEM_FEEDBACK_BRIDGE_SECRET: relaySecret,
+        },
+        durableObjects: {
+          OEM_NOTIFICATION_DO: { className: "OEMNotificationDO", useSQLite: true },
         },
         ratelimits: {
+          OEM_AUTH_RATE_LIMIT: { namespace_id: "102", simple: { limit: 120, period: 60 } },
           OEM_FEEDBACK_RATE_LIMIT: { namespace_id: "104", simple: { limit: 3, period: 60 } },
         },
         serviceBindings: { OEM_FEEDBACK: "oem-feedback" },
@@ -76,11 +83,15 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
           } else {
             sent.push(await request.json());
           }
+          const postedThreadId = String(BigInt(threadId) + BigInt(sent.length - 1));
           return Response.json(
             {
-              id: threadId,
+              id: postedThreadId,
               parent_id: forum,
-              message: { id: threadId, ...(multipart ? { attachments: messageAttachments } : {}) },
+              message: {
+                id: postedThreadId,
+                ...(multipart ? { attachments: messageAttachments } : {}),
+              },
             },
             { status: upstreamStatus },
           );
@@ -149,6 +160,7 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
 
     const guest = await submit({ submissionId: randomUUID(), body: "Guest suggestion" });
     assert.equal(guest.status, 200);
+    const { threadId: guestThread } = await guest.json();
     assert.equal(sent[1].message.embeds[0].author.name, "Guest");
     const throttled = await submit({ submissionId: randomUUID(), body: "Rate limited" });
     assert.equal(throttled.status, 429);
@@ -213,6 +225,111 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     assert.equal(changed.status, 422);
     assert.equal(attachments.length, 2);
 
+    const event = {
+      guildId: "1338365284448206899",
+      forumId: forum,
+      threadId,
+      messageId: "1470000000000000001",
+      authorName: "工单组",
+      body: "收到\n已修复。",
+    };
+    const signedReply = (payload, { tampered = false, secondsAgo = 0 } = {}) => {
+      const body = JSON.stringify(payload);
+      const timestamp = String(Math.floor(Date.now() / 1000) - secondsAgo);
+      const signature = createHmac("sha256", relaySecret)
+        .update(`${timestamp}.${body}`)
+        .digest("hex");
+      return worker.dispatchFetch("https://api.opendfieldmap.org/feedback/v1/discord-replies", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-oem-feedback-timestamp": timestamp,
+          "x-oem-feedback-signature": signature,
+        },
+        body: tampered ? body.replace("已修复", "未修复") : body,
+      });
+    };
+    assert.equal((await signedReply(event, { tampered: true })).status, 401);
+    assert.equal((await signedReply(event, { secondsAgo: 600 })).status, 401);
+    assert.equal((await signedReply({ ...event, forumId: "1470000000000000000" })).status, 422);
+    assert.equal((await signedReply({ ...event, recipientUserId: "spoofed" })).status, 422);
+
+    const socketUrl = new URL("/notify/v1/live?access_token=feedback-token", await worker.ready);
+    socketUrl.protocol = "ws:";
+    socket = new WebSocket(socketUrl);
+    const liveMessages = [];
+    let resolveReady;
+    let resolveReply;
+    const ready = new Promise((resolve) => {
+      resolveReady = resolve;
+    });
+    const liveReply = new Promise((resolve) => {
+      resolveReply = resolve;
+    });
+    socket.addEventListener("message", ({ data }) => {
+      const payload = JSON.parse(data);
+      if (payload.event === "notification.ready") {
+        resolveReady();
+      }
+      if (payload.notification?.type === "community.feedback.reply") {
+        liveMessages.push(payload);
+        resolveReply(payload);
+      }
+    });
+    await within(ready);
+    const recorded = await signedReply(event);
+    assert.equal(recorded.status, 200, await recorded.clone().text());
+    assert.deepEqual(await recorded.json(), { status: "recorded" });
+    assert.deepEqual(await (await signedReply(event)).json(), { status: "duplicate" });
+    assert.deepEqual(
+      await (
+        await signedReply({ ...event, threadId: guestThread, messageId: "1470000000000000002" })
+      ).json(),
+      { status: "untracked" },
+    );
+    const inbox = await worker.dispatchFetch(
+      "https://api.opendfieldmap.org/notify/v1/community/messages",
+      {
+        headers: signedIn,
+      },
+    );
+    assert.equal(inbox.status, 200, await inbox.clone().text());
+    const messages = await inbox.json();
+    assert.equal(messages.items.length, 1);
+    assert.equal(messages.unread.community, 1);
+    assert.equal(messages.items[0].type, "community.feedback.reply");
+    assert.deepEqual(messages.items[0].payload.feedbackReply, {
+      ticket: "#0123456789AB4DEF",
+      guildId: event.guildId,
+      threadId: event.threadId,
+      messageId: event.messageId,
+      authorName: event.authorName,
+      body: event.body,
+    });
+    const pushed = await within(liveReply);
+    assert.deepEqual(pushed.notification, messages.items[0]);
+    assert.equal(pushed.unread.community, 1);
+    assert.equal(liveMessages.length, 1);
+
+    await db.batch([
+      db.prepare(
+        "INSERT INTO users (id, email, name, nickname, email_verified, uid_number, uid_suffix) VALUES ('other', 'other@example.test', 'Other', 'Other', 1, 100002, 'AB')",
+      ),
+      db
+        .prepare(
+          "INSERT INTO auth_sessions (id, userId, token, expiresAt, createdAt, updatedAt) VALUES ('other-session', 'other', 'other-token', ?1, ?2, ?2)",
+        )
+        .bind(new Date(Date.now() + 86400000).toISOString(), now),
+    ]);
+    const otherInbox = await worker.dispatchFetch(
+      "https://api.opendfieldmap.org/notify/v1/community/messages",
+      {
+        headers: { authorization: "Bearer other-token" },
+      },
+    );
+    assert.equal(otherInbox.status, 200);
+    assert.deepEqual((await otherInbox.json()).items, []);
+
     const invalidIp = { "cf-connecting-ip": "192.0.2.4" };
     const invalidType = new File(["unsupported"], "text.txt", { type: "text/plain" });
     const badMime = await submit(makeForm([invalidType], randomUUID()), invalidIp);
@@ -252,6 +369,7 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     assert.equal(expiredCookie.status, 200, await expiredCookie.clone().text());
     assert.equal(sent.at(-1).message.embeds[0].author.name, "Guest");
   } finally {
+    socket?.close();
     await worker.dispose();
   }
 });
