@@ -11,9 +11,10 @@ suggestion allows up to 10 images and 24 MiB of image data in total.
 The delivery Worker has no public route.
 
 The Worker uses the same Discord bot identity as Dovetail (`柔軟山`) and opens
-one post per suggestion in the `#suggestions` forum. The title is derived from
-the first line. The starter message contains the original Markdown and displays
-the OEM public UID and nickname or a guest label. Attachments are forwarded
+one post per suggestion in the `#suggestions` forum. The title uses
+`[OEM Suggestion] #<ticket number>`, with the ticket number derived from the
+submission UUID. The starter message contains the original Markdown and displays
+`<nickname> | OEM ID <public UID>` or a guest label. Attachments are forwarded
 byte-for-byte in the same request and stored by Discord. Bayes and the delivery
 Worker do not store the originals in R2 or in a database. Mentions are disabled.
 

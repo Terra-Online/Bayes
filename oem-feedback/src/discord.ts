@@ -13,22 +13,18 @@ type Delivery =
 
 export async function postSuggestion(
   settings: DiscordSettings,
-  { body, author }: SubmissionInput,
+  { submissionId, body, author }: SubmissionInput,
   images: File[],
 ): Promise<Delivery> {
-  const title = body
-    .split(/[\r\n]/, 1)[0]!
-    .trim()
-    .slice(0, 75)
-    .replace(/[\uD800-\uDBFF]$/u, "");
+  const ticketNumber = submissionId.replaceAll("-", "").slice(0, 16).toUpperCase();
   const payload = JSON.stringify({
-    name: `OEM Suggestion · ${title}`,
+    name: `[OEM Suggestion] #${ticketNumber}`,
     message: {
       allowed_mentions: { parse: [] },
       embeds: [
         {
           description: body,
-          author: { name: author ? `${author.nickname} · OEM UID ${author.uid}` : "Guest" },
+          author: { name: author ? `${author.nickname} | OEM ID ${author.uid}` : "Guest" },
         },
       ],
       ...(images.length

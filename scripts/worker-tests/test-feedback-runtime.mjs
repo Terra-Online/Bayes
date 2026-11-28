@@ -125,7 +125,7 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     };
 
     const body = "**Add a filter**\nDetails @everyone";
-    const input = { submissionId: randomUUID(), body };
+    const input = { submissionId: "01234567-89ab-4def-8901-23456789abcd", body };
     const signedIn = { authorization: "Bearer feedback-token" };
     const reply = await submit(input, signedIn);
     assert.deepEqual(requests, [
@@ -136,9 +136,10 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     ]);
     assert.equal(reply.status, 200, await reply.clone().text());
     assert.deepEqual(await reply.json(), { threadId });
+    assert.equal(sent[0].name, "[OEM Suggestion] #0123456789AB4DEF");
     assert.deepEqual(sent[0].message.allowed_mentions, { parse: [] });
     assert.deepEqual(sent[0].message.embeds, [
-      { description: body, author: { name: "OEMTester · OEM UID 100001AA" } },
+      { description: body, author: { name: "OEMTester | OEM ID 100001AA" } },
     ]);
 
     const replay = await submit(input, signedIn);
@@ -239,7 +240,7 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     };
     const validCookie = await submit({ submissionId: randomUUID(), body: "Signed in" }, browser);
     assert.equal(validCookie.status, 200, await validCookie.clone().text());
-    assert.equal(sent.at(-1).message.embeds[0].author.name, "OEMTester · OEM UID 100001AA");
+    assert.equal(sent.at(-1).message.embeds[0].author.name, "OEMTester | OEM ID 100001AA");
     await db
       .prepare("UPDATE auth_sessions SET expiresAt = ?1 WHERE id = 'feedback-session'")
       .bind(new Date(Date.now() - 60_000).toISOString())
