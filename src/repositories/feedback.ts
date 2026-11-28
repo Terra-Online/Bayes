@@ -1,19 +1,48 @@
+type Ticket = {
+  id: number;
+  recipientUserId: string | null;
+  threadId: string | null;
+};
+
+export async function reserveFeedbackTicket(
+  db: D1Database,
+  submissionId: string,
+  recipientUserId: string | null,
+): Promise<Ticket> {
+  const [, found] = await db.batch<Ticket>([
+    db
+      .prepare(
+        `INSERT INTO feedback_tickets (submission_id, recipient_user_id)
+       SELECT ?1, ?2
+       WHERE NOT EXISTS (SELECT 1 FROM feedback_tickets WHERE submission_id = ?1)`,
+      )
+      .bind(submissionId, recipientUserId),
+    db
+      .prepare(
+        `SELECT id, recipient_user_id AS recipientUserId, thread_id AS threadId
+       FROM feedback_tickets WHERE submission_id = ?1`,
+      )
+      .bind(submissionId),
+  ]);
+  const ticket = found?.results?.[0];
+  if (!ticket) {
+    throw new Error("The reserved feedback ticket could not be read.");
+  }
+  return ticket;
+}
+
 export async function recordFeedbackThread(
   db: D1Database,
+  ticketId: number,
   threadId: string,
-  submissionId: string,
-  recipientUserId: string,
 ): Promise<void> {
   const record = await db
     .prepare(
-      `INSERT INTO feedback_threads (thread_id, submission_id, recipient_user_id)
-       VALUES (?1, ?2, ?3)
-       ON CONFLICT(thread_id) DO UPDATE SET thread_id = excluded.thread_id
-       WHERE feedback_threads.submission_id = excluded.submission_id
-         AND feedback_threads.recipient_user_id = excluded.recipient_user_id
+      `UPDATE feedback_tickets SET thread_id = ?2
+       WHERE id = ?1 AND (thread_id IS NULL OR thread_id = ?2)
        RETURNING thread_id`,
     )
-    .bind(threadId, submissionId, recipientUserId)
+    .bind(ticketId, threadId)
     .first<{ thread_id: string }>();
   if (!record) {
     throw new Error("Discord feedback thread conflicts with its original submission.");
@@ -23,9 +52,9 @@ export async function recordFeedbackThread(
 export function findFeedbackThread(db: D1Database, threadId: string) {
   return db
     .prepare(
-      `SELECT submission_id AS submissionId, recipient_user_id AS recipientUserId
-       FROM feedback_threads WHERE thread_id = ?1`,
+      `SELECT id, recipient_user_id AS recipientUserId
+       FROM feedback_tickets WHERE thread_id = ?1`,
     )
     .bind(threadId)
-    .first<{ submissionId: string; recipientUserId: string }>();
+    .first<{ id: number; recipientUserId: string | null }>();
 }

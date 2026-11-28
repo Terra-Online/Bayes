@@ -146,8 +146,8 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
       },
     ]);
     assert.equal(reply.status, 200, await reply.clone().text());
-    assert.deepEqual(await reply.json(), { threadId });
-    assert.equal(sent[0].name, "[OEM Suggestion] #0123456789AB4DEF");
+    assert.deepEqual(await reply.json(), { threadId, ticket: "OEMFB-A001" });
+    assert.equal(sent[0].name, "[OEM Suggestion] OEMFB-A001");
     assert.deepEqual(sent[0].message.allowed_mentions, { parse: [] });
     assert.deepEqual(sent[0].message.embeds, [
       { description: body, author: { name: "OEMTester | OEM ID 100001AA" } },
@@ -155,12 +155,14 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
 
     const replay = await submit(input, signedIn);
     assert.equal(replay.status, 200, await replay.clone().text());
-    assert.deepEqual(await replay.json(), { threadId });
+    assert.deepEqual(await replay.json(), { threadId, ticket: "OEMFB-A001" });
     assert.equal(sent.length, 1);
 
     const guest = await submit({ submissionId: randomUUID(), body: "Guest suggestion" });
     assert.equal(guest.status, 200);
-    const { threadId: guestThread } = await guest.json();
+    const { threadId: guestThread, ticket: guestTicket } = await guest.json();
+    assert.equal(guestTicket, "OEMFB-A002");
+    assert.equal(sent[1].name, "[OEM Suggestion] OEMFB-A002");
     assert.equal(sent[1].message.embeds[0].author.name, "Guest");
     const throttled = await submit({ submissionId: randomUUID(), body: "Rate limited" });
     assert.equal(throttled.status, 429);
@@ -299,7 +301,7 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     assert.equal(messages.unread.community, 1);
     assert.equal(messages.items[0].type, "community.feedback.reply");
     assert.deepEqual(messages.items[0].payload.feedbackReply, {
-      ticket: "#0123456789AB4DEF",
+      ticket: "OEMFB-A001",
       guildId: event.guildId,
       threadId: event.threadId,
       messageId: event.messageId,
@@ -368,6 +370,45 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     );
     assert.equal(expiredCookie.status, 200, await expiredCookie.clone().text());
     assert.equal(sent.at(-1).message.embeds[0].author.name, "Guest");
+
+    const { latest } = await db.prepare("SELECT MAX(id) AS latest FROM feedback_tickets").first();
+    const concurrent = await Promise.all(
+      [7, 8].map(async (i) => {
+        const response = await submit(
+          { submissionId: randomUUID(), body: `Concurrent suggestion ${i}` },
+          { "cf-connecting-ip": `192.0.2.${i}` },
+        );
+        assert.equal(response.status, 200, await response.clone().text());
+        return (await response.json()).ticket;
+      }),
+    );
+    assert.deepEqual(
+      concurrent.sort(),
+      [latest + 1, latest + 2].map((id) => `OEMFB-A${String(id).padStart(3, "0")}`),
+    );
+
+    const relay = await worker.getWorker("oem-feedback");
+    const internalSubmit = (input) =>
+      relay.fetch("https://feedback.internal/submit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          submissionId: randomUUID(),
+          body: "Legacy payload",
+          author: null,
+          ...input,
+        }),
+      });
+    const oldBayes = await internalSubmit({});
+    assert.equal(oldBayes.status, 200);
+    assert.equal(sent.at(-1).name, "[OEM Suggestion]");
+    const posted = sent.length;
+    const expiredReceipt = await internalSubmit({
+      ticket: "OEMFB-A001",
+      confirmedThreadId: threadId,
+    });
+    assert.deepEqual(await expiredReceipt.json(), { threadId });
+    assert.equal(sent.length, posted);
   } finally {
     socket?.close();
     await worker.dispose();

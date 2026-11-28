@@ -5,13 +5,15 @@ import { z } from "zod";
 
 import { getImageUploadConfig } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
-import { recordFeedbackThread } from "@/repositories/feedback";
+import { recordFeedbackThread, reserveFeedbackTicket } from "@/repositories/feedback";
 import { jsonBody, operation, optionalSessionSecurity } from "@/routes/openapi/operation";
 import { hasSessionCredentials } from "@/services/auth/betterAuth";
 import { getRequestAuthCredentials } from "@/services/auth/requestCredentials";
 import { parseTrustedFrontendOrigins } from "@/services/auth/rules/frontendOrigins";
 import { resolveAuthUser } from "@/services/auth/session";
 import {
+  acceptedFeedbackSchema,
+  feedbackTicket,
   inputSchema,
   MAX_ATTACHMENTS,
   MAX_ATTACHMENT_BYTES,
@@ -71,10 +73,10 @@ export function createRoutes() {
           },
         },
       },
-      response: sentSchema,
+      response: acceptedFeedbackSchema,
       errors: [403, 409, 413, 415, 422, 429, 502, 503],
       description:
-        "Use multipart form data with one file field per image. Reuse the same UUID only for retries of the same suggestion and ordered images. A valid OEM session adds the public UID and nickname. Missing, expired or invalid sessions submit as a guest. A 409 means delivery is unconfirmed.",
+        "Use multipart form data with one file field per image. Bayes assigns a sequential ticket number and returns it with the Discord thread ID. Reuse the same UUID only for retries of the same suggestion and ordered images. A valid OEM session adds the public UID and nickname. Missing, expired or invalid sessions submit as a guest. A 409 means delivery is unconfirmed.",
     }),
     limitBody,
     async (c) => {
@@ -159,8 +161,23 @@ export function createRoutes() {
           )
         : null;
       const author = user ? { uid: user.publicUid, nickname: user.nickname } : null;
+      const recipient = user?.uid ?? null;
+      const reserved = await reserveFeedbackTicket(c.env.DB, parsed.data.submissionId, recipient);
+      if (reserved.recipientUserId !== recipient) {
+        throw new ApiError(
+          422,
+          "VALIDATION_ERROR",
+          "Use a new submission ID for changed feedback.",
+        );
+      }
+      const ticket = feedbackTicket(reserved.id);
 
-      const payload = JSON.stringify({ ...parsed.data, author });
+      const payload = JSON.stringify({
+        ...parsed.data,
+        author,
+        ticket,
+        confirmedThreadId: reserved.threadId ?? undefined,
+      });
       const init: RequestInit = {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -209,16 +226,9 @@ export function createRoutes() {
           "Discord has not confirmed the suggestion.",
         );
       }
-      if (user) {
-        await recordFeedbackThread(
-          c.env.DB,
-          sent.data.threadId,
-          parsed.data.submissionId,
-          user.uid,
-        );
-      }
+      await recordFeedbackThread(c.env.DB, reserved.id, sent.data.threadId);
       c.header("Cache-Control", "private, no-store");
-      return c.json(sent.data);
+      return c.json({ ...sent.data, ticket } satisfies z.output<typeof acceptedFeedbackSchema>);
     },
   );
 }

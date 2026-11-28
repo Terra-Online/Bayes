@@ -59,11 +59,11 @@ function invalidSignature(): ApiError {
 export async function receiveDiscordReply(env: Bindings, reply: DiscordReply) {
   const { guildId, threadId, messageId, authorName, body } = reply;
   const thread = await findFeedbackThread(env.DB, threadId);
-  if (!thread) {
+  if (!thread?.recipientUserId) {
     return "untracked";
   }
   const notification = await createFeedbackReplyNotification(env.DB, thread.recipientUserId, {
-    ticket: feedbackTicket(thread.submissionId),
+    ticket: feedbackTicket(thread.id),
     guildId,
     threadId,
     messageId,

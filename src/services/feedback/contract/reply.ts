@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { ticketSchema } from "./input";
+
 export const discordFeedbackGuild = "1338365284448206899";
 export const discordFeedbackForum = "1462378579403735251";
 export const replyTimestampHeader = "x-oem-feedback-timestamp";
@@ -24,7 +26,7 @@ export const discordReplyResponseSchema = z.object({
 });
 
 export const replyNotificationSchema = z.object({
-  ticket: z.string().regex(/^#[\dA-F]{16}$/),
+  ticket: z.union([ticketSchema, z.string().regex(/^#[\dA-F]{16}$/)]),
   guildId: z.literal(discordFeedbackGuild),
   threadId: discordId,
   messageId: discordId,

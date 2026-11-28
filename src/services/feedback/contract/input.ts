@@ -4,8 +4,10 @@ export const MAX_ATTACHMENTS = 10;
 // Leave room for the boundary, filenames and starter message in Discord's 25 MiB request.
 export const MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024;
 
-export function feedbackTicket(submissionId: string): string {
-  return `#${submissionId.replaceAll("-", "").slice(0, 16).toUpperCase()}`;
+export const ticketSchema = z.string().regex(/^OEMFB-A[0-9]{3,}$/);
+
+export function feedbackTicket(ticketId: number): string {
+  return `OEMFB-A${String(ticketId).padStart(3, "0")}`;
 }
 
 export const inputSchema = z.strictObject({
@@ -14,6 +16,12 @@ export const inputSchema = z.strictObject({
 });
 
 export const submissionSchema = inputSchema.extend({
+  // Older Bayes deployments can still call the delivery Worker during rollout.
+  ticket: ticketSchema.optional(),
+  confirmedThreadId: z
+    .string()
+    .regex(/^\d{17,20}$/)
+    .optional(),
   author: z
     .object({
       uid: z.string().min(1).max(40),
@@ -25,3 +33,4 @@ export const submissionSchema = inputSchema.extend({
 export type SubmissionInput = z.output<typeof submissionSchema>;
 
 export const sentSchema = z.object({ threadId: z.string().regex(/^\d+$/) });
+export const acceptedFeedbackSchema = sentSchema.extend({ ticket: ticketSchema });

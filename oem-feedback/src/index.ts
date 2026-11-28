@@ -40,6 +40,10 @@ export class Submission extends DurableObject<Env> {
     const previous = await storage.transaction(async (txn) => {
       const receipt = await txn.get<Receipt>("receipt");
       if (!receipt) {
+        if (input.confirmedThreadId) {
+          // A legacy receipt can have expired, but Bayes already knows the post.
+          return { fingerprint, threadId: input.confirmedThreadId } satisfies Receipt;
+        }
         // Forum post creation has no nonce. Record the attempt before Discord
         // receives it, including when the caller disconnects or the request times out.
         await txn.put("receipt", { fingerprint } satisfies Receipt);
@@ -65,7 +69,12 @@ export class Submission extends DurableObject<Env> {
     if (result.status === "unconfirmed") {
       return new Response(null, { status: 409 });
     }
-    await storage.put("receipt", { fingerprint, threadId: result.threadId } satisfies Receipt);
+    await storage.transaction(async (txn) => {
+      await txn.put("receipt", { fingerprint, threadId: result.threadId } satisfies Receipt);
+      if (input.ticket) {
+        await txn.deleteAlarm();
+      }
+    });
     return Response.json({ threadId: result.threadId });
   }
 

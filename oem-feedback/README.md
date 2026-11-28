@@ -11,18 +11,22 @@ suggestion allows up to 10 images and 24 MiB of image data in total.
 The delivery Worker has no public route.
 
 The Worker uses the same Discord bot identity as Dovetail (`柔軟山`) and opens
-one post per suggestion in the `#suggestions` forum. The title uses
-`[OEM Suggestion] #<ticket number>`, with the ticket number derived from the
-submission UUID. The starter message contains the original Markdown and displays
-`<nickname> | OEM ID <public UID>` or a guest label. Attachments are forwarded
+one post per suggestion in the `#suggestions` forum. Bayes reserves a sequential
+D1 ticket before forwarding the post. The title uses `[OEM Suggestion] OEMFB-A001`
+and the response exposes the same ticket number. The submission UUID remains
+the internal retry key. The ticket number survives failed delivery attempts and
+can identify the suggestion in other systems. The starter message contains the
+original Markdown and displays `<nickname> | OEM ID <public UID>` or a guest
+label. Attachments are forwarded
 byte-for-byte in the same request and stored by Discord. Bayes and the delivery
 Worker do not store the originals in R2 or in a database. Mentions are disabled.
 
-Submission receipts expire after 24 hours. Each receipt stores a fingerprint and,
-when confirmed, the Discord thread ID. The fingerprint includes the ordered
-attachments when present. A definitive Discord rejection allows a
-retry. An ambiguous result keeps the receipt so resubmitting the same ID cannot
-create another post during that window.
+Each delivery receipt stores a fingerprint and, when confirmed, the Discord
+thread ID. Numbered, confirmed receipts are retained to prevent duplicate posts
+after the retry window. Unconfirmed receipts expire after 24 hours. The
+fingerprint includes the ordered attachments when present. A definitive Discord
+rejection allows a retry. An ambiguous result keeps the receipt so resubmitting
+the same ID cannot create another post during that window.
 
 ## Discord replies
 
@@ -34,8 +38,9 @@ recipient in D1 and deduplicates the notification by Discord message ID. Replies
 appear in Interactions with the Discord author's name, text, and a link to the
 reply. An attachment-only reply appears with its Discord link.
 
-D1 migration `0041_feedback_threads.sql` adds the routing table. Publish Bayes
-with the migration before enabling the relay, and publish an Atlos build that
+D1 migration `0042_feedback_tickets.sql` adds the ticket table and imports
+previously registered threads. Publish Bayes with the migrations before enabling
+the relay, and publish an Atlos build that
 recognizes `community.feedback.reply` before Dovetail starts delivering that type.
 Configure `OEM_FEEDBACK_BRIDGE_SECRET` as a separate shared secret of at least 32
 characters on Bayes and Dovetail. Set Dovetail's `DOVETAIL_FEEDBACK_URL` to the

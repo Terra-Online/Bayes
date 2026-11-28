@@ -1,8 +1,4 @@
-import {
-  feedbackTicket,
-  sentSchema,
-  type SubmissionInput,
-} from "@/services/feedback/contract/input";
+import { sentSchema, type SubmissionInput } from "@/services/feedback/contract/input";
 
 export interface DiscordSettings {
   DISCORD_BOT_TOKEN?: string;
@@ -17,11 +13,11 @@ type Delivery =
 
 export async function postSuggestion(
   settings: DiscordSettings,
-  { submissionId, body, author }: SubmissionInput,
+  { ticket, body, author }: SubmissionInput,
   images: File[],
 ): Promise<Delivery> {
   const payload = JSON.stringify({
-    name: `[OEM Suggestion] ${feedbackTicket(submissionId)}`,
+    name: ticket ? `[OEM Suggestion] ${ticket}` : "[OEM Suggestion]",
     message: {
       allowed_mentions: { parse: [] },
       embeds: [
