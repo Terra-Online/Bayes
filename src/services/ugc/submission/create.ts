@@ -15,12 +15,8 @@ import { UGC_PUBLIC_IMAGE_CACHE_CONTROL } from "@/services/ugc/contract/imageDel
 import type { ImageReadScope } from "@/services/ugc/contract/imageScope";
 import type { AuthUser, Bindings } from "@/types/app";
 
-import {
-  buildUploadObjectKey,
-  extensionFromMime,
-  prepareUploadImageForStorage,
-} from "./imagePreparation";
-import { normalizeUploadMime } from "./mime";
+import { buildUploadObjectKey, prepareUploadImageForStorage } from "./imagePreparation";
+import { validateUploadImage } from "./mime";
 
 // Submission input normalization for poiType/poiHash. The normalized values are
 // stored in D1, matched against reply parents, and used in image object keys.
@@ -121,20 +117,8 @@ interface SubmitImageInput {
 
 export async function submitImage(bindings: Bindings, input: SubmitImageInput) {
   const config = getRuntimeConfig(bindings);
-  const normalizedMime = normalizeUploadMime(input.file);
-  if (
-    !config.allowedUploadMime.has(normalizedMime) ||
-    extensionFromMime(normalizedMime) === "bin"
-  ) {
-    throw new ApiError(422, "MIME_NOT_ALLOWED", "File MIME type is not allowed.");
-  }
-
+  const normalizedMime = validateUploadImage(input.file, config);
   const body = await input.file.arrayBuffer();
-  if (body.byteLength <= 0 || body.byteLength > config.maxUploadBytes) {
-    throw new ApiError(422, "UPLOAD_SIZE_INVALID", "Upload body size is invalid.", {
-      maxBytes: config.maxUploadBytes,
-    });
-  }
 
   const preparedImage = await prepareUploadImageForStorage({
     body,

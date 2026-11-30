@@ -166,13 +166,22 @@ export function getUgcReadConfig(
   };
 }
 
-export function getRuntimeConfig(env: Bindings): RuntimeConfig {
+export function getImageUploadConfig(
+  env: Bindings,
+): Pick<RuntimeConfig, "allowedUploadMime" | "maxUploadBytes"> {
   const allowed = (
     env.ALLOWED_UPLOAD_MIME ?? "image/jpeg,image/png,image/webp,image/avif,image/heic,image/heif"
   )
     .split(",")
     .map((item) => item.trim().toLowerCase())
     .filter(Boolean);
+  return {
+    allowedUploadMime: new Set(allowed),
+    maxUploadBytes: parsePositiveInt(env.MAX_UPLOAD_BYTES, DEFAULT_MAX_UPLOAD_BYTES),
+  };
+}
+
+export function getRuntimeConfig(env: Bindings): RuntimeConfig {
   const localAutoApprove = (env.LOCAL_UPLOAD_AUTO_APPROVE ?? "").trim().toLowerCase();
 
   return {
@@ -185,8 +194,7 @@ export function getRuntimeConfig(env: Bindings): RuntimeConfig {
       env.UPLOAD_URL_TTL_SECONDS,
       DEFAULT_UPLOAD_URL_TTL_SECONDS,
     ),
-    allowedUploadMime: new Set(allowed),
-    maxUploadBytes: parsePositiveInt(env.MAX_UPLOAD_BYTES, DEFAULT_MAX_UPLOAD_BYTES),
+    ...getImageUploadConfig(env),
     ...getUgcReadConfig(env),
     skipAiModeration: parseBoolean(env.SKIP_AI_MODERATION, false),
     localUploadAutoApprove: ["1", "true", "on", "yes"].includes(localAutoApprove),

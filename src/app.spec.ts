@@ -1,8 +1,11 @@
+import { readFileSync } from "node:fs";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { parseAuthTrustedOrigins } from "@/services/auth/betterAuth/origins";
 import {
   applyDefaultSocialCallbackUrls,
+  isTrustedCallbackUrlForResponse,
   resolveTrustedRequestOrigin,
 } from "@/services/auth/rules/frontendOrigins";
 import { createMockBindings } from "@/test/bindings";
@@ -44,6 +47,66 @@ afterEach(() => {
 });
 
 describe("browser cross-origin access", () => {
+  it("allows the deployed Layers origins for sessions and callbacks alongside existing settings", async () => {
+    database = createTestDatabase();
+    const additions = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8").match(
+      /^FRONTEND_ORIGIN_ADDITIONS = "([^"]+)"$/m,
+    )?.[1];
+    const satellite = "https://satellite.opendfieldmap.cn";
+    const trustedSite = "https://opendfieldmap.org";
+    const env = {
+      ...createMockBindings({ DB: database.db }).bindings,
+      BETTER_AUTH_URL: "https://api.opendfieldmap.org",
+      CORS_ORIGINS: satellite,
+      TRUSTED_ORIGINS: trustedSite,
+      FRONTEND_ORIGIN_ADDITIONS: additions,
+    };
+    const app = createApp();
+    const endpoint = "/auth/v1/session";
+    for (const origin of ["https://layer.opendfieldmap.cn", "https://layer.opendfieldmap.org"]) {
+      const preflight = await app.request(
+        endpoint,
+        {
+          method: "OPTIONS",
+          headers: {
+            origin,
+            "access-control-request-method": "GET",
+            "access-control-request-headers": "authorization,x-oem-locale",
+          },
+        },
+        env,
+      );
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers.get("access-control-allow-origin")).toBe(origin);
+      expect(preflight.headers.get("access-control-allow-credentials")).toBe("true");
+      expect(preflight.headers.get("access-control-allow-headers")?.toLowerCase()).toContain(
+        "authorization",
+      );
+      const response = await app.request(endpoint, { headers: { origin } }, env);
+      expect(response.status).toBe(401);
+      expect(response.headers.get("access-control-allow-origin")).toBe(origin);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect(response.headers.get("vary")).toContain("Origin");
+      expect(parseAuthTrustedOrigins(env)).toContain(origin);
+      expect(resolveTrustedRequestOrigin(env, { origin })).toBe(origin);
+      expect(isTrustedCallbackUrlForResponse(env, `${origin}/layer/?s=WL_7`)).toBe(true);
+    }
+    const current = await app.request(endpoint, { headers: { origin: satellite } }, env);
+    expect(current.headers.get("access-control-allow-origin")).toBe(satellite);
+    expect(parseAuthTrustedOrigins(env)).toContain(trustedSite);
+    expect(resolveTrustedRequestOrigin(env, { origin: trustedSite })).toBe(trustedSite);
+
+    for (const origin of [
+      "https://layer.opendfieldmap.cn.invalid",
+      "https://world.opendfieldmap.org",
+      "https://world.oem.re",
+    ]) {
+      const rejected = await app.request(endpoint, { headers: { origin } }, env);
+      expect(rejected.headers.get("access-control-allow-origin")).toBeNull();
+      expect(isTrustedCallbackUrlForResponse(env, `${origin}/`)).toBe(false);
+    }
+  });
+
   it.each(["https://satellite.opendfieldmap.org", "https://satellite.opendfieldmap.cn"])(
     "allows satellite origin %s through CORS and both login origin checks",
     async (origin) => {
@@ -124,9 +187,7 @@ describe("browser cross-origin access", () => {
       },
       env,
     );
-    expect(rejected.headers.get("access-control-allow-origin")).not.toBe(
-      "https://attacker.example",
-    );
+    expect(rejected.headers.get("access-control-allow-origin")).toBeNull();
     const privateResponse = await app.request(
       `${backend}/auth/v1/session`,
       { headers: { origin } },
@@ -137,6 +198,7 @@ describe("browser cross-origin access", () => {
     expect(privateResponse.headers.get("cache-control")).toBe("private, no-store");
     const directClient = await app.request(`${backend}/auth/v1/session`, {}, env);
     expect(directClient.status).toBe(401);
+    expect(directClient.headers.get("access-control-allow-origin")).toBeNull();
     expect(await directClient.json()).toMatchObject({ code: "SESSION_REQUIRED" });
   });
 });

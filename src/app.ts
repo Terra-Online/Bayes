@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 
+import { addFrontendOrigins } from "./lib/frontendOriginAdditions";
 import { isLocalBackendUrl } from "./lib/isLocalBackendUrl";
 import { onAppError } from "./middleware/error-handler";
 import { requestIdMiddleware } from "./middleware/request-id";
@@ -46,13 +47,11 @@ export function createApp() {
       "*",
       cors({
         origin: (origin, c) => {
-          const allowedOrigins = parseAllowedOrigins(c.env.CORS_ORIGINS, c.env.BETTER_AUTH_URL);
-          if (!origin) {
-            return allowedOrigins[0] ?? DEFAULT_CORS_ORIGINS[0]!;
-          }
-          return allowedOrigins.includes(origin)
-            ? origin
-            : (allowedOrigins[0] ?? DEFAULT_CORS_ORIGINS[0]!);
+          const allowedOrigins = addFrontendOrigins(
+            parseAllowedOrigins(c.env.CORS_ORIGINS, c.env.BETTER_AUTH_URL),
+            c.env.FRONTEND_ORIGIN_ADDITIONS,
+          );
+          return allowedOrigins.includes(origin) ? origin : null;
         },
         allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allowHeaders: ["Content-Type", "Authorization", "x-request-id", "x-oem-locale"],

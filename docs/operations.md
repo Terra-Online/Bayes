@@ -76,10 +76,16 @@ measure different things. An old observation report is not release acceptance.
 ## Notification inbox cutover (0041–0042)
 
 This schema change requires a paused, drained deployment. Stop UGC mutations,
-moderation consumers and notification traffic, wait for in-flight work, and back
-up D1 before applying migrations. Ensure 0040 (unified users) has been applied,
-then apply 0041 and 0042 in order, deploy the matching Worker code, and restore
-traffic. Old code cannot run against the new schema.
+moderation consumers, incoming Discord feedback replies and notification
+traffic, wait for in-flight work, and back up D1 before applying migrations.
+Ensure `0040_unified_users.sql` has been applied, then apply
+`0041_ugc_event_facts.sql` and `0042_notification_inbox.sql` in order, deploy
+the matching Worker code, and restore traffic. Old code cannot run against
+the new schema.
+
+Identify applied migrations by full filename. `0041_feedback_threads.sql`
+and `0042_feedback_tickets.sql` retain their production names and can already
+be present when the inbox cutover starts.
 Do not roll back to the old Worker after applying the migrations; restore the
 backup during a maintenance window if rollback is required.
 

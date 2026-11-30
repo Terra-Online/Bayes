@@ -4,6 +4,7 @@ import { toSerializableError } from "@/lib/errors";
 import { ApiError, transientDependencyError } from "@/lib/errors";
 
 import type { oem_imgTrans } from "./imageTranscoderContainer";
+import { extensionFromMime } from "./mime";
 
 const IMAGE_TRANSFORM_CONTAINER_INSTANCES = 3;
 const IMAGE_PREPARATION_TIMEOUT_MS = 60_000;
@@ -61,25 +62,6 @@ export interface PreparedUploadImage {
   mimeType: string;
   sizeBytes: number;
   converted: boolean;
-}
-
-export function extensionFromMime(mimeType: string): string {
-  switch (mimeType) {
-    case "image/jpeg":
-      return "jpg";
-    case "image/png":
-      return "png";
-    case "image/webp":
-      return "webp";
-    case "image/avif":
-      return "avif";
-    case "image/heic":
-      return "heic";
-    case "image/heif":
-      return "heif";
-    default:
-      return "bin";
-  }
 }
 
 export async function prepareUploadImageForStorage(payload: {

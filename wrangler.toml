@@ -104,6 +104,15 @@ name = "OEM_BINDING_RATE_LIMIT"
 namespace_id = "26080103"
 simple = { limit = 80, period = 60 }
 
+[[ratelimits]]
+name = "OEM_FEEDBACK_RATE_LIMIT"
+namespace_id = "26080104"
+simple = { limit = 3, period = 60 }
+
+[[services]]
+binding = "OEM_FEEDBACK"
+service = "oem-feedback"
+
 [[queues.producers]]
 binding = "OEM_MODERATION_Q"
 queue = "oem-moderation"
@@ -139,6 +148,10 @@ dead_letter_queue = "oem-webhook-dlq"
 
 [triggers]
 crons = ["*/1 * * * *"]
+
+[vars]
+# Extend the live CORS_ORIGINS and TRUSTED_ORIGINS bindings without replacing them.
+FRONTEND_ORIGIN_ADDITIONS = "https://layer.opendfieldmap.cn,https://layer.opendfieldmap.org"
 
 [env.local]
 
@@ -193,6 +206,15 @@ simple = { limit = 120, period = 60 }
 name = "OEM_BINDING_RATE_LIMIT"
 namespace_id = "26080203"
 simple = { limit = 80, period = 60 }
+
+[[env.local.ratelimits]]
+name = "OEM_FEEDBACK_RATE_LIMIT"
+namespace_id = "26080204"
+simple = { limit = 3, period = 60 }
+
+[[env.local.services]]
+binding = "OEM_FEEDBACK"
+service = "oem-feedback"
 
 [[env.local.queues.producers]]
 binding = "OEM_MODERATION_Q"

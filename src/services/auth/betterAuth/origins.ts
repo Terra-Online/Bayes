@@ -1,3 +1,4 @@
+import { addFrontendOrigins } from "@/lib/frontendOriginAdditions";
 import { readEnv } from "@/lib/utils";
 import type { Bindings } from "@/types/app";
 
@@ -41,7 +42,10 @@ export function isLocalBaseUrl(raw: string | undefined): boolean {
 export function parseAuthTrustedOrigins(env: Bindings): string[] {
   const normalized = readEnv(env.TRUSTED_ORIGINS ?? env.CORS_ORIGINS);
   if (!normalized) {
-    return isLocalBaseUrl(env.BETTER_AUTH_URL) ? LOCAL_TRUSTED_ORIGINS : DEFAULT_TRUSTED_ORIGINS;
+    return addFrontendOrigins(
+      isLocalBaseUrl(env.BETTER_AUTH_URL) ? LOCAL_TRUSTED_ORIGINS : DEFAULT_TRUSTED_ORIGINS,
+      env.FRONTEND_ORIGIN_ADDITIONS,
+    );
   }
 
   const parsed = normalized
@@ -49,7 +53,10 @@ export function parseAuthTrustedOrigins(env: Bindings): string[] {
     .map((item) => item.trim())
     .filter((item) => item.length > 0);
 
-  return parsed.length > 0 ? parsed : DEFAULT_TRUSTED_ORIGINS;
+  return addFrontendOrigins(
+    parsed.length > 0 ? parsed : DEFAULT_TRUSTED_ORIGINS,
+    env.FRONTEND_ORIGIN_ADDITIONS,
+  );
 }
 
 export function resolveCookieAttributes(
