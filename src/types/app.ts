@@ -29,6 +29,7 @@ export interface Bindings {
   API_DOCS_ENABLED?: string;
   CORS_ORIGINS?: string;
   TRUSTED_ORIGINS?: string;
+  FRONTEND_ORIGIN_ADDITIONS?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
   GOOGLE_TRANSLATE_CLIENT_EMAIL?: string;

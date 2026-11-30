@@ -149,6 +149,10 @@ dead_letter_queue = "oem-webhook-dlq"
 [triggers]
 crons = ["*/1 * * * *"]
 
+[vars]
+# Extend the live CORS_ORIGINS and TRUSTED_ORIGINS bindings without replacing them.
+FRONTEND_ORIGIN_ADDITIONS = "https://layer.opendfieldmap.cn,https://layer.opendfieldmap.org"
+
 [env.local]
 
 [[env.local.d1_databases]]
