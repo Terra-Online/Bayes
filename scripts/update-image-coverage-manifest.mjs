@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(scriptDirectory, "..");
@@ -29,7 +29,20 @@ const regions = {
 };
 
 const markerTypes = readJson(resolve(markerRoot, "type.json"));
-const translations = readJson(resolve(atlosRoot, "src/locale/data/game/zh-cn.json"));
+const previousDirectory = process.cwd();
+process.chdir(atlosRoot);
+const { loadEffectiveMarkers } = await import(
+  pathToFileURL(resolve(atlosRoot, "scripts/marker-data.mjs")).href
+);
+const markers = await loadEffectiveMarkers({ typeMap: markerTypes });
+process.chdir(previousDirectory);
+const markersBySubregion = new Map();
+for (const marker of markers) {
+  const list = markersBySubregion.get(marker.subregId) ?? [];
+  list.push(marker);
+  markersBySubregion.set(marker.subregId, list);
+}
+const translations = readJson(resolve(atlosRoot, "src/locale/data/game/zh-CN.json"));
 const typeNames = translations.markerType?.key ?? {};
 const typeOrder = new Map(Object.keys(markerTypes).map((key, index) => [key, index]));
 
@@ -38,10 +51,7 @@ const manifestRegions = Object.fromEntries(
     const grouped = new Map();
 
     for (const subregion of region.subregions) {
-      const markers = readJson(resolve(markerRoot, "data", `${subregion}.json`));
-      for (const rawMarker of markers) {
-        const markerId = String(Array.isArray(rawMarker) ? rawMarker[0] : rawMarker.id);
-        const typeKey = String((Array.isArray(rawMarker) ? rawMarker[5] : rawMarker.type) ?? "");
+      for (const { id: markerId, type: typeKey } of markersBySubregion.get(subregion) ?? []) {
         const category = markerTypes[typeKey]?.category?.sub;
         if (!uploadableCategories.has(category)) {
           continue;
