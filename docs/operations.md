@@ -73,16 +73,17 @@ For performance work, compare versioned windows with comparable traffic and
 outcomes. CPU, wall time, SQL rows read, cache misses, and long-lived WebSockets
 measure different things. An old observation report is not release acceptance.
 
-## Notification inbox cutover (0040–0041)
+## Notification inbox cutover (0041–0042)
 
 This schema change requires a paused, drained deployment. Stop UGC mutations,
 moderation consumers and notification traffic, wait for in-flight work, and back
-up D1 before applying migrations. Apply 0040 and 0041 in order, deploy the matching
-Worker code, then restore traffic. Old code cannot run against the new schema.
+up D1 before applying migrations. Ensure 0040 (unified users) has been applied,
+then apply 0041 and 0042 in order, deploy the matching Worker code, and restore
+traffic. Old code cannot run against the new schema.
 Do not roll back to the old Worker after applying the migrations; restore the
 backup during a maintenance window if rollback is required.
 
-Migration 0041 splits every saved message into an inbox entry, retains the parent
+Migration 0042 splits every saved message into an inbox entry, retains the parent
 ID for its first child, inherits its read state, keeps cards without children,
 and rebuilds unread counters. Unread totals can increase. It aborts on orphaned
 messages or identity/deduplication collisions instead of silently losing history.

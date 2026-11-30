@@ -6,10 +6,10 @@ DROP TRIGGER notification_counter_after_delete_unread;
 ALTER TABLE notifications RENAME TO _legacy_notifications;
 CREATE TABLE notifications (
   id TEXT PRIMARY KEY,
-  recipient_user_id TEXT NOT NULL REFERENCES users(uid),
+  recipient_user_id TEXT NOT NULL REFERENCES users(id),
   category TEXT NOT NULL CHECK (category IN ('system','community')),
   type TEXT NOT NULL,
-  actor_user_id TEXT REFERENCES users(uid),
+  actor_user_id TEXT REFERENCES users(id),
   submission_id TEXT REFERENCES ugc_submissions(id),
   parent_submission_id TEXT REFERENCES ugc_submissions(id),
   marker_id TEXT, poi_hash TEXT, poi_type TEXT,
@@ -95,7 +95,7 @@ INSERT INTO notification_sources VALUES
  ('review',(SELECT COALESCE(MAX(event_sequence),0) FROM ugc_snapshots_review_audit),'1970-01-01T00:00:00.000Z'),
  ('vote',(SELECT COALESCE(MAX(event_sequence),0) FROM ugc_vote_events),'1970-01-01T00:00:00.000Z');
 CREATE TABLE notification_collection_progress (
- user_id TEXT NOT NULL REFERENCES users(uid),
+ user_id TEXT NOT NULL REFERENCES users(id),
  source_kind TEXT NOT NULL REFERENCES notification_sources(source_kind),
  last_event_sequence INTEGER NOT NULL,
  updated_at TEXT NOT NULL,

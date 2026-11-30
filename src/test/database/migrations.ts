@@ -10,14 +10,15 @@ export const migrations = readdirSync(directory)
 export function applyMigrations(sqlite: DatabaseSync, files: string[] = migrations): void {
   for (const file of files) {
     const sql = readFileSync(new URL(file, directory), "utf8");
-    // Earlier migrations toggle foreign_keys outside transactions. The UGC
-    // cutover requires deferred references through one actual commit.
+    // Earlier migrations toggle foreign_keys outside transactions. The later
+    // cutovers need one atomic commit, including deferred references.
     if (
       [
         "0038_ugc_snapshots.sql",
         "0039_ugc_administration.sql",
-        "0040_ugc_event_facts.sql",
-        "0041_notification_inbox.sql",
+        "0040_unified_users.sql",
+        "0041_ugc_event_facts.sql",
+        "0042_notification_inbox.sql",
       ].includes(file)
     ) {
       sqlite.exec("BEGIN");
