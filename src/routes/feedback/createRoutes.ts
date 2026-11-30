@@ -9,7 +9,7 @@ import { recordFeedbackThread, reserveFeedbackTicket } from "@/repositories/feed
 import { jsonBody, operation, optionalSessionSecurity } from "@/routes/openapi/operation";
 import { hasSessionCredentials } from "@/services/auth/betterAuth";
 import { getRequestAuthCredentials } from "@/services/auth/requestCredentials";
-import { parseTrustedFrontendOrigins } from "@/services/auth/rules/frontendOrigins";
+import { isTrustedFrontendOrigin } from "@/services/auth/rules/frontendOrigins";
 import { resolveAuthUser } from "@/services/auth/session";
 import {
   acceptedFeedbackSchema,
@@ -81,7 +81,7 @@ export function createRoutes() {
     limitBody,
     async (c) => {
       const origin = c.req.header("origin");
-      if (origin && !parseTrustedFrontendOrigins(c.env).includes(origin)) {
+      if (origin && !isTrustedFrontendOrigin(c.env, origin)) {
         throw new ApiError(403, "UNTRUSTED_ORIGIN", "This origin cannot submit feedback.");
       }
       const { OEM_FEEDBACK, OEM_FEEDBACK_RATE_LIMIT } = c.env;

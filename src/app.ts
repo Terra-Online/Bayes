@@ -1,6 +1,11 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 
+import {
+  DEFAULT_FRONTEND_ORIGINS,
+  isLocalBrowserOrigin,
+  parseOriginList,
+} from "./lib/browserOrigins";
 import { addFrontendOrigins } from "./lib/frontendOriginAdditions";
 import { isLocalBackendUrl } from "./lib/isLocalBackendUrl";
 import { onAppError } from "./middleware/error-handler";
@@ -8,37 +13,7 @@ import { requestIdMiddleware } from "./middleware/request-id";
 import { mountRoutes } from "./routes/route";
 import type { AppEnv } from "./types/app";
 
-const DEFAULT_CORS_ORIGINS = [
-  "https://opendfieldmap.org",
-  "https://www.opendfieldmap.org",
-  "https://beta.opendfieldmap.org",
-  "https://satellite.opendfieldmap.org",
-  "https://admin.opendfieldmap.org",
-  "https://opendfieldmap.cn",
-  "https://www.opendfieldmap.cn",
-  "https://beta.opendfieldmap.cn",
-  "https://satellite.opendfieldmap.cn",
-];
-
-const LOCAL_CORS_ORIGINS = [
-  "http://localhost:5173",
-  "http://127.0.0.1:5173",
-  "http://localhost:5429",
-  "http://127.0.0.1:5429",
-];
-
-function parseAllowedOrigins(raw: string | undefined, backendUrl: string | undefined): string[] {
-  if (!raw || raw.trim().length === 0) {
-    return isLocalBackendUrl(backendUrl) ? LOCAL_CORS_ORIGINS : DEFAULT_CORS_ORIGINS;
-  }
-
-  const parsed = raw
-    .split(",")
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
-
-  return parsed.length > 0 ? parsed : DEFAULT_CORS_ORIGINS;
-}
+const DEFAULT_CORS_ORIGINS = [...DEFAULT_FRONTEND_ORIGINS, "https://admin.opendfieldmap.org"];
 
 export function createApp() {
   const app = new Hono<AppEnv>()
@@ -47,11 +22,17 @@ export function createApp() {
       "*",
       cors({
         origin: (origin, c) => {
-          const allowedOrigins = addFrontendOrigins(
-            parseAllowedOrigins(c.env.CORS_ORIGINS, c.env.BETTER_AUTH_URL),
-            c.env.FRONTEND_ORIGIN_ADDITIONS,
-          );
-          return allowedOrigins.includes(origin) ? origin : null;
+          const local = isLocalBackendUrl(c.env.BETTER_AUTH_URL);
+          if (local && isLocalBrowserOrigin(origin)) {
+            return origin;
+          }
+          const configured = parseOriginList(c.env.CORS_ORIGINS);
+          const allowedOrigins = configured.length > 0 || local ? configured : DEFAULT_CORS_ORIGINS;
+          return addFrontendOrigins(allowedOrigins, c.env.FRONTEND_ORIGIN_ADDITIONS).includes(
+            origin,
+          )
+            ? origin
+            : null;
         },
         allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allowHeaders: ["Content-Type", "Authorization", "x-request-id", "x-oem-locale"],

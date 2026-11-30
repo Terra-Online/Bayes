@@ -1,4 +1,11 @@
+import {
+  DEFAULT_FRONTEND_ORIGINS,
+  isLocalBrowserOrigin,
+  parseOriginList,
+} from "@/lib/browserOrigins";
 import { addFrontendOrigins } from "@/lib/frontendOriginAdditions";
+import { isLocalBackendUrl } from "@/lib/isLocalBackendUrl";
+import { CN_AUTH_BASE_URL, DEFAULT_AUTH_BASE_URL } from "@/services/auth/betterAuth/origins";
 import type { Bindings } from "@/types/app";
 
 export type FrontendOriginSettings = Pick<
@@ -14,40 +21,6 @@ export type SocialCallbackUrls = {
   errorCallbackURL: string;
 };
 
-const DEFAULT_TRUSTED_FRONTEND_ORIGINS = [
-  "https://opendfieldmap.org",
-  "https://www.opendfieldmap.org",
-  "https://beta.opendfieldmap.org",
-  "https://satellite.opendfieldmap.org",
-  "https://opendfieldmap.cn",
-  "https://www.opendfieldmap.cn",
-  "https://beta.opendfieldmap.cn",
-  "https://satellite.opendfieldmap.cn",
-];
-
-const LOCAL_TRUSTED_FRONTEND_ORIGINS = [
-  "http://localhost:5173",
-  "http://127.0.0.1:5173",
-  "http://localhost:5429",
-  "http://127.0.0.1:5429",
-];
-
-const DEFAULT_AUTH_ORIGIN = "https://api.opendfieldmap.org";
-const CN_AUTH_ORIGIN = "https://api.opendfieldmap.cn";
-
-function isLocalBackendUrl(raw: string | undefined): boolean {
-  if (!raw || raw.trim().length === 0) {
-    return false;
-  }
-
-  try {
-    const url = new URL(raw.trim());
-    return url.hostname === "localhost" || url.hostname === "127.0.0.1";
-  } catch {
-    return false;
-  }
-}
-
 function readOriginFromUrl(raw: string | null): string | null {
   if (!raw) {
     return null;
@@ -61,37 +34,36 @@ function readOriginFromUrl(raw: string | null): string | null {
   }
 }
 
-export function parseTrustedFrontendOrigins(env: FrontendOriginSettings): string[] {
-  const raw = env.TRUSTED_ORIGINS ?? env.CORS_ORIGINS;
-  const backendOrigins = new Set(
-    [DEFAULT_AUTH_ORIGIN, CN_AUTH_ORIGIN, readOriginFromUrl(env.BETTER_AUTH_URL ?? null)].filter(
-      (origin): origin is string => origin !== null,
-    ),
+export function isTrustedFrontendOrigin(env: FrontendOriginSettings, origin: string): boolean {
+  const backendOrigins = [
+    DEFAULT_AUTH_BASE_URL,
+    CN_AUTH_BASE_URL,
+    readOriginFromUrl(env.BETTER_AUTH_URL ?? null),
+  ];
+  if (backendOrigins.includes(origin)) {
+    return false;
+  }
+
+  const local = isLocalBackendUrl(env.BETTER_AUTH_URL);
+  if (local && isLocalBrowserOrigin(origin)) {
+    return true;
+  }
+  const configured = parseOriginList(env.TRUSTED_ORIGINS ?? env.CORS_ORIGINS).filter(
+    (candidate) => !backendOrigins.includes(candidate),
   );
-
-  const parsed = (raw ?? "")
-    .split(",")
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0 && !backendOrigins.has(item));
-
-  const fallback =
-    !raw?.trim() && isLocalBackendUrl(env.BETTER_AUTH_URL)
-      ? LOCAL_TRUSTED_FRONTEND_ORIGINS
-      : DEFAULT_TRUSTED_FRONTEND_ORIGINS;
-  return addFrontendOrigins(
-    parsed.length > 0 ? parsed : fallback,
-    env.FRONTEND_ORIGIN_ADDITIONS,
-  ).filter((origin) => !backendOrigins.has(origin));
+  const trustedOrigins = configured.length > 0 || local ? configured : DEFAULT_FRONTEND_ORIGINS;
+  return addFrontendOrigins(trustedOrigins, env.FRONTEND_ORIGIN_ADDITIONS).includes(origin);
 }
 
 export function resolveTrustedRequestOrigin(
   env: FrontendOriginSettings,
   request: RequestOriginInfo,
 ): string | null {
-  const trustedOrigins = parseTrustedFrontendOrigins(env);
   const candidates = [request.origin?.trim() || null, readOriginFromUrl(request.referer ?? null)];
 
-  return candidates.find((origin) => origin !== null && trustedOrigins.includes(origin)) ?? null;
+  return (
+    candidates.find((origin) => origin !== null && isTrustedFrontendOrigin(env, origin)) ?? null
+  );
 }
 
 function resolveTrustedCallbackUrl(
@@ -110,19 +82,15 @@ function resolveTrustedCallbackUrl(
 
   try {
     const url = new URL(value);
-    return parseTrustedFrontendOrigins(env).includes(url.origin) ? url.toString() : null;
+    return isTrustedFrontendOrigin(env, url.origin) ? url.toString() : null;
   } catch {
     return null;
   }
 }
 
 export function isTrustedCallbackUrlForResponse(env: FrontendOriginSettings, raw: string): boolean {
-  try {
-    const url = new URL(raw);
-    return parseTrustedFrontendOrigins(env).includes(url.origin);
-  } catch {
-    return false;
-  }
+  const origin = readOriginFromUrl(raw);
+  return origin !== null && isTrustedFrontendOrigin(env, origin);
 }
 
 export function applyDefaultSocialCallbackUrls(

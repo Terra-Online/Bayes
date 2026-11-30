@@ -58,7 +58,7 @@ describe.each(["http://localhost:8787", "https://api.opendfieldmap.org"])(
     async function signIn(): Promise<SignedInBrowser> {
       const { cookie } = await loginWithGithub(
         fixture,
-        baseURL.startsWith("https:") ? "https://opendfieldmap.org" : "http://localhost:5173",
+        baseURL.startsWith("https:") ? "https://opendfieldmap.org" : "http://localhost:5177",
         baseURL,
       );
       return { cookie, headers: new Headers({ cookie: cookie.split(";")[0]! }) };

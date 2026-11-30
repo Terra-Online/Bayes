@@ -10,7 +10,7 @@ import { toUserResponse } from "@/routes/response/userResponse";
 import * as docs from "@/routes/schema/auth";
 import { sessionExchangeSchema } from "@/routes/schema/auth";
 import { getRequestAuthCredentials } from "@/services/auth/requestCredentials";
-import { parseTrustedFrontendOrigins } from "@/services/auth/rules/frontendOrigins";
+import { isTrustedFrontendOrigin } from "@/services/auth/rules/frontendOrigins";
 import { readSession } from "@/services/auth/session";
 import { exchangeSession } from "@/services/auth/sessionExchange";
 import { signOut } from "@/services/auth/signOut";
@@ -63,7 +63,7 @@ export function createRoutes() {
       rateLimit("public"),
       async (c) => {
         const origin = c.req.header("origin");
-        if (!origin || !parseTrustedFrontendOrigins(c.env).includes(origin)) {
+        if (!origin || !isTrustedFrontendOrigin(c.env, origin)) {
           throw new ApiError(403, "ORIGIN_NOT_ALLOWED", "A trusted frontend origin is required.");
         }
         const input = parseInput(sessionExchangeSchema, await readJsonBody(c.req));
