@@ -1,8 +1,9 @@
+import { addFrontendOrigins } from "@/lib/frontendOriginAdditions";
 import type { Bindings } from "@/types/app";
 
 export type FrontendOriginSettings = Pick<
   Bindings,
-  "TRUSTED_ORIGINS" | "CORS_ORIGINS" | "BETTER_AUTH_URL"
+  "TRUSTED_ORIGINS" | "CORS_ORIGINS" | "BETTER_AUTH_URL" | "FRONTEND_ORIGIN_ADDITIONS"
 >;
 
 type RequestOriginInfo = { origin?: string; referer?: string };
@@ -68,18 +69,19 @@ export function parseTrustedFrontendOrigins(env: FrontendOriginSettings): string
     ),
   );
 
-  if (!raw || raw.trim().length === 0) {
-    return isLocalBackendUrl(env.BETTER_AUTH_URL)
-      ? LOCAL_TRUSTED_FRONTEND_ORIGINS
-      : DEFAULT_TRUSTED_FRONTEND_ORIGINS;
-  }
-
-  const parsed = raw
+  const parsed = (raw ?? "")
     .split(",")
     .map((item) => item.trim())
     .filter((item) => item.length > 0 && !backendOrigins.has(item));
 
-  return parsed.length > 0 ? parsed : DEFAULT_TRUSTED_FRONTEND_ORIGINS;
+  const fallback =
+    !raw?.trim() && isLocalBackendUrl(env.BETTER_AUTH_URL)
+      ? LOCAL_TRUSTED_FRONTEND_ORIGINS
+      : DEFAULT_TRUSTED_FRONTEND_ORIGINS;
+  return addFrontendOrigins(
+    parsed.length > 0 ? parsed : fallback,
+    env.FRONTEND_ORIGIN_ADDITIONS,
+  ).filter((origin) => !backendOrigins.has(origin));
 }
 
 export function resolveTrustedRequestOrigin(

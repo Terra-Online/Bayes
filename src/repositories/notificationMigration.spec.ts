@@ -1,11 +1,20 @@
 import { afterEach, expect, it } from "vitest";
 
+import { findFeedbackThread } from "@/repositories/feedback";
+import { discordFeedbackGuild, type ReplyNotification } from "@/services/feedback/contract/reply";
 import { collectNotifications } from "@/services/notify/collect";
 import { createTestDatabase, type TestDatabase } from "@/test/database/createTestDatabase";
 import { applyMigrations, migrations } from "@/test/database/migrations";
 import { insertLegacyUser } from "@/test/fixtures/legacyUsers";
 import { insertSubmission } from "@/test/fixtures/submissions";
 import { insertUser } from "@/test/fixtures/users";
+
+import {
+  createFeedbackReplyNotification,
+  getNotificationUnreadCounts,
+  listNotifications,
+  serializeNotificationItem,
+} from "./notifications";
 
 let database: TestDatabase;
 afterEach(() => database?.close());
@@ -93,4 +102,63 @@ it("aborts a legacy identity collision without deleting either original card", (
   expect(
     database.sqlite.prepare("SELECT COUNT(*) AS count FROM notification_messages").get(),
   ).toEqual({ count: 2 });
+});
+
+it("preserves production feedback replies and ticket recipients during the inbox cutover", async () => {
+  const inboxMigrations = ["0041_ugc_event_facts.sql", "0042_notification_inbox.sql"];
+  database = createTestDatabase(migrations.filter((file) => !inboxMigrations.includes(file)));
+  insertUser(database.sqlite, { uid: "recipient" });
+  const reply: ReplyNotification = {
+    ticket: "OEMFB-A001",
+    guildId: discordFeedbackGuild,
+    threadId: "1470000000000000002",
+    messageId: "1470000000000000003",
+    authorName: "Moderator",
+    body: "We received your suggestion.",
+  };
+  const readAt = "2026-11-28T11:00:00.000Z";
+  database.sqlite
+    .prepare(
+      "INSERT INTO feedback_tickets (submission_id, thread_id, recipient_user_id) VALUES (?, ?, ?)",
+    )
+    .run("submission", reply.threadId, "recipient");
+  database.sqlite
+    .prepare(
+      `INSERT INTO notifications
+       (id, recipient_user_id, category, type, payload_json, dedupe_key, created_at, read_at)
+       VALUES ('saved-reply', 'recipient', 'community', 'community.feedback.reply', ?, ?, ?, ?)`,
+    )
+    .run(
+      JSON.stringify({ feedbackReply: reply }),
+      `feedback:discord:${reply.messageId}`,
+      "2026-11-28T10:00:00.000Z",
+      readAt,
+    );
+
+  applyMigrations(database.sqlite, inboxMigrations);
+
+  expect(await findFeedbackThread(database.db, reply.threadId)).toMatchObject({
+    id: 1,
+    recipientUserId: "recipient",
+  });
+  const { items } = await listNotifications(database.db, {
+    userId: "recipient",
+    category: "community",
+    limit: 10,
+  });
+  expect(items.map(serializeNotificationItem)).toEqual([
+    expect.objectContaining({
+      id: "saved-reply",
+      type: "community.feedback.reply",
+      payload: { feedbackReply: reply },
+      readAt,
+    }),
+  ]);
+  expect(await createFeedbackReplyNotification(database.db, "recipient", reply)).toBeNull();
+  expect(await getNotificationUnreadCounts(database.db, "recipient")).toEqual({
+    system: 0,
+    community: 0,
+    total: 0,
+  });
+  expect(database.sqlite.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 });

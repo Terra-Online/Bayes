@@ -14,6 +14,9 @@ export interface Bindings {
   OEM_PUBLIC_RATE_LIMIT: RateLimit;
   OEM_AUTH_RATE_LIMIT: RateLimit;
   OEM_BINDING_RATE_LIMIT: RateLimit;
+  OEM_FEEDBACK_RATE_LIMIT?: RateLimit;
+  OEM_FEEDBACK?: Fetcher;
+  OEM_FEEDBACK_BRIDGE_SECRET?: string;
   OEM_MODERATION_Q: Queue<AutoModerationMsg>;
   OEM_TRANSLATION_Q: Queue<TranslationMsg>;
   OEM_WEBHOOK_Q: Queue<WebhookMsg>;
@@ -26,6 +29,7 @@ export interface Bindings {
   API_DOCS_ENABLED?: string;
   CORS_ORIGINS?: string;
   TRUSTED_ORIGINS?: string;
+  FRONTEND_ORIGIN_ADDITIONS?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
   GOOGLE_TRANSLATE_CLIENT_EMAIL?: string;
