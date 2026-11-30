@@ -12,11 +12,11 @@ pnpm install --frozen-lockfile
 ## Configure the Worker
 
 ```sh
-cp -n .dev.vars.example .dev.vars
+cp -n .dev.vars.example .dev.vars.local
 ```
 
-Set a random `BETTER_AUTH_SECRET` (at least 32 characters) and keep
-`BETTER_AUTH_URL="http://127.0.0.1:8787"` for local work. Generate a secret with:
+Set a random `BETTER_AUTH_SECRET` (at least 32 characters) in `.dev.vars.local`.
+Generate a secret with:
 
 ```sh
 openssl rand -hex 32
@@ -29,7 +29,7 @@ common variables; the complete binding inventory is in
 
 | Capability | Configuration |
 | --- | --- |
-| Browser client | `BETTER_AUTH_URL`, `CORS_ORIGINS`, `TRUSTED_ORIGINS`; include the actual local frontend origin |
+| Browser client | The local Worker defaults to `http://127.0.0.1:8787`. Override `BETTER_AUTH_URL` when serving it at a different local URL. |
 | Redis-backed limits and binding sessions | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`; use your own development service |
 | Service identifier hashing | `SERVICE_ID_HMAC_SECRET`; use an independent random value for an installation |
 | Email registration and reset | Provider policy, sender identity, and `RESEND_AUTH_KEY` or the Cloudflare mail binding |
@@ -42,6 +42,13 @@ common variables; the complete binding inventory is in
 Empty external credentials do not emulate the corresponding service. Unit tests
 and isolated runtime fixtures provide a way to work without those services.
 Never commit `.dev.vars`, `.dev.vars.local`, provider keys, or account credentials.
+
+When `BETTER_AUTH_URL` points to `localhost` or `127.0.0.1`, Bayes accepts HTTP
+and HTTPS frontend origins on those hosts at any port, including the Layers app
+on `http://127.0.0.1:5177`. Existing loopback entries can be removed from the
+local `CORS_ORIGINS` and `TRUSTED_ORIGINS` lists. Set those variables only when
+adding a frontend on another host. Keep the same hostname for the frontend and
+API when testing browser session cookies.
 
 Comment translation caches prefer the configured `GOOGLE_TRANSLATE_GLOSSARY_VERSION`.
 If that revision has no translation, they reuse the latest stored result for the
@@ -69,14 +76,13 @@ completed `0001`–`0016` and stopped at `0017_drop_users_ef_pass.sql` with
 then resume the migrations:
 
 ```sh
-pnpm exec wrangler d1 execute DB --local --command 'ALTER TABLE users ADD COLUMN ef_pass TEXT;'
+pnpm exec wrangler d1 execute DB --local --env local --command 'ALTER TABLE users ADD COLUMN ef_pass TEXT;'
 pnpm run db:migrate:local
 ```
 
 Migration `0017` removes the temporary column again. New databases do not need
 this recovery step. Do not run it on a remote database or an installation that
-has already applied `0017`. If using `--env local`, add `--env local`
-to both the execute and migrations commands so they target the same local state.
+has already applied `0017`.
 
 ### Start the server
 
@@ -87,7 +93,7 @@ pnpm run dev
 For API work without the image container or Docker:
 
 ```sh
-pnpm exec wrangler dev --enable-containers=false
+pnpm dev --enable-containers=false
 ```
 
 Image processing that requires the transcoder is unavailable in that mode.
@@ -101,19 +107,11 @@ integration run may need Docker and additional provider configuration. Review
 curl http://127.0.0.1:8787/health/v1/status
 ```
 
-For the local Google translation proxy, use `pnpm run dev:local`. This wrapper
-starts Wrangler with `--env local` and uses `.dev.vars.local` when present.
-Prepare that file from the example and apply local migrations for that environment:
-
-```sh
-cp -n .dev.vars.example .dev.vars.local
-pnpm exec wrangler d1 migrations apply DB --local --env local
-pnpm run dev:local
-```
-
-Fill its values before starting. The proxy defaults to `http://127.0.0.1:7897`;
-set `OEM_DEV_UPSTREAM_PROXY` for another address. `pnpm run dev:remote` uses
-remote resources and is not part of the local quick start.
+Both `pnpm dev` and `pnpm dev:local` use Wrangler's `local` environment and
+explicitly load `.dev.vars.local`. Deployment uses its own vars file, `.dev.vars`
+by default. Use `pnpm dev:local` to also start the Google translation proxy.
+The proxy defaults to `http://127.0.0.1:7897`. Set `OEM_DEV_UPSTREAM_PROXY` for
+another address. `pnpm dev:remote` uses remote resources.
 
 ## Feature locks
 

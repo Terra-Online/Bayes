@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
+    "dev": "wrangler dev --env local --env-file .dev.vars.local",
     "dev:remote": "wrangler dev --remote",
     "dev:local": "node scripts/dev-with-google-proxy.mjs --env local",
     "deploy": "bash scripts/deploy-with-dev-vars.sh",
@@ -25,7 +25,7 @@
     "feedback:dev": "wrangler dev --config oem-feedback/wrangler.toml",
     "feedback:deploy": "wrangler deploy --config oem-feedback/wrangler.toml",
     "check": "pnpm run format:check && pnpm run waf:check && pnpm run typecheck && pnpm run lint && pnpm test && pnpm run test:auth-runtime && pnpm run test:worker-lifecycle && pnpm run test:openapi-runtime && pnpm run test:feedback-runtime",
-    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local --env local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
     "logger:dev": "wrangler dev --config oem-logger/wrangler.toml",
     "logger:db:migrate:local": "wrangler d1 migrations apply OEM_ERR --local --config oem-logger/wrangler.toml",

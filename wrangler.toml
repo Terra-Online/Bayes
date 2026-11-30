@@ -154,6 +154,12 @@ crons = ["*/1 * * * *"]
 FRONTEND_ORIGIN_ADDITIONS = "https://layer.opendfieldmap.cn,https://layer.opendfieldmap.org"
 
 [env.local]
+routes = []
+tail_consumers = []
+
+[env.local.vars]
+BETTER_AUTH_URL = "http://127.0.0.1:8787"
+FRONTEND_ORIGIN_ADDITIONS = ""
 
 [[env.local.d1_databases]]
 binding = "DB"

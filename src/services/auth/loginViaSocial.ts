@@ -6,7 +6,7 @@ import {
 } from "@/services/auth/browserSession";
 import {
   applyDefaultSocialCallbackUrls,
-  parseTrustedFrontendOrigins,
+  isTrustedFrontendOrigin,
   resolveTrustedRequestOrigin,
   toSafeTrustedUrlLog,
 } from "@/services/auth/rules/frontendOrigins";
@@ -49,7 +49,7 @@ export async function beginSocialLogin(
     typeof owned_payload.disableRedirect === "boolean" ? owned_payload.disableRedirect : null;
   const callbackUrls =
     applyDefaultSocialCallbackUrls(env, requestOrigin, callbackInput) ?? callbackInput;
-  if (!requestOrigin.origin || !parseTrustedFrontendOrigins(env).includes(requestOrigin.origin)) {
+  if (!requestOrigin.origin || !isTrustedFrontendOrigin(env, requestOrigin.origin)) {
     throw new ApiError(403, "ORIGIN_NOT_ALLOWED", "A trusted frontend origin is required.");
   }
   const proof = await createOAuthExchangeProof(createAuth(env));

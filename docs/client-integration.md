@@ -45,8 +45,10 @@ when documentation is enabled.
 
 ## Browser sessions and account setup
 
-Browser requests use `credentials: "include"`. Configure the frontend origin in
-both CORS and trusted origins. Browser code cannot set an HttpOnly session cookie
+Browser requests use `credentials: "include"`. For deployed frontends, configure
+the frontend origin in both CORS and trusted origins. A local Bayes Worker
+automatically accepts loopback frontend origins as described in [Local development](development.md).
+Browser code cannot set an HttpOnly session cookie
 through Swagger's authorization input; use an existing browser session or a
 session bearer token for local request testing.
 

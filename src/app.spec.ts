@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createAuth } from "@/services/auth/betterAuth";
 import { parseAuthTrustedOrigins } from "@/services/auth/betterAuth/origins";
 import {
   applyDefaultSocialCallbackUrls,
@@ -104,6 +105,49 @@ describe("browser cross-origin access", () => {
       const rejected = await app.request(endpoint, { headers: { origin } }, env);
       expect(rejected.headers.get("access-control-allow-origin")).toBeNull();
       expect(isTrustedCallbackUrlForResponse(env, `${origin}/`)).toBe(false);
+    }
+  });
+
+  it("accepts loopback frontend ports across CORS and auth only for a local backend", async () => {
+    database = createTestDatabase();
+    const bindings = createMockBindings({ DB: database.db }).bindings;
+    const app = createApp();
+    const preview = "https://preview.example.test";
+    const local = {
+      ...bindings,
+      BETTER_AUTH_URL: "http://127.0.0.1:8787",
+      CORS_ORIGINS: `http://localhost:5173, ${preview}`,
+    };
+    const production = { ...bindings, BETTER_AUTH_URL: "https://api.opendfieldmap.org" };
+    const loopbackOrigins = [
+      "http://127.0.0.1:5177",
+      "https://localhost:65432",
+      "http://localhost",
+    ];
+    const rejectedOrigins = ["http://localhost.example.test:5177", "http://192.168.1.1:5177"];
+
+    for (const { env, allowed, rejected } of [
+      { env: local, allowed: [...loopbackOrigins, preview], rejected: rejectedOrigins },
+      {
+        env: production,
+        allowed: ["https://opendfieldmap.org"],
+        rejected: [...rejectedOrigins, ...loopbackOrigins],
+      },
+    ]) {
+      const auth = await createAuth(env).$context;
+      for (const origin of [...allowed, ...rejected]) {
+        const expected = allowed.includes(origin);
+        const response = await app.request(
+          `${env.BETTER_AUTH_URL}/locator/position`,
+          { method: "OPTIONS", headers: { origin, "access-control-request-method": "GET" } },
+          env,
+        );
+        expect(response.status).toBe(204);
+        expect(response.headers.get("access-control-allow-origin")).toBe(expected ? origin : null);
+        expect(resolveTrustedRequestOrigin(env, { origin })).toBe(expected ? origin : null);
+        expect(isTrustedCallbackUrlForResponse(env, `${origin}/`)).toBe(expected);
+        expect(auth.isTrustedOrigin(`${origin}/`)).toBe(expected);
+      }
     }
   });
 
