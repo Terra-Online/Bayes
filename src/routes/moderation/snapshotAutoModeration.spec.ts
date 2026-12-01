@@ -141,6 +141,25 @@ it("approves the selected immutable snapshot through HTTP and only rewards it on
   expect(fetch).toHaveBeenCalledOnce();
 });
 
+it("does not reward an edit again after an administrator reverses the original approval", async () => {
+  seed("comment");
+  expect((await run(["comment"])).status).toBe(200);
+  expect(fixture.authorPoints()).toBe(22);
+  edit("comment");
+
+  const correction = await fixture.request(
+    "/submissions/comment/snapshots/snapshot-comment/review",
+    {
+      method: "PATCH",
+      headers: fixture.createReviewerSession("a"),
+      body: { decision: "rejected", expectedReviewStatus: "approved", expectedReviewVersion: 1 },
+    },
+  );
+  expect(correction.status).toBe(200);
+  expect(await (await run(["comment"])).json()).toMatchObject({ active: 1 });
+  expect(fixture.authorPoints()).toBe(22);
+});
+
 it("backfills and consumes the retained exact snapshot without repeating review effects", async () => {
   seed("photo", "pending_openai", { kind: "image" });
   const response = await fixture.request("/run-once", {

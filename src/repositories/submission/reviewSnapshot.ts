@@ -145,7 +145,7 @@ export async function reviewSnapshot(
       UNION ALL
       SELECT id,snapshot_id,from_status,to_status,source,admin_user_id,note,created_at,first_publication
       FROM ugc_snapshots_review_audit WHERE id=?1
-      RETURNING id`)
+      RETURNING first_publication`)
       .bind(
         auditId,
         target.id,
@@ -162,13 +162,6 @@ export async function reviewSnapshot(
       .prepare(`UPDATE ugc_snapshots SET review_status=?3,review_version=review_version+1
       WHERE id=?2 AND ${receipt}`)
       .bind(auditId, target.snapshotId, decision),
-    db
-      .prepare(`SELECT
-      (?4='approved' AND NOT EXISTS (SELECT 1 FROM ugc_snapshots p
-        WHERE p.submission_id=?2 AND p.review_status='approved'
-          AND p.revision < (SELECT revision FROM ugc_snapshots WHERE id=?3))) AS firstApproval
-      WHERE ${receipt}`)
-      .bind(auditId, target.id, target.snapshotId, decision),
   ];
   // Preserve normal-review quality facts independently of later admin corrections.
   if (target.creationSource === "user" && decision !== "pending_audit") {
@@ -186,13 +179,14 @@ export async function reviewSnapshot(
     WHERE id=?2 AND ?3='approved' AND ${receipt}`)
       .bind(auditId, target.id, decision),
   );
-  const results = await db.batch<Record<string, unknown>>(statements);
-  return results[0].results.length > 0
+  const [audit] = await db.batch<{ first_publication: number }>(statements);
+  const publication = audit.results[0];
+  return publication
     ? {
         outcome: "committed",
         target,
         reviewStatus: decision,
-        firstApproval: Boolean(results[2].results[0]?.firstApproval),
+        firstApproval: Boolean(publication.first_publication),
         event: { source: "review", eventId: auditId },
       }
     : { outcome: "ignored" };
