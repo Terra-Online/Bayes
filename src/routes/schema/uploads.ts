@@ -186,6 +186,12 @@ export const imageSectionsSchema = z.object({
   mine: z.union([userImageListSchema, sectionErrorSchema]),
 });
 export const imageListQuerySchema = imagesQuerySchema.extend({
+  view: z
+    .literal("detail")
+    .optional()
+    .describe(
+      "Read current image visibility for one markerId. Incompatible with markerIds and publicOnly.",
+    ),
   includeMine: z
     .enum(["1"])
     .optional()

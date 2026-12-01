@@ -95,6 +95,28 @@ function reactionQueries() {
 
 // Returned-ID SQL observation protects the read budget; authentication queries are separate.
 describe("personalized UGC cache overlays", () => {
+  it("selects current detail images while a deleted image is still cached and retained for its owner", async () => {
+    insertReadSubmission({ id: "archived", userId: "viewer", kind: "image" });
+    insertReadSubmission({ id: "visible", userId: "other", kind: "image" });
+    const list = "/images?markerId=marker-1&scope=prod";
+    const cached = await (await request(list + "&publicOnly=1")).json();
+    workersCache.fetch.mockImplementation(async () => Response.json(cached));
+    database.sqlite.exec(
+      "UPDATE ugc_submissions SET deleted_at=CURRENT_TIMESTAMP, deleted_by=user_id WHERE id='archived'",
+    );
+    expect(await (await request(list + "&publicOnly=1")).json()).toMatchObject({
+      items: expect.arrayContaining([expect.objectContaining({ id: "archived" })]),
+    });
+    const detail = await request(list + "&view=detail");
+    expect(detail.headers.get("cache-control")).toBe("private, no-store");
+    expect(await detail.json()).toMatchObject({ items: [{ id: "visible" }] });
+    const owner = await request(list + "&view=detail&includeMine=1", viewerHeaders);
+    expect(await owner.json()).toMatchObject({
+      images: { items: [{ id: "visible" }] },
+      mine: { items: [{ id: "archived", status: "stale" }] },
+    });
+  });
+
   it("only requests reactions for images returned by the public cache", async () => {
     insertReadSubmission({ id: "image-1", userId: "other", kind: "image" });
     insertReadSubmission({

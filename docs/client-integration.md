@@ -140,6 +140,11 @@ show the results that succeeded. A failed or incomplete read must not clear
 previously loaded content as though the point had no contributions. Use the
 reference's partial-result fields and section errors to identify what to retry.
 
+For the detail gallery, request `GET /uploads/v1/images` with one `markerId`
+and `view=detail` to read current visibility. Signed-in clients can add
+`includeMine=1` for their pending images. Exclude stale owner entries from the
+gallery. UserHub can still preview those images through the contribution archive.
+
 After submitting content, show that it is awaiting moderation and track it in
 the author's contributions. Submission acceptance and visibility to the author
 do not establish publication. Keep the public view separate from the author's

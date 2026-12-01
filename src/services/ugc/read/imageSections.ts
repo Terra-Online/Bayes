@@ -1,7 +1,10 @@
 import { ApiError } from "@/lib/errors";
 import { readPublicImagesFromWorkersCache } from "@/publicRead/client/client";
 import { resolvePublicImageCacheNamespace } from "@/publicRead/client/scope";
-import { listUserImagesByMarker } from "@/repositories/submission/listImages";
+import {
+  listActiveImagesByMarker,
+  listUserImagesByMarker,
+} from "@/repositories/submission/listImages";
 import type { PublicSubmissionImage, UserSubmissionImage } from "@/repositories/submission/types";
 import type { ImageReadScope } from "@/services/ugc/contract/imageScope";
 import type { Bindings } from "@/types/app";
@@ -33,11 +36,22 @@ export async function readImageSections(
     scope: ImageReadScope;
     assetBaseUrl: string;
     privateAssetBaseUrl: string;
+    detail: boolean;
   },
 ): Promise<ImageSectionsResult> {
   // The two sections fail independently. Only the public source crosses the shared cache.
   const [images, mine] = await Promise.allSettled([
     (async () => {
+      if (input.detail) {
+        const items = await listActiveImagesByMarker(bindings.DB, {
+          markerIds: input.markerIds,
+          limit: input.limit,
+          assetBaseUrl: input.assetBaseUrl,
+          viewerUserId: input.viewerUserId,
+          ...input.scope,
+        });
+        return { items, partial: false };
+      }
       const result = await readPublicImagesFromWorkersCache({
         markerIds: input.markerIds,
         limit: input.limit,

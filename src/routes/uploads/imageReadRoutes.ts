@@ -7,7 +7,10 @@ import { rateLimit } from "@/middleware/rate-limit";
 import { readPublicImagesFromWorkersCache } from "@/publicRead/client/client";
 import { resolvePublicImageCacheNamespace } from "@/publicRead/client/scope";
 import { getPublicImageById } from "@/repositories/submission/getPublicImage";
-import { listUserImagesByMarker } from "@/repositories/submission/listImages";
+import {
+  listActiveImagesByMarker,
+  listUserImagesByMarker,
+} from "@/repositories/submission/listImages";
 import {
   operation,
   sessionSecurity,
@@ -140,38 +143,13 @@ export function createRoutes() {
         imageListRateLimit,
         async (c) => {
           const access = c.get("imageListAccess");
-          if (access.kind === "includeMine") {
-            const parsed = imagesQuerySchema.safeParse(c.req.query());
-            if (!parsed.success) {
-              throw new ApiError(422, "VALIDATION_ERROR", "Invalid image query.");
-            }
-            const markerIds = requireMarkerIds(parsed.data);
-            const config = getUgcReadConfig(c.env);
-            const scope = resolveImageScope(
-              c.req.raw,
-              config.ugcUploadPathPrefix,
-              parsed.data.scope,
-            );
-            const assetBaseUrl = resolvePublicAssetBaseUrl(c.req.url, config.ugcAssetBaseUrl);
-            const limit = parsed.data.limit ?? 6;
-
-            const result = await readImageSections(c.env, {
-              viewerUserId: access.user.uid,
-              markerIds,
-              limit,
-              scope,
-              assetBaseUrl,
-              privateAssetBaseUrl: resolvePrivateAssetBaseUrl(c.req.url),
-            });
-            return imageSectionsResponse(result, c.get("requestId"));
-          }
-
-          const parsed = imagesQuerySchema.safeParse({
-            markerId: c.req.query("markerId"),
-            markerIds: c.req.query("markerIds"),
-            scope: c.req.query("scope"),
-            limit: c.req.query("limit"),
-            publicOnly: c.req.query("publicOnly") === "1" ? "1" : undefined,
+          const query = c.req.query();
+          const parsed = docs.imageListQuerySchema.safeParse({
+            ...query,
+            publicOnly:
+              access.kind === "includeMine" || query.publicOnly === "1"
+                ? query.publicOnly
+                : undefined,
           });
           if (!parsed.success) {
             throw new ApiError(
@@ -181,12 +159,53 @@ export function createRoutes() {
               parsed.error.flatten(),
             );
           }
-
+          const detail = parsed.data.view === "detail";
+          if (
+            detail &&
+            (!parsed.data.markerId || parsed.data.markerIds !== undefined || parsed.data.publicOnly)
+          ) {
+            throw new ApiError(
+              422,
+              "VALIDATION_ERROR",
+              "Detail reads require one markerId and cannot use publicOnly.",
+            );
+          }
           const ids = requireMarkerIds(parsed.data);
           const config = getUgcReadConfig(c.env);
           const scope = resolveImageScope(c.req.raw, config.ugcUploadPathPrefix, parsed.data.scope);
           const limit = parsed.data.limit ?? 6;
           const assetBaseUrl = resolvePublicAssetBaseUrl(c.req.url, config.ugcAssetBaseUrl);
+
+          if (access.kind === "includeMine") {
+            const result = await readImageSections(c.env, {
+              viewerUserId: access.user.uid,
+              markerIds: ids,
+              limit,
+              scope,
+              assetBaseUrl,
+              privateAssetBaseUrl: resolvePrivateAssetBaseUrl(c.req.url),
+              detail,
+            });
+            return imageSectionsResponse(result, c.get("requestId"));
+          }
+
+          const credentials = {
+            cookie: c.req.header("cookie"),
+            authorization: c.req.header("authorization"),
+          };
+          if (detail) {
+            const identity = await getOptionalAuthIdentity(c.env, credentials);
+            const items = await listActiveImagesByMarker(c.env.DB, {
+              markerIds: ids,
+              assetBaseUrl,
+              limit,
+              ...scope,
+              viewerUserId: identity?.uid,
+            });
+            c.header("Cache-Control", "private, no-store");
+            return c.json({ items } satisfies z.output<typeof docs.publicImageListSchema>);
+          }
+
           const publicResponsePromise = readPublicImagesFromWorkersCache({
             markerIds: ids,
             limit,
@@ -194,10 +213,6 @@ export function createRoutes() {
             assetBaseUrl,
           });
 
-          const credentials = {
-            cookie: c.req.header("cookie"),
-            authorization: c.req.header("authorization"),
-          };
           const publicOnly = parsed.data.publicOnly === "1";
           if (publicOnly || !hasAuthCredentials(credentials)) {
             return publicReadResponse(await publicResponsePromise, publicOnly);
