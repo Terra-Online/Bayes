@@ -130,7 +130,7 @@ export function createRoutes() {
           security: optionalSessionSecurity,
           query: docs.imageListQuerySchema,
           description:
-            "Supply markerId or comma-separated markerIds. publicOnly=1 skips viewer data. Ordinary reads fall back to the anonymous view when session credentials are invalid. includeMine=1 requires an active user (401/403 on access failure) and returns images and mine sections. A 200 list can still be partial. For 207 responses, inspect both section errors and images.partial; preserve every successful section and marker result.",
+            "Supply markerId or comma-separated markerIds. publicOnly=1 skips viewer data and allows complete reads to be cached. Ordinary reads use private, no-store and fall back to the anonymous view when session credentials are invalid. includeMine=1 requires an active user (401/403 on access failure) and returns images and mine sections. A 200 list can still be partial. For 207 responses, inspect both section errors and images.partial; preserve every successful section and marker result.",
           responses: {
             200: jsonResponse(z.union([docs.publicImageListSchema, docs.imageSectionsSchema])),
             207: jsonResponse(docs.imageSectionsSchema, "One or more sections are incomplete"),
@@ -198,8 +198,9 @@ export function createRoutes() {
             cookie: c.req.header("cookie"),
             authorization: c.req.header("authorization"),
           };
-          if (parsed.data.publicOnly === "1" || !hasAuthCredentials(credentials)) {
-            return publicReadResponse(await publicResponsePromise);
+          const publicOnly = parsed.data.publicOnly === "1";
+          if (publicOnly || !hasAuthCredentials(credentials)) {
+            return publicReadResponse(await publicResponsePromise, publicOnly);
           }
 
           const [publicResponse, identity] = await Promise.all([

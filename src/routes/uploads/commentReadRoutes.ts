@@ -72,7 +72,7 @@ export function createRoutes() {
           query: docs.commentsQuerySchema,
           response: docs.publicCommentListSchema,
           description:
-            "Supply markerId or comma-separated markerIds. A signed-in viewer may see their own pending comments and edits; their presence does not establish public visibility. publicOnly=1 returns the public view without viewer data. Invalid session credentials fall back to the anonymous view. limit caps root branches; replyLimit caps branches per parent. Hidden connectors appear as placeholders.",
+            "Supply markerId or comma-separated markerIds. A signed-in viewer may see their own pending comments and edits; their presence does not establish public visibility. publicOnly=1 returns the public view without viewer data and allows complete reads to be cached. Ordinary reads use private, no-store. Invalid session credentials fall back to the anonymous view. limit caps root branches; replyLimit caps branches per parent. Hidden connectors appear as placeholders.",
         }),
         rateLimit("public"),
         async (c) => {
@@ -114,8 +114,9 @@ export function createRoutes() {
             cookie: c.req.header("cookie"),
             authorization: c.req.header("authorization"),
           };
-          if (parsed.data.publicOnly === "1" || !hasAuthCredentials(credentials)) {
-            return publicReadResponse(await publicResponsePromise);
+          const publicOnly = parsed.data.publicOnly === "1";
+          if (publicOnly || !hasAuthCredentials(credentials)) {
+            return publicReadResponse(await publicResponsePromise, publicOnly);
           }
 
           const [publicResponse, identity] = await Promise.all([

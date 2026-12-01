@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createApp } from "@/app";
 import { PublicReadCache } from "@/publicRead/origin/entrypoint";
-import type { PublicSubmissionComment } from "@/repositories/submission/types";
+import type {
+  PublicSubmissionComment,
+  PublicSubmissionImage,
+} from "@/repositories/submission/types";
 import { runWithAuthRequest } from "@/services/auth/betterAuth";
 import { createMockBindings, type MockBindings } from "@/test/bindings";
 import { createTestDatabase, type TestDatabase } from "@/test/database/createTestDatabase";
@@ -103,10 +106,8 @@ describe("personalized UGC cache overlays", () => {
     database.sqlite.exec(
       "INSERT INTO ugc_submission_upvotes (submission_id, user_id, active) VALUES ('image-1', 'viewer', 1), ('not-returned', 'viewer', 1)",
     );
-    const response = await request(
-      "/images?markerIds=marker-1,marker-2&scope=prod&limit=1",
-      viewerHeaders,
-    );
+    const path = "/images?markerIds=marker-1,marker-2&scope=prod&limit=1";
+    const response = await request(path, viewerHeaders);
     expect(reactionQueries()).toHaveLength(1);
     expect(reactionQueries()[0]!.values).toEqual([
       "viewer",
@@ -118,6 +119,15 @@ describe("personalized UGC cache overlays", () => {
     expect(await response.json()).toMatchObject({
       items: [{ id: "image-1", upvoted: true, flagged: false }],
     });
+    const publicOnly = await request(`${path}&publicOnly=1`, viewerHeaders);
+    expect(publicOnly.headers.get("cache-control")).toMatch(/^public, max-age=\d+$/);
+    const anonymous = await request(path);
+    expect(anonymous.headers.get("cache-control")).toBe("private, no-store");
+    const publicPayload = (await publicOnly.json()) as { items: PublicSubmissionImage[] };
+    expect(publicPayload).toMatchObject({ items: [{ id: "image-1" }] });
+    expect(publicPayload.items[0]).not.toHaveProperty("upvoted");
+    expect(await anonymous.json()).toEqual(publicPayload);
+    expect(reactionQueries()).toHaveLength(1);
   });
 
   it("includes returned nested replies in reaction lookups while preserving pending roots", async () => {
@@ -144,7 +154,8 @@ describe("personalized UGC cache overlays", () => {
     database.sqlite
       .exec(`INSERT INTO ugc_submission_votes (submission_id, user_id, value) VALUES ('nested', 'viewer', -1), ('root', 'other', 1);
       INSERT INTO ugc_submission_flags (submission_id, user_id, active) VALUES ('nested', 'viewer', 1), ('root', 'other', 1);`);
-    const response = await request("/comments?markerId=marker-1", viewerHeaders);
+    const path = "/comments?markerId=marker-1";
+    const response = await request(path, viewerHeaders);
     expect(reactionQueries()).toHaveLength(1);
     expect(reactionQueries()[0]!.values).toEqual([
       "viewer",
@@ -173,13 +184,21 @@ describe("personalized UGC cache overlays", () => {
         expect.objectContaining({ id: "pending-reply", status: "pending_openai" }),
       ],
     });
-    const anonymous = await request("/comments?markerId=marker-1");
+    const anonymous = await request(path);
+    expect(anonymous.headers.get("cache-control")).toBe("private, no-store");
     const publicPayload = (await anonymous.json()) as { items: PublicSubmissionComment[] };
     expect(publicPayload.items.map((item) => item.id)).toEqual(["root"]);
     expect(publicPayload.items[0]!.replies[0]).toMatchObject({
       replyCount: 1,
       replies: [expect.objectContaining({ id: "nested" })],
     });
+    const publicNested = publicPayload.items[0]!.replies[0]!.replies[0];
+    expect(publicNested).not.toHaveProperty("viewerVote");
+    expect(publicNested).not.toHaveProperty("flagged");
+    const publicOnly = await request(`${path}&publicOnly=1`, viewerHeaders);
+    expect(publicOnly.headers.get("cache-control")).toMatch(/^public, max-age=\d+$/);
+    expect(await publicOnly.json()).toEqual(publicPayload);
+    expect(reactionQueries()).toHaveLength(1);
     expect(response.headers.get("cache-control")).toBe("private, no-store");
   });
 
@@ -221,14 +240,14 @@ describe("personalized UGC cache overlays", () => {
   );
 
   it.each(["images", "comments"])(
-    "keeps public cache policy when %s identity is absent",
+    "keeps the anonymous %s fallback private when credentials are invalid",
     async (kind) => {
       workersCache.fetch.mockImplementation(async () => Response.json({ items: [] }));
       const response = await request(`/${kind}?markerId=marker-1`, {
         authorization: "Bearer invalid-session",
       });
       expect(await response.json()).toEqual({ items: [] });
-      expect(response.headers.get("cache-control")).toMatch(/^public, max-age=\d+$/);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
       expect(submissionQueries()).toEqual([]);
     },
   );
@@ -243,7 +262,9 @@ describe("personalized UGC cache overlays", () => {
           publicOnly ? viewerHeaders : undefined,
         );
         expect(response.status).toBe(200);
-        expect(response.headers.get("cache-control")).toMatch(/^public, max-age=\d+$/);
+        expect(response.headers.get("cache-control")).toBe(
+          publicOnly ? `public, max-age=${kind === "images" ? 10 : 5}` : "private, no-store",
+        );
       }
       expect(database.queries).toEqual([]);
     },

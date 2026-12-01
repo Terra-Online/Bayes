@@ -48,7 +48,7 @@ describe("public image cache responses", () => {
       cacheNamespace: "prod" as const,
       assetBaseUrl: "https://assets.example",
     };
-    const failed = publicReadResponse(await readPublicImagesFromWorkersCache(payload));
+    const failed = publicReadResponse(await readPublicImagesFromWorkersCache(payload), true);
     expect(failed.status).toBe(502);
     expect(failed.headers.get("cache-control")).toBe("private, no-store");
     expect(await failed.json()).toEqual({
@@ -56,7 +56,7 @@ describe("public image cache responses", () => {
       message: "Public cache reads failed.",
     });
 
-    const recovered = publicReadResponse(await readPublicImagesFromWorkersCache(payload));
+    const recovered = publicReadResponse(await readPublicImagesFromWorkersCache(payload), true);
     expect(recovered.status).toBe(200);
     expect(recovered.headers.get("cache-control")).toMatch(/^public, max-age=\d+$/);
     expect(await recovered.json()).toEqual({ items: [image] });
@@ -76,6 +76,7 @@ describe("public image cache responses", () => {
         cacheNamespace: "prod",
         assetBaseUrl: "https://assets.example",
       }),
+      true,
     );
     expect(response.status).toBe(200);
     // Caching a partial list would hide the failed marker even after it recovers.
@@ -102,6 +103,7 @@ describe("public image cache responses", () => {
         cacheNamespace: "prod",
         assetBaseUrl: "https://assets.example",
       }),
+      true,
     );
     expect(response.status).toBe(503);
     expect(response.headers.get("retry-after")).toBe("5");
