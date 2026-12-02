@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as authFactory from "@/services/auth/betterAuth/createAuth";
+import { serializeBrowserSessionCookie } from "@/services/auth/browserSession";
 import { createMockBindings } from "@/test/bindings";
 import { insertAuthenticatedUser, type AuthenticatedUserFixture } from "@/test/fixtures/auth";
 import { createAuthCacheFixture, type AuthCacheFixture } from "@/test/fixtures/authCache";
@@ -61,6 +62,27 @@ describe("request-owned auth lookups", () => {
     await expect(resolveAuthIdentity(env, query)).resolves.toMatchObject({ uid: owner.user.uid });
     invalidateSessionCache(env, owner.headers);
     await expect(resolveAuthIdentity(env, query)).rejects.toMatchObject({ code: "TOKEN_EXPIRED" });
+  });
+
+  it("verifies mixed credentials on every read and clears both single-credential caches on sign-out", async () => {
+    const env = fixture.external.bindings;
+    const cookie = await serializeBrowserSessionCookie(authFactory.createAuth(env), {
+      token: owner.headers.authorization.slice(7),
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    const browser = { cookie: cookie.split(";")[0] };
+    const mixed = { ...browser, ...owner.headers };
+
+    for (const headers of [mixed, owner.headers, browser, mixed]) {
+      expect((await fixture.request(overview, headers)).status).toBe(200);
+    }
+    expect(sessionReads()).toHaveLength(4);
+    expect(profileReads()).toHaveLength(4);
+
+    expect((await fixture.request("/auth/v1/sign-out", mixed, "POST")).status).toBe(200);
+    for (const headers of [owner.headers, browser]) {
+      expect((await fixture.request(overview, headers)).status).toBe(401);
+    }
   });
 
   it("does not join another request's pending identity lookup, and can retry failure", async () => {

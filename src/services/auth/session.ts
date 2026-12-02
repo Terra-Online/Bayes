@@ -78,12 +78,16 @@ export async function resolveAuthUser(
 
 // Clear both cached projections for these credentials.
 export function invalidateSessionCache(env: Bindings, credentials: AuthCredentials): void {
-  const cacheKey = getAuthCacheKey(credentials);
-  if (cacheKey) {
-    const cache = getAuthCache(env);
-    cache.revision += 1;
-    cache.users.delete(cacheKey);
-    cache.identities.delete(cacheKey);
+  const { cookie, ...token } = credentials;
+  const keys = [getAuthCacheKey({ cookie }), getAuthCacheKey(token)].filter((key) => key !== null);
+  if (keys.length === 0) {
+    return;
+  }
+  const cache = getAuthCache(env);
+  cache.revision += 1;
+  for (const key of keys) {
+    cache.users.delete(key);
+    cache.identities.delete(key);
   }
 }
 
@@ -184,13 +188,13 @@ function getAuthCache(env: Bindings): AuthCache {
 }
 
 function getAuthCacheKey(credentials: AuthCredentials): string | null {
-  const authorization = resolveAuthorization(credentials)?.trim();
-  if (authorization) {
-    return `authorization:${authorization}`;
-  }
-
   const cookie = credentials.cookie?.trim();
-  return cookie ? `cookie:${cookie}` : null;
+  const authorization = resolveAuthorization(credentials)?.trim();
+  if (cookie) {
+    // Better Auth receives both headers. Neither alone identifies the verified session.
+    return authorization === undefined ? `cookie:${cookie}` : null;
+  }
+  return authorization ? `authorization:${authorization}` : null;
 }
 
 function pruneAuthCache(cache: Map<string, { expiresAt: number }>, now: number): void {
