@@ -12,6 +12,7 @@ export const registrationReportSchema = z.object({
   firstRegistrationDate: z.string().nullable(),
   lastRegistrationDate: z.string().nullable(),
   daily: z.array(dailyCount),
+  hourly: z.array(dailyCount.extend({ hour: z.number().int().min(0).max(23) })),
   sources: z.array(z.object({ source: z.string(), count: z.number() })),
 }) satisfies z.ZodType<UserRegistrationReport>;
 export const translationReportSchema = z.object({

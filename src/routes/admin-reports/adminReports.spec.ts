@@ -100,7 +100,7 @@ describe("administrator reports HTTP", () => {
   it("counts users before their first business visit and attributes linked logins to the earliest account", async () => {
     seedMember("github-user", "n", "2026-09-02T10:00:00.000Z");
     seedMember("email-user", "n", "2026-09-02T11:00:00.000Z");
-    insertUser(database.sqlite, { uid: "legacy-user", created_at: "2026-09-03T10:00:00.000Z" });
+    insertUser(database.sqlite, { uid: "legacy-user", created_at: "2026-09-03T00:30:00+08:00" });
     insertAuthUser(database.sqlite, { id: "new-user" });
     // Linked accounts do not add people. Equal account times resolve by account
     // ID; a newly created identity is already a registered user.
@@ -122,11 +122,17 @@ describe("administrator reports HTTP", () => {
       generatedAt: expect.any(String),
       totalUsers: 5,
       firstRegistrationDate: "2026-09-01",
-      lastRegistrationDate: "2026-09-03",
+      lastRegistrationDate: "2026-09-02",
       daily: [
         { date: "2026-09-01", count: 2 },
-        { date: "2026-09-02", count: 2 },
-        { date: "2026-09-03", count: 1 },
+        { date: "2026-09-02", count: 3 },
+      ],
+      hourly: [
+        { date: "2026-09-01", hour: 0, count: 1 },
+        { date: "2026-09-01", hour: 10, count: 1 },
+        { date: "2026-09-02", hour: 10, count: 1 },
+        { date: "2026-09-02", hour: 11, count: 1 },
+        { date: "2026-09-02", hour: 16, count: 1 },
       ],
       sources: [
         { source: "unknown", count: 2 },
