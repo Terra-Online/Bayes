@@ -6,6 +6,7 @@ import { readSessionUser, formatPublicUid } from "@/repositories/users";
 import {
   buildSessionCredentialHeaders,
   createAuth,
+  hasSessionCookie,
   hasSessionCredentials,
   sameAuthCacheEnvironment,
 } from "@/services/auth/betterAuth";
@@ -79,7 +80,9 @@ export async function resolveAuthUser(
 // Clear both cached projections for these credentials.
 export function invalidateSessionCache(env: Bindings, credentials: AuthCredentials): void {
   const { cookie, ...token } = credentials;
-  const keys = [getAuthCacheKey({ cookie }), getAuthCacheKey(token)].filter((key) => key !== null);
+  const keys = [getAuthCacheKey(env, { cookie }), getAuthCacheKey(env, token)].filter(
+    (key) => key !== null,
+  );
   if (keys.length === 0) {
     return;
   }
@@ -158,7 +161,7 @@ export async function readSession(
 
 function beginAuthLookup(env: Bindings, credentials: AuthCredentials): AuthLookup {
   const now = Date.now();
-  const key = getAuthCacheKey(credentials);
+  const key = getAuthCacheKey(env, credentials);
   const cache = getAuthCache(env);
   return { env, cache, key, revision: cache.revision, now };
 }
@@ -187,14 +190,17 @@ function getAuthCache(env: Bindings): AuthCache {
   return cache;
 }
 
-function getAuthCacheKey(credentials: AuthCredentials): string | null {
+function getAuthCacheKey(env: Bindings, credentials: AuthCredentials): string | null {
   const cookie = credentials.cookie?.trim();
   const authorization = resolveAuthorization(credentials)?.trim();
-  if (cookie) {
-    // Better Auth receives both headers. Neither alone identifies the verified session.
-    return authorization === undefined ? `cookie:${cookie}` : null;
+  if (authorization === undefined) {
+    return cookie ? `cookie:${cookie}` : null;
   }
-  return authorization ? `authorization:${authorization}` : null;
+  // Only Better Auth session cookies can affect which user a Bearer request resolves.
+  if (!authorization || (cookie && hasSessionCookie(env, cookie))) {
+    return null;
+  }
+  return `authorization:${authorization}`;
 }
 
 function pruneAuthCache(cache: Map<string, { expiresAt: number }>, now: number): void {

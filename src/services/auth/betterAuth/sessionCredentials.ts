@@ -26,22 +26,21 @@ function getSessionCookieNames(env: Bindings): readonly string[] {
   return names;
 }
 
-function cookieHeaderHasName(header: string, name: string): boolean {
+export function hasSessionCookie(env: Bindings, header: string): boolean {
+  const names = getSessionCookieNames(env);
   let start = 0;
-  while (start < header.length) {
+  let equals = header.indexOf("=");
+  while (equals !== -1) {
     const separator = header.indexOf(";", start);
     const end = separator === -1 ? header.length : separator;
-    let cursor = start;
-    while (cursor < end && header.charCodeAt(cursor) <= 0x20) {
-      cursor += 1;
+    if (equals < end) {
+      // Better Auth trims cookie names on both sides of the separator.
+      if (names.includes(header.slice(start, equals).trim())) {
+        return true;
+      }
+      equals = header.indexOf("=", end + 1);
     }
-    if (header.startsWith(name, cursor) && header.charCodeAt(cursor + name.length) === 61) {
-      return true;
-    }
-    if (separator === -1) {
-      break;
-    }
-    start = separator + 1;
+    start = end + 1;
   }
   return false;
 }
@@ -50,11 +49,7 @@ export function hasSessionCredentials(env: Bindings, credentials: AuthCredential
   if (resolveAuthorization(credentials)?.trim()) {
     return true;
   }
-  const raw = credentials.cookie;
-  if (!raw) {
-    return false;
-  }
-  return getSessionCookieNames(env).some((name) => cookieHeaderHasName(raw, name));
+  return Boolean(credentials.cookie && hasSessionCookie(env, credentials.cookie));
 }
 
 // Only session-reading paths call this conversion. An explicitly supplied

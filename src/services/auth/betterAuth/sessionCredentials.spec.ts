@@ -25,6 +25,9 @@ describe("session credential presence", () => {
         ).toBe(true);
         // Malformed and expired credentials must reach the auth library for verification.
         expect(hasSessionCredentials(env, { cookie: `${name}=invalid` })).toBe(true);
+        expect(
+          hasSessionCredentials(env, { cookie: `analytics=abc; ${name} = token.signature` }),
+        ).toBe(true);
       }
       expect(
         hasSessionCredentials(env, { cookie: "analytics=abc; cf_clearance=xyz; session=test" }),

@@ -64,6 +64,27 @@ describe("request-owned auth lookups", () => {
     await expect(resolveAuthIdentity(env, query)).rejects.toMatchObject({ code: "TOKEN_EXPIRED" });
   });
 
+  it("reuses the Bearer cache across changes to non-session cookies", async () => {
+    for (const headers of [
+      { ...owner.headers, cookie: "analytics=first; cf_clearance=one" },
+      owner.headers,
+      { ...owner.headers, cookie: "cf_clearance=two; analytics=second" },
+    ]) {
+      expect((await fixture.request(overview, headers)).status).toBe(200);
+    }
+    expect({ sessions: sessionReads().length, profiles: profileReads().length }).toEqual({
+      sessions: 1,
+      profiles: 1,
+    });
+    const signedOut = await fixture.request(
+      "/auth/v1/sign-out",
+      { ...owner.headers, cookie: "analytics=last" },
+      "POST",
+    );
+    expect(signedOut.status).toBe(200);
+    expect((await fixture.request(overview, owner.headers)).status).toBe(401);
+  });
+
   it("verifies mixed credentials on every read and clears both single-credential caches on sign-out", async () => {
     const env = fixture.external.bindings;
     const cookie = await serializeBrowserSessionCookie(authFactory.createAuth(env), {
