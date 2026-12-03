@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createApp } from "@/app";
 import { D1HeatmapObjectStore } from "@/repositories/heatmap/objectStore";
 import { hourMs, utcHour } from "@/services/heatmap/contract";
+import { runHeatmapMaintenance } from "@/services/heatmap/publisher";
 import { encodeTile } from "@/services/heatmap/tile";
 import { createMockBindings } from "@/test/bindings";
 import {
@@ -149,6 +150,11 @@ it("reports only the published hours still available on the oldest calendar date
   const expired = await request(calendar);
   expect((await expired.json<{ days: unknown[] }>()).days).toEqual([
     { date: "2026-12-02", releasedCount: null, publishedHours: 0, complete: false },
+  ]);
+  await runHeatmapMaintenance(env);
+  expect(heatmapDb.sqlite.prepare("SELECT released_count FROM hm_release").all()).toEqual([]);
+  expect(heatmapDb.sqlite.prepare("SELECT released_count FROM hm_day").all()).toEqual([
+    { released_count: 12 },
   ]);
 });
 

@@ -31,6 +31,7 @@ CREATE TABLE hm_release (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (epoch, scene, hour)
 );
+CREATE INDEX idx_hm_release_expiry ON hm_release (hour) WHERE state = 'published';
 
 CREATE TABLE hm_head (
   epoch TEXT NOT NULL,

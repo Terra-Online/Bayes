@@ -24,6 +24,7 @@ import {
   coverHours,
   heatmapSceneIds,
   hourMs,
+  hoursPerDay,
   maxDetailHours,
   presetHours,
   sealableThrough,
@@ -241,6 +242,7 @@ export async function runHeatmapMaintenance(env: Bindings, timestamp = Date.now(
       receipts: currentHour - config.receiptTtlHours,
       counters: currentHour - config.counterTtlHours,
       objects: oldestPending * hourMs,
+      releasedHours: currentHour - config.detailRetentionDays * hoursPerDay,
     });
   }
 }

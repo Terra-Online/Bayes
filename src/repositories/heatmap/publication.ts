@@ -207,7 +207,7 @@ export async function oldestUnfinishedHour(db: D1Database, through: number): Pro
 
 export function cleanHeatmap(
   db: D1Database,
-  cutoffs: { receipts: number; counters: number; objects: number },
+  cutoffs: { receipts: number; counters: number; objects: number; releasedHours: number },
 ): Promise<D1Result[]> {
   return db.batch([
     db
@@ -230,6 +230,14 @@ export function cleanHeatmap(
        )`,
       )
       .bind(cutoffs.counters),
+    db
+      .prepare(
+        `DELETE FROM hm_release WHERE (epoch, scene, hour) IN (
+         SELECT epoch, scene, hour FROM hm_release
+         WHERE state = 'published' AND hour < ? ORDER BY hour LIMIT 8192
+       )`,
+      )
+      .bind(cutoffs.releasedHours),
     db
       .prepare(
         `DELETE FROM hm_object WHERE key IN (
