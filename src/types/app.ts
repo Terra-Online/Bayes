@@ -5,6 +5,19 @@ export type Role = "n" | "p" | "a" | "s" | "r";
 
 export interface Bindings {
   DB: D1Database;
+  HEATMAP_DB?: D1Database;
+  R2_HEATMAP?: R2Bucket;
+  HEATMAP_RECEIPT_SECRET?: string;
+  HEATMAP_POLICY_EPOCH?: string;
+  HEATMAP_NOTICE_VERSION?: string;
+  HEATMAP_DEFAULT_ENABLED?: string;
+  HEATMAP_INGEST_ENABLED?: string;
+  HEATMAP_PUBLISH_ENABLED?: string;
+  HEATMAP_MIN_CONTRIBUTORS?: string;
+  HEATMAP_SEAL_GRACE_MINUTES?: string;
+  HEATMAP_RECEIPT_TTL_HOURS?: string;
+  HEATMAP_COUNTER_TTL_HOURS?: string;
+  HEATMAP_DETAIL_RETENTION_DAYS?: string;
   UGC_BUCKET: R2Bucket;
   OEM_KV?: KVNamespace;
   OEM_USER_DO: DurableObjectNamespace;

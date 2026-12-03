@@ -2,6 +2,17 @@ import { createHash } from "node:crypto";
 
 const textEncoder = new TextEncoder();
 
+export type SigningKeyScope = {
+  secret?: string;
+  subtle?: SubtleCrypto;
+  key?: CryptoKey;
+  pending?: { secret: string; subtle: SubtleCrypto; promise: Promise<CryptoKey> };
+};
+
+export function createSigningKeyScope(): SigningKeyScope {
+  return {};
+}
+
 export function getEndfieldTimestamp(): string {
   return String(Math.floor((Date.now() - 2_000) / 1000));
 }
@@ -12,8 +23,8 @@ export function toHex(bytes: Uint8Array): string {
     .join("");
 }
 
-export async function hmacSha256Hex(message: string, secret: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
+async function importSigningKey(subtle: SubtleCrypto, secret: string): Promise<CryptoKey> {
+  return subtle.importKey(
     "raw",
     textEncoder.encode(secret),
     {
@@ -23,8 +34,49 @@ export async function hmacSha256Hex(message: string, secret: string): Promise<st
     false,
     ["sign"],
   );
+}
 
-  const signature = await crypto.subtle.sign("HMAC", key, textEncoder.encode(message));
+async function getSigningKey(
+  subtle: SubtleCrypto,
+  secret: string,
+  keys?: SigningKeyScope,
+): Promise<CryptoKey> {
+  if (!keys) {
+    return importSigningKey(subtle, secret);
+  }
+  if (keys.secret === secret && keys.subtle === subtle && keys.key) {
+    return keys.key;
+  }
+  if (keys.pending?.secret === secret && keys.pending.subtle === subtle) {
+    return keys.pending.promise;
+  }
+
+  keys.secret = secret;
+  keys.subtle = subtle;
+  keys.key = undefined;
+  const pending = { secret, subtle, promise: importSigningKey(subtle, secret) };
+  keys.pending = pending;
+  try {
+    const key = await pending.promise;
+    if (keys.pending === pending) {
+      keys.key = key;
+    }
+    return key;
+  } finally {
+    if (keys.pending === pending) {
+      keys.pending = undefined;
+    }
+  }
+}
+
+export async function hmacSha256Hex(
+  message: string,
+  secret: string,
+  keys?: SigningKeyScope,
+): Promise<string> {
+  const subtle = crypto.subtle;
+  const key = await getSigningKey(subtle, secret, keys);
+  const signature = await subtle.sign("HMAC", key, textEncoder.encode(message));
   return toHex(new Uint8Array(signature));
 }
 
@@ -34,6 +86,7 @@ export async function getSignature(
   token: string,
   body = "",
   deviceId = "",
+  keys?: SigningKeyScope,
 ): Promise<string> {
   const dId = deviceId ? `B${deviceId}` : "";
   const headerJson = JSON.stringify({
@@ -43,7 +96,7 @@ export async function getSignature(
     vName: "1.0.0",
   });
 
-  const hmacHex = await hmacSha256Hex(path + body + timestamp + headerJson, token);
+  const hmacHex = await hmacSha256Hex(path + body + timestamp + headerJson, token, keys);
   return createHash("md5").update(hmacHex).digest("hex");
 }
 

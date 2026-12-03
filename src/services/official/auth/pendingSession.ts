@@ -40,11 +40,10 @@ export async function savePendingSession(
 
 export async function readPendingSession(
   dependencies: PendingSessionDependencies,
-  uid: string,
-  flowId: string,
+  key: string,
 ): Promise<PendingEndfieldSession> {
   const redis = dependencies.redis();
-  const raw = await readPendingRecord(redis, await dependencies.key(uid, flowId));
+  const raw = await readPendingRecord(redis, key);
   if (!raw) {
     throw new ApiError(
       410,
@@ -67,9 +66,8 @@ export async function readPendingSession(
 
 export async function deletePendingSession(
   dependencies: PendingSessionDependencies,
-  uid: string,
-  flowId: string,
+  key: string,
 ): Promise<void> {
   const redis = dependencies.redis();
-  await deletePendingRecord(redis, await dependencies.key(uid, flowId));
+  await deletePendingRecord(redis, key);
 }

@@ -19,6 +19,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 it("normalizes the provider's HTTP coordinates and sends the selected Skport role", async () => {
@@ -98,4 +99,18 @@ it("reports both availability failures after malformed HTTP position and allows 
     isOnline: true,
     mapId: "map01",
   });
+});
+
+it("shares a signing key across the HTTP attempt, socket token request, and upgrade", async () => {
+  const importKey = vi.spyOn(crypto.subtle, "importKey");
+  gameFetch
+    .mockResolvedValueOnce(Response.json({ code: 503 }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ code: 0, data: { token: "socket-grant" } }))
+    .mockResolvedValueOnce(new Response("upgrade rejected", { status: 401 }));
+  await expect(getEndfieldPosition(account)).rejects.toMatchObject({
+    status: 401,
+    code: "ENDFIELD_POSITION_SOCKET_UNAVAILABLE",
+  });
+  expect(gameFetch).toHaveBeenCalledTimes(3);
+  expect(importKey).toHaveBeenCalledOnce();
 });

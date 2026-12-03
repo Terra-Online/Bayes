@@ -1,5 +1,8 @@
 import type { DecryptedBinding } from "@/services/official/auth/types";
-import { getEndfieldPosition } from "@/services/official/client/positionSocket";
+import {
+  getEndfieldPosition,
+  type EndfieldPositionRequest,
+} from "@/services/official/client/positionSocket";
 import { getLocatorCache, writePositionCache } from "@/services/official/locator/cache";
 import type { PositionCacheEntry } from "@/services/official/locator/types";
 import type { Bindings } from "@/types/app";
@@ -18,6 +21,7 @@ export async function refreshPositionCache(
   { env, requests }: PositionRefreshDependencies,
   key: string,
   binding: DecryptedBinding,
+  upstream: Pick<EndfieldPositionRequest, "signal" | "signingKeys" | "timing"> = {},
 ): Promise<PositionCacheEntry> {
   const pending = requests.get(key);
   if (pending) {
@@ -33,6 +37,9 @@ export async function refreshPositionCache(
     token: binding.token,
     wsBaseUrl: binding.wsBaseUrl,
     deviceProfile: binding.deviceProfile,
+    signal: upstream.signal,
+    signingKeys: upstream.signingKeys,
+    timing: upstream.timing,
   }).then((data) => {
     const entry = { data, refreshedAt: Date.now() };
     if (getLocatorCache(env) === cache && cache.revision === revision) {

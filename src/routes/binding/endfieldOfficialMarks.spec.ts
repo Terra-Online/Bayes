@@ -4,6 +4,7 @@ import { decryptSecret } from "@/lib/crypto";
 import { testAuthConfig } from "@/test/fixtures/auth";
 import {
   createEndfieldHttpFixture,
+  endfieldCatalogResponse,
   type EndfieldHttpFixture,
   talosRole,
   wulingRole,
@@ -64,6 +65,170 @@ function bothMapRequests() {
 }
 
 describe("official marks through HTTP", () => {
+  it("checks a positive expected binding version before making either upstream call", async () => {
+    await fixture.bind();
+    fixture.external.mockClear();
+    for (const value of ["0", "-1", "abc", "1.5", "1e0"]) {
+      await fixture.expectError(
+        await fixture.request(`/sync/v1/official?expectedVersion=${value}`),
+        422,
+        "VALIDATION_ERROR",
+      );
+    }
+    await fixture.expectError(
+      await fixture.request("/sync/v1/official?expectedVersion=2"),
+      409,
+      "ENDFIELD_BINDING_VERSION_CONFLICT",
+    );
+    expect(fixture.external).not.toHaveBeenCalled();
+    fixture.upstreamMaps();
+    const response = await fixture.request("/sync/v1/official?expectedVersion=1");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ binding: { bindingVersion: 1 } });
+    expect(fixture.external).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects a switch during the two map reads even when both official responses succeed", async () => {
+    const flow = await fixture.startFlow();
+    expect((await fixture.selectRole(flow)).status).toBe(200);
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const readMaps: string[] = [];
+    fixture.external.mockImplementation(async (url) => {
+      const target = new URL(String(url));
+      if (target.pathname === "/api/v1/game/player/binding") {
+        return endfieldCatalogResponse([talosRole, wulingRole]);
+      }
+      expect(target.pathname).toBe("/web/v1/game/endfield/map/mark/list");
+      expect(target.searchParams.get("roleId")).toBe(talosRole.roleId);
+      readMaps.push(target.searchParams.get("mapId")!);
+      await hold;
+      return Response.json({ code: 0, data: [] });
+    });
+
+    const operation = fixture.request("/sync/v1/official?expectedVersion=1");
+    try {
+      await vi.waitFor(() => expect(readMaps).toHaveLength(2));
+      const switched = await fixture.request("/binding/v1/endfield/switch-role", {
+        provider: "skland",
+        serverId: wulingRole.serverId,
+        roleId: wulingRole.roleId,
+        expectedVersion: 1,
+      });
+      expect(switched.status).toBe(200);
+    } finally {
+      release();
+    }
+    await fixture.expectError(await operation, 409, "ENDFIELD_BINDING_VERSION_CONFLICT");
+    expect(readMaps.sort()).toEqual(["map01", "map02"]);
+  });
+
+  it("keeps a suspended account refresh scoped to its original account after a switch", async () => {
+    const flowB = await fixture.startFlow("owner", [wulingRole], "code", {
+      provider: "skport",
+      cred: "cred-b",
+      signingToken: "token-b",
+    });
+    expect((await fixture.selectRole(flowB, wulingRole)).status).toBe(200);
+    await fixture.bind();
+    const accountA = fixture.storedBinding()?.account_id;
+
+    let release!: () => void;
+    let refreshStarted = false;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const bothReady = bothMapRequests();
+    const readMaps: string[] = [];
+    fixture.external.mockImplementation(async (input, init) => {
+      const request = new Request(input, init);
+      const target = new URL(request.url);
+      if (target.pathname === "/web/v1/auth/refresh") {
+        expect(request.headers.get("cred")).toBe("player-credential");
+        refreshStarted = true;
+        await hold;
+        return Response.json({ code: 0, data: { token: "new-a-token" } });
+      }
+      if (target.pathname === "/api/v1/game/player/binding") {
+        expect(request.headers.get("cred")).toBe("cred-b");
+        return endfieldCatalogResponse([wulingRole]);
+      }
+      expect(target.pathname).toBe("/web/v1/game/endfield/map/mark/list");
+      expect(target.searchParams.get("roleId")).toBe(talosRole.roleId);
+      expect(request.headers.get("cred")).toBe("player-credential");
+      readMaps.push(target.searchParams.get("mapId")!);
+      await bothReady(target);
+      return Response.json({ code: 10000 });
+    });
+
+    const operation = fixture.request("/sync/v1/official?expectedVersion=2");
+    let switched: ReturnType<EndfieldHttpFixture["storedBinding"]>;
+    try {
+      await vi.waitFor(() => expect(refreshStarted).toBe(true));
+      const response = await fixture.request("/binding/v1/endfield/switch-role", {
+        provider: "skport",
+        serverId: wulingRole.serverId,
+        roleId: wulingRole.roleId,
+        expectedVersion: 2,
+      });
+      expect(response.status).toBe(200);
+      switched = fixture.storedBinding();
+    } finally {
+      release();
+    }
+    await fixture.expectError(await operation, 409, "ENDFIELD_BINDING_VERSION_CONFLICT");
+    expect(readMaps.sort()).toEqual(["map01", "map02"]);
+    expect(fixture.storedBinding()).toEqual(switched);
+    expect(switched).toMatchObject({ provider: "skport", binding_version: 3 });
+    expect(
+      await decryptSecret(String(switched?.token_enc), testAuthConfig.BETTER_AUTH_SECRET),
+    ).toBe("token-b");
+    const normalized = fixture.database.sqlite
+      .prepare("SELECT token_enc, revision FROM endfield_binding_accounts WHERE account_id = ?")
+      .get(accountA!);
+    expect(normalized?.revision).toBe(2);
+    expect(
+      await decryptSecret(String(normalized?.token_enc), testAuthConfig.BETTER_AUTH_SECRET),
+    ).toBe("new-a-token");
+  });
+
+  it("discards a recovery grant for a different official UID before generating credentials", async () => {
+    const flow = await fixture.startFlow("owner", [talosRole], "token", {
+      officialUid: "owner-verified",
+    });
+    expect((await fixture.selectRole(flow)).status).toBe(200);
+    const before = fixture.storedBinding();
+    const bothReady = bothMapRequests();
+    const paths: string[] = [];
+    fixture.external.mockImplementation(async (input) => {
+      const target = new URL(String(input));
+      paths.push(target.pathname);
+      if (target.pathname === "/web/v1/game/endfield/map/mark/list") {
+        await bothReady(target);
+        return Response.json({ code: 10000 });
+      }
+      if (target.pathname === "/web/v1/auth/refresh") {
+        return Response.json({ code: 401 });
+      }
+      expect(target.pathname).toBe("/user/oauth2/v2/grant");
+      return Response.json({ status: 0, data: { code: "unrelated-code", uid: "another-owner" } });
+    });
+    await fixture.expectError(
+      await fixture.request("/sync/v1/official"),
+      401,
+      "ENDFIELD_CREDENTIAL_REJECTED",
+    );
+    expect(paths).toHaveLength(4);
+    expect(fixture.storedBinding()).toEqual(before);
+    expect(
+      fixture.database.sqlite
+        .prepare("SELECT official_uid, revision FROM endfield_binding_accounts")
+        .get(),
+    ).toEqual({ official_uid: "owner-verified", revision: 1 });
+  });
+
   it("uses the saved account token when ordinary credential refresh cannot recover sync", async () => {
     await fixture.bind("owner", talosRole, "token");
     const mapsReady = bothMapRequests();
@@ -246,6 +411,7 @@ describe("official marks through HTTP", () => {
         provider: "skland",
         serverId: 1,
         roleId: "talos-role",
+        bindingVersion: 1,
         nickname: "Talos Explorer",
         serverName: "Talos",
         updatedAt: expect.any(String),

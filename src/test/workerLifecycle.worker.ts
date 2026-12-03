@@ -1,19 +1,27 @@
 // Local workerd fixture for public reads, upstream sockets, and outbox delivery.
 import { Hono } from "hono";
 
+import { createApp } from "@/app";
 import { decryptSecret, encryptSecret } from "@/lib/crypto";
 import { ApiError } from "@/lib/errors";
 import { onAppError } from "@/middleware/error-handler";
 import { requestIdMiddleware } from "@/middleware/request-id";
 import { listCachedPublicCommentsByMarker } from "@/publicRead/origin/markerComments";
 import { listCachedPublicImagesByMarker } from "@/publicRead/origin/markerImages";
-import { updateBindingCredentials } from "@/repositories/binding/repository";
+import {
+  getBinding,
+  getBindingAccount,
+  saveBinding,
+  updateBindingCredentials,
+} from "@/repositories/binding/repository";
 import type { EndfieldBindingRow } from "@/repositories/binding/types";
+import { D1HeatmapObjectStore, R2HeatmapObjectStore } from "@/repositories/heatmap/objectStore";
 import { getNotificationById } from "@/repositories/notifications";
 import { createRoutes as positionRoutes } from "@/routes/locator/positionRoutes";
 import { createRoutes as notificationRoutes } from "@/routes/notify/createRoutes";
 import { handleNotificationLiveUpgrade } from "@/routes/notify/liveUpgrade";
 import { runWithAuthRequest } from "@/services/auth/betterAuth";
+import { runHeatmapMaintenance } from "@/services/heatmap/publisher";
 import { publishNotificationsCreated } from "@/services/notify/live";
 import { invalidateBindingCaches } from "@/services/official/auth/credentialCache";
 import { createEndfieldDeviceProfile } from "@/services/official/client/deviceProfile";
@@ -22,7 +30,6 @@ import {
   getEndfieldPosition,
   getEndfieldPositionFromSocket,
 } from "@/services/official/client/positionSocket";
-import { serializeEndfieldDeviceProfile } from "@/services/official/contract/deviceProfile";
 import type { EndfieldDeviceProfile } from "@/services/official/contract/deviceProfile";
 import { drainUserProgressStatsOutbox } from "@/services/progress/outbox";
 import type { AppEnv, Bindings } from "@/types/app";
@@ -38,6 +45,7 @@ interface FixtureEnv extends Bindings {
   STATS: Fetcher;
   KV: KVNamespace;
   DB: D1Database;
+  TEST_HEATMAP_R2?: R2Bucket;
 }
 
 // Production HTTP/auth and real notification DOs; only the remote game is replaced.
@@ -46,6 +54,7 @@ const connectionApp = new Hono<AppEnv>()
   .onError(onAppError)
   .route("/locator", positionRoutes())
   .route("/notify/v1", notificationRoutes());
+const heatmapApp = createApp();
 
 // Only external Stats routing is substituted. Unconfigured binding access fails loudly.
 function outboxBindings(env: FixtureEnv): Bindings {
@@ -146,6 +155,27 @@ const gameIdentity = {
 export default {
   async fetch(request: Request, env: FixtureEnv, ctx: ExecutionContext) {
     const path = new URL(request.url).pathname;
+    if (path === "/test-heatmap-publish") {
+      await runHeatmapMaintenance(env, Number(await request.text()));
+      return Response.json({ ok: true });
+    }
+    if (path === "/test-heatmap-copy" && env.HEATMAP_DB && env.TEST_HEATMAP_R2) {
+      const key = await request.text();
+      const source = new D1HeatmapObjectStore(env.HEATMAP_DB);
+      const target = new R2HeatmapObjectStore(env.TEST_HEATMAP_R2);
+      const object = (await source.getMany([key])).get(key);
+      if (!object) {
+        return new Response(null, { status: 404 });
+      }
+      await target.putMany([object]);
+      const copy = (await target.getMany(await target.list(key))).get(key)!;
+      return new Response(copy.body, {
+        headers: { ETag: copy.etag, "x-test-encoding": copy.encoding },
+      });
+    }
+    if (env.HEATMAP_DB && path.startsWith("/locator/")) {
+      return runWithAuthRequest(() => heatmapApp.fetch(request, env, ctx));
+    }
     if (path.startsWith("/locator/") || path.startsWith("/notify/")) {
       return runWithAuthRequest(async () => {
         const upgrade = await handleNotificationLiveUpgrade(request, env);
@@ -155,21 +185,17 @@ export default {
     if (path === "/seed-binding") {
       // Scenario setup uses production encryption, not a second crypto implementation.
       const profile = createEndfieldDeviceProfile("native-browser-device-1234567890");
-      await env.DB.prepare(
-        `INSERT INTO endfield_bindings
-         (uid, provider, role_id, server_id, cred_enc, token_enc, status)
-         VALUES ('user', 'skland', 'role', 1, ?1, ?2, 'enabled')`,
-      )
-        .bind(
-          await encryptSecret("cred", env.BETTER_AUTH_SECRET!),
-          await encryptSecret("token", env.BETTER_AUTH_SECRET!),
-        )
-        .run();
-      await env.DB.prepare(
-        "INSERT INTO endfield_role_device_profiles (role_id, device_profile) VALUES ('role', ?1)",
-      )
-        .bind(serializeEndfieldDeviceProfile(profile))
-        .run();
+      await saveBinding(
+        env.DB,
+        "user",
+        "skland",
+        { serverId: 1, roleId: "role", nickname: "", serverName: "" },
+        {
+          cred: await encryptSecret("cred", env.BETTER_AUTH_SECRET!),
+          token: await encryptSecret("token", env.BETTER_AUTH_SECRET!),
+        },
+        profile,
+      );
       invalidateBindingCaches(env, "user");
       return Response.json({ ok: true });
     }
@@ -225,22 +251,38 @@ export default {
       return env.PUBLIC_ORIGIN.fetch(new Request(url, request));
     }
     if (path.startsWith("/credential/")) {
-      const binding = await env.DB.prepare(
-        "SELECT * FROM endfield_bindings WHERE uid = 'user'",
-      ).first<EndfieldBindingRow>();
+      let binding = await getBinding(env.DB, "user");
       if (!binding) {
         throw new Error("Missing local binding fixture");
       }
+      if (!binding.account_id) {
+        // The persistence scenario seeds an active row before entering workerd.
+        await saveBinding(
+          env.DB,
+          binding.uid,
+          binding.provider,
+          { serverId: binding.server_id, roleId: binding.role_id, nickname: "", serverName: "" },
+          { cred: binding.cred_enc, token: binding.token_enc },
+        );
+        binding = await getBinding(env.DB, "user");
+      }
+      const account = binding?.account_id
+        ? await getBindingAccount(env.DB, "user", binding.account_id)
+        : null;
+      if (!account) {
+        throw new Error("Missing local binding account fixture");
+      }
       const profile = { deviceId: "new-device" } as EndfieldDeviceProfile;
       if (path.endsWith("stale")) {
-        await env.DB.prepare(
-          "UPDATE endfield_bindings SET token_enc = 'winner' WHERE uid = 'user'",
-        ).run();
+        await updateBindingCredentials(env.DB, {
+          account,
+          credEnc: account.cred_enc,
+          tokenEnc: "winner",
+        });
       }
       try {
         const updated = await updateBindingCredentials(env.DB, {
-          uid: "user",
-          binding,
+          account,
           credEnc: "new-cred",
           tokenEnc: "new-token",
           deviceProfile: profile,

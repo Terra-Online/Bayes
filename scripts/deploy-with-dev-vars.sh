@@ -146,6 +146,7 @@ echo "[deploy-with-dev-vars] Uploading secrets from $ENV_FILE and deploying with
 
 echo "[deploy-with-dev-vars] Applying remote backend D1 migrations"
 pnpm exec wrangler d1 migrations apply DB --remote
+pnpm exec wrangler d1 migrations apply HEATMAP_DB --remote
 
 if [[ ${#ARGS[@]} -gt 0 ]]; then
   pnpm exec wrangler deploy --keep-vars --secrets-file "$ENV_FILE" "${ARGS[@]}"

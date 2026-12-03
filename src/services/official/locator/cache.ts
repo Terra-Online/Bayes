@@ -1,4 +1,5 @@
 import type { EndfieldBindingRow } from "@/repositories/binding/types";
+import { clearHttpHeatmapSampler } from "@/services/heatmap/sampler";
 import type { PositionCacheEntry } from "@/services/official/locator/types";
 import type { Bindings } from "@/types/app";
 
@@ -38,10 +39,12 @@ function cacheValue<T>(cache: Map<string, T>, key: string, value: T): void {
 }
 
 export function deleteLocatorCaches(env: Bindings, uid: string): void {
+  clearHttpHeatmapSampler(env.DB, uid);
   const cache = getLocatorCache(env);
   cache.revision += 1;
+  const prefix = `[${JSON.stringify(uid)},`;
   for (const key of cache.positions.keys()) {
-    if (key.startsWith(`${uid}:`)) {
+    if (key.startsWith(prefix)) {
       cache.positions.delete(key);
     }
   }
@@ -55,6 +58,15 @@ export function writePositionCache(env: Bindings, key: string, entry: PositionCa
   cacheValue(getLocatorCache(env).positions, key, entry);
 }
 
-export function getPositionCacheKey(uid: string, binding: EndfieldBindingRow): string {
-  return [uid, binding.provider, binding.server_id, binding.role_id, binding.updated_at].join(":");
+export function getPositionCacheKey(
+  uid: string,
+  binding: Pick<EndfieldBindingRow, "provider" | "server_id" | "role_id" | "binding_version">,
+): string {
+  return JSON.stringify([
+    uid,
+    binding.provider,
+    Number(binding.server_id),
+    binding.role_id,
+    binding.binding_version,
+  ]);
 }

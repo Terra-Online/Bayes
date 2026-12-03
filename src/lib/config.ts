@@ -27,6 +27,22 @@ export interface RuntimeConfig {
   };
 }
 
+export type HeatmapConfig = {
+  policyEpoch: string;
+  noticeVersion: string;
+  defaultEnabled: boolean;
+  ingestEnabled: boolean;
+  publishEnabled: boolean;
+  receiptSecret?: string;
+  minContributors: number;
+  sealGraceMinutes: number;
+  receiptTtlHours: number;
+  counterTtlHours: number;
+  detailRetentionDays: number;
+};
+
+export const heatmapEpochPattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
 const DEFAULT_SESSION_TTL_SECONDS = 180 * 24 * 60 * 60;
 const DEFAULT_PROGRESS_TTL_SECONDS = 7 * 24 * 60 * 60;
 const DEFAULT_UPLOAD_URL_TTL_SECONDS = 15 * 60;
@@ -152,6 +168,24 @@ function normalizePrivateKey(value: string | undefined): string | undefined {
 
 export function getSessionTtlSeconds(env: Bindings): number {
   return parsePositiveInt(env.SESSION_TTL_SECONDS, DEFAULT_SESSION_TTL_SECONDS);
+}
+
+export function getHeatmapConfig(env: Bindings): HeatmapConfig {
+  const epoch = env.HEATMAP_POLICY_EPOCH?.trim() ?? "";
+  const sealGraceMinutes = Math.min(59, parsePositiveInt(env.HEATMAP_SEAL_GRACE_MINUTES, 5));
+  return {
+    policyEpoch: heatmapEpochPattern.test(epoch) ? epoch : "v1",
+    noticeVersion: env.HEATMAP_NOTICE_VERSION?.trim().slice(0, 64) || "heatmap-v1",
+    defaultEnabled: parseBoolean(env.HEATMAP_DEFAULT_ENABLED, true),
+    ingestEnabled: parseBoolean(env.HEATMAP_INGEST_ENABLED, false),
+    publishEnabled: parseBoolean(env.HEATMAP_PUBLISH_ENABLED, false),
+    receiptSecret: env.HEATMAP_RECEIPT_SECRET?.trim() || undefined,
+    minContributors: Math.max(5, parsePositiveInt(env.HEATMAP_MIN_CONTRIBUTORS, 5)),
+    sealGraceMinutes,
+    receiptTtlHours: Math.max(2, parsePositiveInt(env.HEATMAP_RECEIPT_TTL_HOURS, 2)),
+    counterTtlHours: parsePositiveInt(env.HEATMAP_COUNTER_TTL_HOURS, 48),
+    detailRetentionDays: Math.min(90, parsePositiveInt(env.HEATMAP_DETAIL_RETENTION_DAYS, 90)),
+  };
 }
 
 export function getUgcReadConfig(

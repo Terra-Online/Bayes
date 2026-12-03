@@ -1,8 +1,14 @@
-import { decryptSecret, encryptSecret } from "@/lib/crypto";
+import { raceAbort } from "@/lib/abort";
+import { decryptSecretWithKey, encryptSecretWithKey, getSecretAesKey } from "@/lib/crypto";
 import { ApiError } from "@/lib/errors";
-import { updateBindingCredentials } from "@/repositories/binding/repository";
-import { publicBinding } from "@/services/official/auth/publicBinding";
-import type { DecryptedBinding } from "@/services/official/auth/types";
+import {
+  getAccountRoleDeviceProfile,
+  getBinding,
+  getBindingAccount,
+  getBindingWithStoredDeviceProfile,
+  updateBindingCredentials,
+} from "@/repositories/binding/repository";
+import type { BindingSelection, EndfieldBindingAccountRow } from "@/repositories/binding/types";
 import {
   generateEndfieldCredByCode,
   grantEndfieldOAuthCode,
@@ -18,6 +24,10 @@ import {
   isEndfieldCredentialExpiredErrorCode,
   isEndfieldDeviceErrorCode,
 } from "@/services/official/client/positionParser";
+import {
+  parseEndfieldDeviceProfile,
+  type EndfieldDeviceProfile,
+} from "@/services/official/contract/deviceProfile";
 import type { Bindings } from "@/types/app";
 
 import {
@@ -26,10 +36,19 @@ import {
   readDecryptedBindingCache,
   writeDecryptedBindingCache,
 } from "./credentialCache";
-import { getBindingWithDeviceProfile } from "./deviceProfile";
+import {
+  createHistoricalDeviceProfile,
+  readHistoricalDeviceProfile,
+  resolveActiveDeviceProfile,
+  stripDeviceProfileJoin,
+} from "./deviceProfile";
+import { publicBinding } from "./publicBinding";
+import { bindingMismatch, bindingSelection, matchesBindingSelection } from "./selection";
+import type { CredentialValues, DecryptedAccountCredentials, DecryptedBinding } from "./types";
 
-// Create once per request or connection. Completed credentials use the separate short-lived cache.
-export type CredentialRecoveryScope = Map<string, Promise<DecryptedBinding>>;
+// Create once per request or connection. A recovery can be shared within one account,
+// while callers validate their own active selection before using the winning credentials.
+export type CredentialRecoveryScope = Map<string, Promise<DecryptedAccountCredentials>>;
 export type CredentialDependencies = {
   env: Bindings;
   recoveryScope: CredentialRecoveryScope;
@@ -51,56 +70,175 @@ export function getCredentialSecret(env: Bindings): string {
   return secret;
 }
 
-async function loadBindingCredentials(
+async function decryptCredentials(
+  row: Pick<EndfieldBindingAccountRow, "cred_enc" | "token_enc" | "account_token_enc">,
+  deviceProfile: EndfieldDeviceProfile,
+  secret: string,
+): Promise<CredentialValues> {
+  const key = await getSecretAesKey(secret);
+  const [cred, token, accountToken] = await Promise.all([
+    decryptSecretWithKey(row.cred_enc, key),
+    decryptSecretWithKey(row.token_enc, key),
+    row.account_token_enc
+      ? decryptSecretWithKey(row.account_token_enc, key).catch(() => undefined)
+      : undefined,
+  ]);
+  return { cred, token, accountToken, deviceProfile };
+}
+
+/** Reads the current projection before using any cached decrypted values. */
+export async function readActiveBindingCredentials(
+  input: { uid: string; expectedSelection?: Partial<BindingSelection> },
   env: Bindings,
-  uid: string,
-  options: { bypassCache?: boolean } = {},
+  options: { bypassCache?: boolean; signal?: AbortSignal } = {},
 ): Promise<DecryptedBinding> {
+  const { signal } = options;
+  signal?.throwIfAborted();
   const cache = getCredentialCache(env);
   const revision = cache.revision;
-  const cached = options.bypassCache ? null : readDecryptedBindingCache(env, uid);
-  if (cached) {
-    return cached;
-  }
-
-  const stored = await getBindingWithDeviceProfile(env.DB, uid);
+  const stored = await raceAbort(getBindingWithStoredDeviceProfile(env.DB, input.uid), signal);
+  signal?.throwIfAborted();
   if (!stored) {
     throw new ApiError(404, "ENDFIELD_BINDING_NOT_FOUND", "Endfield binding is not configured.");
   }
-  const { binding, deviceProfile } = stored;
-  if (binding.status !== "enabled") {
+  if (stored.status !== "enabled") {
     throw new ApiError(409, "ENDFIELD_BINDING_DISABLED", "Endfield binding is disabled.");
+  }
+  if (input.expectedSelection && !matchesBindingSelection(stored, input.expectedSelection)) {
+    throw bindingMismatch();
+  }
+  const cached = options.bypassCache ? null : readDecryptedBindingCache(env, input.uid, stored);
+  if (cached) {
+    const binding = stripDeviceProfileJoin(stored);
+    return { ...cached, binding, publicBinding: publicBinding(binding) };
   }
 
   const secret = getCredentialSecret(env);
-  const [cred, token, accountToken] = await Promise.all([
-    decryptSecret(binding.cred_enc, secret),
-    decryptSecret(binding.token_enc, secret),
-    binding.account_token_enc
-      ? decryptSecret(binding.account_token_enc, secret).catch(() => undefined)
-      : undefined,
-  ]);
-
+  const { row, deviceProfile } = await resolveActiveDeviceProfile(env.DB, stored, {
+    signal,
+    onUpdated: () => invalidateBindingCaches(env, input.uid),
+  });
+  signal?.throwIfAborted();
+  const binding = stripDeviceProfileJoin(row);
   const decrypted: DecryptedBinding = {
+    ...(await raceAbort(decryptCredentials(binding, deviceProfile, secret), signal)),
     binding,
     publicBinding: publicBinding(binding),
-    cred,
-    token,
-    accountToken,
+    accountId: row.account_id,
+    accountRevision: row.account_revision ?? 0,
     wsBaseUrl: env.ENDFIELD_WS_BASE_URL,
-    deviceProfile,
   };
+  signal?.throwIfAborted();
+  if (row.account_revision !== stored.account_revision) {
+    invalidateBindingCaches(env, input.uid);
+  }
   if (getCredentialCache(env) === cache && cache.revision === revision) {
-    writeDecryptedBindingCache(env, uid, decrypted);
+    writeDecryptedBindingCache(env, input.uid, decrypted);
   }
   return decrypted;
+}
+
+/** Backward-compatible entry point for active operations. */
+export const readBindingCredentials = readActiveBindingCredentials;
+
+export function accountNotFound() {
+  return new ApiError(404, "ENDFIELD_ACCOUNT_NOT_FOUND", "Endfield account was not found.");
+}
+
+export async function readAccountCredentials(
+  input: { uid: string; accountId: string },
+  env: Bindings,
+  signal?: AbortSignal,
+): Promise<DecryptedAccountCredentials> {
+  signal?.throwIfAborted();
+  const secret = getCredentialSecret(env);
+  let generated: EndfieldDeviceProfile | undefined;
+  async function readAccount() {
+    signal?.throwIfAborted();
+    const stored = await raceAbort(getBindingAccount(env.DB, input.uid, input.accountId), signal);
+    signal?.throwIfAborted();
+    if (!stored) {
+      throw accountNotFound();
+    }
+    return stored;
+  }
+
+  let account = await readAccount();
+  let deviceProfile = parseEndfieldDeviceProfile(account.device_profile);
+  for (let attempt = 0; !deviceProfile && attempt < 3; attempt += 1) {
+    signal?.throwIfAborted();
+    const active = await raceAbort(getBindingWithStoredDeviceProfile(env.DB, input.uid), signal);
+    signal?.throwIfAborted();
+    const activeAccountBinding =
+      active?.account_id === account.account_id && active.provider === account.provider
+        ? active
+        : null;
+    const historical = readHistoricalDeviceProfile(activeAccountBinding);
+    const roleProfile = historical.profile
+      ? null
+      : await raceAbort(getAccountRoleDeviceProfile(env.DB, account), signal);
+    signal?.throwIfAborted();
+    const profile =
+      historical.profile ??
+      roleProfile ??
+      (generated ??= await raceAbort(createHistoricalDeviceProfile(), signal));
+    signal?.throwIfAborted();
+    const repairWrite = updateBindingCredentials(env.DB, {
+      account,
+      credEnc: account.cred_enc,
+      tokenEnc: account.token_enc,
+      deviceProfile: profile,
+      preserveRoleDeviceProfile: historical.fromRole || roleProfile !== null,
+      repairSelection: activeAccountBinding
+        ? { ...bindingSelection(activeAccountBinding), status: activeAccountBinding.status }
+        : undefined,
+    }).then((updated) => {
+      if (updated) {
+        invalidateBindingCaches(env, input.uid);
+      }
+      return updated;
+    });
+    await raceAbort(repairWrite, signal);
+    account = await readAccount();
+    deviceProfile = parseEndfieldDeviceProfile(account.device_profile);
+  }
+  if (!deviceProfile) {
+    throw new ApiError(
+      503,
+      "ENDFIELD_DEVICE_PROFILE_UNAVAILABLE",
+      "Could not repair the device profile.",
+    );
+  }
+  const decrypted = await raceAbort(decryptCredentials(account, deviceProfile, secret), signal);
+  signal?.throwIfAborted();
+  return { account, ...decrypted };
+}
+
+function upstreamErrorDetails(error: ApiError) {
+  return error.details as { upstreamCode?: unknown; upstreamStatus?: unknown } | undefined;
+}
+
+export function isEndfieldAccountAuthFailure(error: unknown): boolean {
+  if (!(error instanceof ApiError)) {
+    return false;
+  }
+  const details = upstreamErrorDetails(error);
+  if (typeof details?.upstreamStatus === "number" && details.upstreamStatus >= 500) {
+    return false;
+  }
+  return (
+    error.status === 401 ||
+    details?.upstreamStatus === 401 ||
+    details?.upstreamStatus === 403 ||
+    isEndfieldCredentialErrorCode(details?.upstreamCode)
+  );
 }
 
 export function isAutoRefreshableEndfieldError(error: unknown): boolean {
   if (!(error instanceof ApiError)) {
     return false;
   }
-  const details = error.details as { upstreamCode?: unknown; upstreamStatus?: unknown } | undefined;
+  const details = upstreamErrorDetails(error);
   if (isEndfieldCredentialExpiredErrorCode(details?.upstreamCode)) {
     return false;
   }
@@ -114,159 +252,213 @@ export function isAutoRefreshableEndfieldError(error: unknown): boolean {
   );
 }
 
-async function updateStoredCredential(
-  env: Bindings,
-  uid: string,
-  binding: DecryptedBinding,
-  generated: { cred: string; token: string },
-  deviceProfile = binding.deviceProfile,
-): Promise<DecryptedBinding> {
-  const secret = getCredentialSecret(env);
-  const [encryptedCred, encryptedToken] = await Promise.all([
-    encryptSecret(generated.cred, secret),
-    encryptSecret(generated.token, secret),
-  ]);
-  const updated = await updateBindingCredentials(env.DB, {
-    uid,
-    binding: binding.binding,
-    credEnc: encryptedCred,
-    tokenEnc: encryptedToken,
-    deviceProfile: deviceProfile !== binding.deviceProfile ? deviceProfile : undefined,
-  });
-  if (!updated) {
-    return loadBindingCredentials(env, uid, { bypassCache: true });
+async function requestCredentialReplacement(
+  credentials: DecryptedAccountCredentials,
+  signal?: AbortSignal,
+): Promise<{ cred: string; token: string; deviceProfile: EndfieldDeviceProfile }> {
+  const { account, cred } = credentials;
+  let { deviceProfile } = credentials;
+  async function refresh() {
+    const refreshed = await refreshEndfieldAuth({
+      provider: account.provider,
+      cred,
+      deviceProfile,
+      signal,
+    });
+    return { cred: refreshed.cred ?? cred, token: refreshed.token!, deviceProfile };
   }
-  invalidateBindingCaches(env, uid);
 
-  const updatedBinding = {
-    ...binding.binding,
-    cred_enc: encryptedCred,
-    token_enc: encryptedToken,
-    status: "enabled" as const,
-    updated_at: updated.updated_at,
-  };
-  const refreshed: DecryptedBinding = {
-    ...binding,
-    binding: updatedBinding,
-    publicBinding: publicBinding(updatedBinding),
-    cred: generated.cred,
-    token: generated.token,
+  let rejection: unknown;
+  try {
+    return await refresh();
+  } catch (error) {
+    signal?.throwIfAborted();
+    rejection = error;
+  }
+
+  const deviceRejected =
+    rejection instanceof ApiError &&
+    (rejection.code === "ENDFIELD_DEVICE_REJECTED" ||
+      isEndfieldDeviceErrorCode(upstreamErrorDetails(rejection)?.upstreamCode));
+  if (deviceRejected) {
+    try {
+      deviceProfile = createEndfieldDeviceProfile(
+        await createEndfieldDeviceId(),
+        SKLAND_DEVICE_PROFILE_USER_AGENT,
+      );
+      return await refresh();
+    } catch (error) {
+      signal?.throwIfAborted();
+      rejection = error;
+    }
+  }
+  if (!credentials.accountToken) {
+    throw rejection;
+  }
+
+  const grant = await grantEndfieldOAuthCode(
+    account.provider,
+    credentials.accountToken,
     deviceProfile,
-  };
-  writeDecryptedBindingCache(env, uid, refreshed);
-  return refreshed;
+    signal,
+  );
+  const officialUid = typeof grant.uid === "string" ? grant.uid.trim() : "";
+  if (officialUid && account.official_uid && officialUid !== account.official_uid) {
+    throw new ApiError(
+      401,
+      "ENDFIELD_CREDENTIAL_REJECTED",
+      "The authorization grant belongs to a different Endfield account.",
+    );
+  }
+  const generated = await generateEndfieldCredByCode(
+    account.provider,
+    grant.code,
+    deviceProfile,
+    signal,
+  );
+  return { ...generated, deviceProfile };
 }
 
 async function performCredentialRefresh(
+  rejected: Pick<EndfieldBindingAccountRow, "account_id" | "uid" | "cred_enc" | "token_enc">,
   env: Bindings,
-  uid: string,
-  binding: DecryptedBinding,
-): Promise<DecryptedBinding> {
-  const latest = await loadBindingCredentials(env, uid, { bypassCache: true });
+  signal?: AbortSignal,
+): Promise<DecryptedAccountCredentials> {
+  const input = { uid: rejected.uid, accountId: rejected.account_id };
+  const latest = await readAccountCredentials(input, env, signal);
+  signal?.throwIfAborted();
   if (
-    latest.binding.cred_enc !== binding.binding.cred_enc ||
-    latest.binding.token_enc !== binding.binding.token_enc
+    latest.account.cred_enc !== rejected.cred_enc ||
+    latest.account.token_enc !== rejected.token_enc
   ) {
     return latest;
   }
 
-  try {
-    const refreshed = await refreshEndfieldAuth({
-      provider: binding.binding.provider,
-      cred: binding.cred,
-      deviceProfile: binding.deviceProfile,
-    });
-    return updateStoredCredential(env, uid, binding, {
-      cred: refreshed.cred ?? binding.cred,
-      token: refreshed.token!,
-    });
-  } catch (refreshError) {
-    let deviceProfile = binding.deviceProfile;
-    const refreshDetails =
-      refreshError instanceof ApiError
-        ? (refreshError.details as { upstreamCode?: unknown } | undefined)
-        : undefined;
-    const deviceRejected =
-      refreshError instanceof ApiError &&
-      (refreshError.code === "ENDFIELD_DEVICE_REJECTED" ||
-        isEndfieldDeviceErrorCode(refreshDetails?.upstreamCode));
-
-    if (deviceRejected) {
-      try {
-        deviceProfile = createEndfieldDeviceProfile(
-          await createEndfieldDeviceId(),
-          SKLAND_DEVICE_PROFILE_USER_AGENT,
-        );
-        const refreshed = await refreshEndfieldAuth({
-          provider: binding.binding.provider,
-          cred: binding.cred,
-          deviceProfile,
-        });
-        return updateStoredCredential(
-          env,
-          uid,
-          binding,
-          {
-            cred: refreshed.cred ?? binding.cred,
-            token: refreshed.token!,
-          },
-          deviceProfile,
-        );
-      } catch {
-        // Fall through to account-token exchange, when available.
-      }
+  const replacement = await requestCredentialReplacement(latest, signal);
+  signal?.throwIfAborted();
+  const secret = getCredentialSecret(env);
+  const key = await raceAbort(getSecretAesKey(secret), signal);
+  signal?.throwIfAborted();
+  const [credEnc, tokenEnc] = await raceAbort(
+    Promise.all([
+      encryptSecretWithKey(replacement.cred, key),
+      encryptSecretWithKey(replacement.token, key),
+    ]),
+    signal,
+  );
+  signal?.throwIfAborted();
+  const credentialWrite = updateBindingCredentials(env.DB, {
+    account: latest.account,
+    credEnc,
+    tokenEnc,
+    ...(replacement.deviceProfile !== latest.deviceProfile
+      ? { deviceProfile: replacement.deviceProfile }
+      : {}),
+  }).then((updated) => {
+    if (updated) {
+      invalidateBindingCaches(env, input.uid);
     }
-
-    if (!binding.accountToken) {
-      throw refreshError;
-    }
-
-    try {
-      const grant = await grantEndfieldOAuthCode(
-        binding.binding.provider,
-        binding.accountToken,
-        deviceProfile,
-      );
-      const generated = await generateEndfieldCredByCode(
-        binding.binding.provider,
-        grant.code,
-        deviceProfile,
-      );
-      return updateStoredCredential(env, uid, binding, generated, deviceProfile);
-    } catch {
-      throw refreshError;
-    }
-  }
+    return updated;
+  });
+  await raceAbort(credentialWrite, signal);
+  return readAccountCredentials(input, env, signal);
 }
 
-/** Returns a local credential snapshot; the next official operation can still reject it. */
-export function readBindingCredentials(
-  input: { uid: string },
-  env: Bindings,
-): Promise<DecryptedBinding> {
-  return loadBindingCredentials(env, input.uid);
-}
-
-/** Best-effort recovery after an observed rejection. It does not retry the business operation. */
-export async function recoverBindingCredentials(
-  input: { uid: string; rejectedCredentials: DecryptedBinding; rejection: unknown },
+export async function recoverAccountCredentials(
+  rejected: Pick<EndfieldBindingAccountRow, "account_id" | "uid" | "cred_enc" | "token_enc">,
+  rejection: unknown,
   { env, recoveryScope }: CredentialDependencies,
-): Promise<DecryptedBinding> {
-  if (!isAutoRefreshableEndfieldError(input.rejection)) {
-    throw input.rejection;
+  signal?: AbortSignal,
+): Promise<DecryptedAccountCredentials> {
+  signal?.throwIfAborted();
+  if (!isAutoRefreshableEndfieldError(rejection)) {
+    throw rejection;
   }
-  const pending = recoveryScope.get(input.uid);
+  const key = `${rejected.uid}:${rejected.account_id}`;
+  const pending = recoveryScope.get(key);
+  if (signal) {
+    // Shared refreshes own their lifetime. A new cancellable refresh belongs to this caller.
+    return raceAbort(pending ?? performCredentialRefresh(rejected, env, signal), signal);
+  }
   if (pending) {
     return pending;
   }
 
-  const refresh = performCredentialRefresh(env, input.uid, input.rejectedCredentials);
-  recoveryScope.set(input.uid, refresh);
+  const refresh = performCredentialRefresh(rejected, env);
+  recoveryScope.set(key, refresh);
   try {
     return await refresh;
   } finally {
-    if (recoveryScope.get(input.uid) === refresh) {
-      recoveryScope.delete(input.uid);
+    if (recoveryScope.get(key) === refresh) {
+      recoveryScope.delete(key);
     }
+  }
+}
+
+async function requireUnchangedActiveBinding(
+  db: D1Database,
+  rejected: DecryptedBinding,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  const row = await raceAbort(getBinding(db, rejected.binding.uid), signal);
+  signal?.throwIfAborted();
+  if (
+    !matchesBindingSelection(row, bindingSelection(rejected.binding)) ||
+    row.status !== "enabled" ||
+    row.account_id !== rejected.accountId
+  ) {
+    throw bindingMismatch();
+  }
+}
+
+/** Best-effort recovery after an observed rejection. The business operation owns its retry. */
+export async function recoverBindingCredentials(
+  input: {
+    uid: string;
+    rejectedCredentials: DecryptedBinding;
+    rejection: unknown;
+    signal?: AbortSignal;
+  },
+  dependencies: CredentialDependencies,
+): Promise<DecryptedBinding> {
+  const { rejectedCredentials: rejected, rejection, uid, signal } = input;
+  signal?.throwIfAborted();
+  if (!isAutoRefreshableEndfieldError(rejection) || !rejected.accountId) {
+    throw rejection;
+  }
+  const { env } = dependencies;
+  if (uid !== rejected.binding.uid) {
+    throw bindingMismatch();
+  }
+  await requireUnchangedActiveBinding(env.DB, rejected, signal);
+  try {
+    await recoverAccountCredentials(
+      {
+        uid,
+        account_id: rejected.accountId,
+        cred_enc: rejected.binding.cred_enc,
+        token_enc: rejected.binding.token_enc,
+      },
+      rejection,
+      dependencies,
+      signal,
+    );
+    signal?.throwIfAborted();
+    const recovered = await readActiveBindingCredentials(
+      { uid, expectedSelection: bindingSelection(rejected.binding) },
+      env,
+      { bypassCache: true, signal },
+    );
+    signal?.throwIfAborted();
+    if (recovered.accountId !== rejected.accountId) {
+      throw bindingMismatch();
+    }
+    return recovered;
+  } catch (error) {
+    signal?.throwIfAborted();
+    await requireUnchangedActiveBinding(env.DB, rejected, signal);
+    signal?.throwIfAborted();
+    throw error;
   }
 }

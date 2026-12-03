@@ -5,14 +5,117 @@ import type { EndfieldProvider } from "@/services/official/contract/provider";
 import { parseApiEnvelope } from "./envelope";
 import { buildDeviceHeaders, buildUrl, getEndfieldHosts } from "./hosts";
 import { getEndfieldTimestamp, getSignature } from "./signature";
-import type { EndfieldRoleOption, PlayerBindingData } from "./types";
+import type { EndfieldRoleCatalog, EndfieldRoleOption } from "./types";
 
-export async function getEndfieldRoles(
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function displayText(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+export function parseEndfieldRoleCatalog(data: unknown): EndfieldRoleCatalog {
+  const list = record(data)?.list;
+  if (!Array.isArray(list)) {
+    return { roles: [], complete: false };
+  }
+
+  type CatalogCandidate = Pick<EndfieldRoleOption, "serverId" | "roleId" | "isDefault"> &
+    Partial<Pick<EndfieldRoleOption, "nickname" | "level" | "serverType" | "serverName">>;
+  const roles = new Map<string, CatalogCandidate>();
+  let complete = true;
+
+  function addRole(value: unknown, isDefault: boolean) {
+    const role = record(value);
+    const rawServerId = role?.serverId;
+    const serverId =
+      typeof rawServerId === "string" && /^\d+$/.test(rawServerId.trim())
+        ? Number(rawServerId)
+        : rawServerId;
+    const roleId = typeof role?.roleId === "string" ? role.roleId.trim() : "";
+    if (
+      !role ||
+      typeof serverId !== "number" ||
+      !Number.isSafeInteger(serverId) ||
+      serverId <= 0 ||
+      !roleId ||
+      roleId.length > 128
+    ) {
+      complete = false;
+      return;
+    }
+
+    const key = `${serverId}:${roleId}`;
+    const previous = roles.get(key);
+    const level =
+      typeof role.level === "number" && Number.isSafeInteger(role.level) && role.level >= 0
+        ? Math.max(previous?.level ?? 0, role.level)
+        : previous?.level;
+    roles.set(key, {
+      serverId,
+      roleId,
+      nickname: previous?.nickname ?? displayText(role.nickname),
+      level,
+      serverType: previous?.serverType ?? displayText(role.serverType),
+      serverName: previous?.serverName ?? displayText(role.serverName),
+      isDefault: (previous?.isDefault ?? false) || isDefault || role.isDefault === true,
+    });
+  }
+
+  for (const value of list) {
+    const entry = record(value);
+    if (typeof entry?.appCode !== "string" || !entry.appCode.trim()) {
+      complete = false;
+      continue;
+    }
+    if (entry.appCode !== "endfield") {
+      continue;
+    }
+    const groups = entry.bindingList;
+    if (!Array.isArray(groups)) {
+      complete = false;
+      continue;
+    }
+    for (const value of groups) {
+      const group = record(value);
+      if (!group) {
+        complete = false;
+        continue;
+      }
+      if (Array.isArray(group.roles)) {
+        for (const role of group.roles) {
+          addRole(role, false);
+        }
+      } else if (group.roles !== undefined || group.defaultRole == null) {
+        complete = false;
+      }
+      if (group.defaultRole != null) {
+        addRole(group.defaultRole, true);
+      }
+    }
+  }
+
+  return {
+    roles: Array.from(roles.values(), (role) => ({
+      ...role,
+      nickname: role.nickname ?? "Unknown",
+      level: role.level ?? 0,
+      serverType: role.serverType ?? "",
+      serverName: role.serverName ?? "",
+    })),
+    complete,
+  };
+}
+
+export async function getEndfieldRoleCatalog(
   provider: EndfieldProvider,
   cred: string,
   token: string,
   deviceProfile?: EndfieldDeviceProfile,
-): Promise<EndfieldRoleOption[]> {
+): Promise<EndfieldRoleCatalog> {
   const hosts = getEndfieldHosts(provider);
   const path = "/api/v1/game/player/binding";
   const timestamp = getEndfieldTimestamp();
@@ -39,26 +142,27 @@ export async function getEndfieldRoles(
       provider,
     });
   }
+  try {
+    return parseEndfieldRoleCatalog(await parseApiEnvelope<unknown>(response));
+  } catch (error) {
+    if (
+      (response.status === 401 || response.status === 403) &&
+      error instanceof ApiError &&
+      error.code === "ENDFIELD_BAD_RESPONSE"
+    ) {
+      throw new ApiError(401, "ENDFIELD_CREDENTIAL_REJECTED", "Endfield credential was rejected.", {
+        upstreamStatus: response.status,
+      });
+    }
+    throw error;
+  }
+}
 
-  const data = await parseApiEnvelope<PlayerBindingData>(response);
-  const entry = (data.list ?? []).find((item) => item.appCode === "endfield");
-  const roles = entry?.bindingList?.[0]?.roles ?? [];
-
-  return roles
-    .map((role): EndfieldRoleOption | null => {
-      const serverId = Number(role.serverId);
-      if (!role.roleId || !Number.isFinite(serverId)) {
-        return null;
-      }
-      return {
-        serverId,
-        roleId: role.roleId,
-        nickname: role.nickname || "Unknown",
-        level: role.level ?? 0,
-        serverType: role.serverType ?? "",
-        serverName: role.serverName ?? "",
-        isDefault: Boolean(role.isDefault),
-      };
-    })
-    .filter((role): role is EndfieldRoleOption => Boolean(role));
+export async function getEndfieldRoles(
+  provider: EndfieldProvider,
+  cred: string,
+  token: string,
+  deviceProfile?: EndfieldDeviceProfile,
+): Promise<EndfieldRoleOption[]> {
+  return (await getEndfieldRoleCatalog(provider, cred, token, deviceProfile)).roles;
 }

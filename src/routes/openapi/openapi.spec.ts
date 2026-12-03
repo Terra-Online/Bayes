@@ -45,6 +45,20 @@ describe("OpenAPI delivery and client contract", () => {
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     const spec = (await response.json()) as Awaited<ReturnType<typeof generateSpecs>>;
     await SwaggerParser.validate(structuredClone(spec));
+    expect(spec.paths?.["/locator/heatmap"]?.get?.security).toEqual([]);
+    expect(spec.paths?.["/locator/heatmap/days"]?.get?.security).toEqual([]);
+    expect(spec.paths?.["/locator/heatmap/v1/{epoch}/{scene}/{path}"]?.get).toMatchObject({
+      security: [],
+      responses: {
+        200: { content: { "application/octet-stream": { schema: { format: "binary" } } } },
+        204: expect.any(Object),
+        304: expect.any(Object),
+      },
+    });
+    expect(spec.paths?.["/locator/heatmap-preference"]?.put?.security).toEqual([
+      { sessionCookie: [] },
+      { bearerAuth: [] },
+    ]);
     const generatedTypes = astToString(await openapiTS(JSON.stringify(spec)));
     const directory = mkdtempSync(join(tmpdir(), "bayes-openapi-"));
     try {

@@ -28,19 +28,22 @@ export const bindRoleSchema = z.object({
   roleId: z.string().trim().min(1).max(128),
 });
 
+export const boundPublicBindingSchema = z.object({
+  bound: z.literal(true),
+  enabled: z.boolean(),
+  provider: providerSchema,
+  serverId: z.number(),
+  roleId: z.string(),
+  bindingVersion: z.number().int().positive(),
+  nickname: z.string(),
+  serverName: z.string(),
+  updatedAt: z.string(),
+});
+
 export const publicBindingSchema = z
   .union([
     z.object({ bound: z.literal(false), enabled: z.literal(false) }),
-    z.object({
-      bound: z.literal(true),
-      enabled: z.boolean(),
-      provider: providerSchema,
-      serverId: z.number(),
-      roleId: z.string(),
-      nickname: z.string(),
-      serverName: z.string(),
-      updatedAt: z.string(),
-    }),
+    boundPublicBindingSchema,
   ])
   .meta({ ref: "Binding" });
 export const bindingResponseSchema = z.object({ binding: publicBindingSchema });
@@ -58,6 +61,61 @@ export const bindingExchangeResponseSchema = z.object({
       isDefault: z.boolean(),
     }),
   ),
+});
+
+export const bindingRoleSummarySchema = z.object({
+  accountId: z.string().min(1),
+  provider: providerSchema,
+  serverId: z.number().int().positive(),
+  roleId: z.string().min(1),
+  nickname: z.string(),
+  level: z.number().int().nonnegative(),
+  serverType: z.string(),
+  serverName: z.string(),
+  isDefault: z.boolean(),
+  needsReauth: z.boolean(),
+  updatedAt: z.string(),
+});
+export const bindingRolesResponseSchema = z.object({
+  binding: publicBindingSchema,
+  roles: z.array(bindingRoleSummarySchema),
+  catalogSynced: z.boolean(),
+  needsReauth: z.boolean(),
+});
+export const refreshBindingRolesBodySchema = z
+  .object({ accountId: z.string().trim().min(1).max(256).optional() })
+  .strict()
+  .optional();
+export const refreshBindingRolesResponseSchema = bindingRolesResponseSchema.extend({
+  results: z.array(
+    z.object({
+      accountId: z.string().min(1),
+      status: z.enum(["synced", "needsReauth", "unavailable"]),
+    }),
+  ),
+});
+export const switchRoleSchema = z
+  .object({
+    provider: providerSchema,
+    serverId: z.number().int().positive(),
+    roleId: z.string().trim().min(1).max(128),
+    expectedVersion: z.number().int().positive().optional(),
+  })
+  .strict();
+export const switchRoleResponseSchema = z.object({
+  ok: z.literal(true),
+  binding: boundPublicBindingSchema,
+  roles: z.array(bindingRoleSummarySchema),
+});
+export const unlinkBindingBodySchema = z.object({}).strict().optional();
+
+export const officialMarksQuerySchema = z.object({
+  expectedVersion: z
+    .string()
+    .regex(/^\d+$/)
+    .transform(Number)
+    .pipe(z.number().int().positive())
+    .optional(),
 });
 export const officialMarksResponseSchema = z.object({
   binding: publicBindingSchema,

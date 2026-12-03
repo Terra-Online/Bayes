@@ -153,6 +153,7 @@ it.each(["token", "code"] as const)(
       provider: "skport",
       serverId: 1,
       roleId: "role",
+      bindingVersion: 1,
       nickname: "Player",
       serverName: "Server",
       updatedAt: expect.any(String),
@@ -197,12 +198,12 @@ it("disables idempotently, isolates another user's unlink, and removes only the 
   endfieldFetch.mockClear();
   expect(await (await request("disable", {})).json()).toEqual({
     ok: true,
-    binding: { ...summary, enabled: false },
+    binding: { ...summary, enabled: false, bindingVersion: 2, updatedAt: expect.any(String) },
   });
   expect((await request("unlink", {}, "other")).status).toBe(200);
   expect(await (await request("disable", {})).json()).toEqual({
     ok: true,
-    binding: { ...summary, enabled: false },
+    binding: { ...summary, enabled: false, bindingVersion: 2, updatedAt: expect.any(String) },
   });
   expect(
     database.sqlite
@@ -333,6 +334,8 @@ it("explains the required Gryphline token source when Skport rejects a token", a
     details: {
       expectedTokenSource: "https://web-api.gryphline.com/cookie_store/account_token",
       rejectedAuthBaseUrl: "https://as.gryphline.com",
+      upstreamStatus: 200,
+      upstreamCode: 1,
     },
   });
   expect(redis.records.size).toBe(0);
@@ -347,9 +350,27 @@ it("keeps an unreadable Gryphline response distinct from an invalid account toke
     deviceId,
   });
   expect(response.status).toBe(502);
-  expect(await response.json()).toMatchObject({ code: "ENDFIELD_BAD_RESPONSE" });
+  expect(await response.json()).toMatchObject({
+    code: "ENDFIELD_BAD_RESPONSE",
+    details: { upstreamStatus: 502 },
+  });
   expect(redis.records.size).toBe(0);
   expect(database.sqlite.prepare("SELECT * FROM endfield_bindings").all()).toEqual([]);
+});
+
+it("preserves both provider codes when a JSON Gryphline grant fails with HTTP 503", async () => {
+  endfieldFetch.mockResolvedValueOnce(Response.json({ status: 1 }, { status: 503 }));
+  const response = await request("exchange-token", {
+    provider: "skport",
+    token: "account-token",
+    deviceId,
+  });
+  expect(response.status).toBe(502);
+  expect(await response.json()).toMatchObject({
+    code: "ENDFIELD_UPSTREAM_REJECTED",
+    details: { upstreamStatus: 503, upstreamCode: 1 },
+  });
+  expect(redis.records.size).toBe(0);
 });
 
 it("keeps a bound account and its pending selection when OAuth omits the granted code", async () => {
@@ -541,7 +562,16 @@ it("retains a pending flow after a binding write fails so it can be retried", as
       }),
     }),
   );
-  // The profile write precedes the binding write; this only promises a retryable flow.
+  for (const table of [
+    "endfield_binding_accounts",
+    "endfield_binding_roles",
+    "endfield_binding_versions",
+    "endfield_binding_flow_receipts",
+    "endfield_role_device_profiles",
+  ]) {
+    expect(database.sqlite.prepare(`SELECT * FROM ${table}`).all()).toEqual([]);
+  }
+  expect(redis.records.size).toBe(1);
   database.sqlite.exec("DROP TRIGGER reject_binding");
   const retried = await request("bind-role", { flowId, serverId: 1, roleId: "role" });
   expect(retried.status).toBe(200);

@@ -30,6 +30,8 @@ export const pendingSessionSchema = z.object({
   cred: z.string(),
   token: z.string(),
   accountToken: z.string().optional(),
+  officialUid: z.string().trim().min(1).optional(),
   roles: z.array(roleOptionSchema),
+  catalogComplete: z.boolean().optional(),
   createdAt: z.number(),
 });

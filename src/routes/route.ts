@@ -10,6 +10,7 @@ import { createRoutes as createFeedbackRoutes } from "./feedback/createRoutes";
 import { createRoutes as createDiscordReplyRoutes } from "./feedback/discordReplyRoutes";
 import { createRoutes as createHealthRoutes } from "./health/createRoutes";
 import { createRoutes as createLocatorRoutes } from "./locator/createRoutes";
+import { createRoutes as createHeatmapRoutes } from "./locator/heatmapRoutes";
 import { createRoutes as createLocatorPositionRoutes } from "./locator/positionRoutes";
 import { createRoutes as createMeRoutes } from "./me/createRoutes";
 import { createRoutes as createUgcAdministrationRoutes } from "./moderation/administrationRoutes";
@@ -37,6 +38,7 @@ export function mountRoutes<E extends AppEnv<{ requestId: string }>>(app: Hono<E
   app.route("/binding/v1", createBindingRoutes());
   app.route("/feedback/v1", createFeedbackRoutes());
   app.route("/feedback/v1", createDiscordReplyRoutes());
+  app.route("/locator", createHeatmapRoutes());
   app.route("/locator", createLocatorPositionRoutes());
   app.route("/locator", createLocatorRoutes());
   app.route("/progress/v1", createProgressRoutes());

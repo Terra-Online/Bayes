@@ -1,5 +1,6 @@
 import { test } from "node:test";
 
+import { testHeatmap } from "./worker-lifecycle-heatmap.mjs";
 import { testLocator } from "./worker-lifecycle-locator.mjs";
 import { testNotifications } from "./worker-lifecycle-notifications.mjs";
 import { testPersistence } from "./worker-lifecycle-persistence.mjs";
@@ -12,9 +13,10 @@ for (const [name, scenarios] of [
   ["notifications", testNotifications],
   ["public reads", testPublicReads],
   ["persistence", testPersistence],
+  ["heatmap", testHeatmap],
 ]) {
   await test(`native Workers: ${name}`, async (t) => {
-    const runtime = await createLifecycleRuntime(t);
+    const runtime = await createLifecycleRuntime(t, { heatmap: name === "heatmap" });
     await scenarios(t, runtime);
   });
 }

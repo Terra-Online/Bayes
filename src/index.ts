@@ -1,4 +1,6 @@
 import { handleNotificationLiveUpgrade } from "@/routes/notify/liveUpgrade";
+import { recordHeatmapFailure } from "@/services/heatmap/metrics";
+import { runHeatmapMaintenance } from "@/services/heatmap/publisher";
 
 import { createApp } from "./app";
 import { getRuntimeConfig } from "./lib/config";
@@ -31,7 +33,7 @@ function isFeatureLocked(flag: string | undefined, defaultLocked = true): boolea
   return !["0", "false", "off", "no"].includes(normalized);
 }
 
-function runScheduledJobs(env: Bindings, ctx: ExecutionContext): void {
+function runScheduledJobs(env: Bindings, ctx: ExecutionContext, scheduledTime: number): void {
   if (isFeatureLocked(env.LOCK_SCHEDULED_JOBS, false)) {
     console.warn("cron jobs skipped", {
       reason: "LOCK_SCHEDULED_JOBS enabled",
@@ -41,6 +43,11 @@ function runScheduledJobs(env: Bindings, ctx: ExecutionContext): void {
   }
 
   const config = getRuntimeConfig(env);
+  if (env.HEATMAP_DB) {
+    ctx.waitUntil(
+      runHeatmapMaintenance(env, scheduledTime).catch(() => recordHeatmapFailure("publish")),
+    );
+  }
 
   // A slow or failed Karma evaluation must not delay moderation backfill.
   ctx.waitUntil(runScheduledKarmaEvaluation(env));
@@ -106,16 +113,24 @@ async function runProgressRecovery(env: Bindings): Promise<void> {
 
 export default {
   async fetch(request: Request, env: Bindings, ctx: ExecutionContext) {
-    return withRequestTelemetry(request, "default", () =>
+    const path = new URL(request.url).pathname;
+    const handle = () =>
       runWithAuthRequest(async () => {
         const liveResponse = await handleNotificationLiveUpgrade(request, env);
         return liveResponse ?? app.fetch(request, env, ctx);
-      }),
-    );
+      });
+    if (
+      path === "/locator/heatmap" ||
+      path === "/locator/heatmap-preference" ||
+      path.startsWith("/locator/heatmap/")
+    ) {
+      return handle();
+    }
+    return withRequestTelemetry(request, "default", handle);
   },
-  async scheduled(_event: ScheduledEvent, env: Bindings, ctx: ExecutionContext) {
+  async scheduled(event: ScheduledEvent, env: Bindings, ctx: ExecutionContext) {
     ctx.waitUntil(runProgressRecovery(env));
-    runScheduledJobs(env, ctx);
+    runScheduledJobs(env, ctx, event.scheduledTime);
   },
   queue: handleQueue,
 };

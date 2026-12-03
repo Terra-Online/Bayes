@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { migrateNativeDatabase } from "./native-test-database.mjs";
+import { migrateNativeDatabase, migrateNativeHeatmapDatabase } from "./native-test-database.mjs";
 import {
   bundleFixture,
   compatibility,
@@ -12,7 +12,7 @@ import {
   within,
 } from "./worker-test-runtime.mjs";
 
-export async function createLifecycleRuntime(t) {
+export async function createLifecycleRuntime(t, { heatmap = false } = {}) {
   const temporary = await mkdtemp(join(tmpdir(), "bayes-lifecycle-regression-"));
   let worker;
   const gate = { blocked: deferred(), released: deferred() };
@@ -31,7 +31,8 @@ export async function createLifecycleRuntime(t) {
         name: "main",
         ...fixture,
         kvNamespaces: { KV: "lifecycle-kv", OEM_KV: "lifecycle-kv" },
-        d1Databases: { DB: "local-lifecycle" },
+        d1Databases: { DB: "local-lifecycle", ...(heatmap ? { HEATMAP_DB: "local-heatmap" } : {}) },
+        ...(heatmap ? { r2Buckets: { TEST_HEATMAP_R2: "native-heatmap-only" } } : {}),
         bindings: {
           BETTER_AUTH_URL: "http://localhost",
           BETTER_AUTH_SECRET: "native-lifecycle-secret-at-least-32-characters",
@@ -41,6 +42,13 @@ export async function createLifecycleRuntime(t) {
           GITHUB_CLIENT_SECRET: "local-github-secret",
           DISCORD_CLIENT_ID: "local-discord",
           DISCORD_CLIENT_SECRET: "local-discord-secret",
+          ...(heatmap
+            ? {
+                HEATMAP_INGEST_ENABLED: "1",
+                HEATMAP_PUBLISH_ENABLED: "1",
+                HEATMAP_RECEIPT_SECRET: "native-test-heatmap-receipt-key",
+              }
+            : {}),
         },
         ratelimits: {
           OEM_AUTH_RATE_LIMIT: { namespace_id: "100", simple: { limit: 1000, period: 60 } },
@@ -117,6 +125,10 @@ export async function createLifecycleRuntime(t) {
 
   const db = await worker.getD1Database("DB", "main");
   await migrateNativeDatabase(db);
+  const heatmapDb = heatmap ? await worker.getD1Database("HEATMAP_DB", "main") : undefined;
+  if (heatmapDb) {
+    await migrateNativeHeatmapDatabase(heatmapDb);
+  }
   await db
     .prepare(
       "INSERT INTO users (id, email, name, nickname, email_verified, uid_number, uid_suffix) VALUES ('user', 'native@example.test', 'NativeUser', 'NativeUser', 1, 100001, 'AA')",
@@ -130,5 +142,5 @@ export async function createLifecycleRuntime(t) {
     .run();
   const authHeaders = { authorization: "Bearer native-token" };
 
-  return { worker, db, read, connect, authHeaders, gate };
+  return { worker, db, heatmapDb, read, connect, authHeaders, gate };
 }

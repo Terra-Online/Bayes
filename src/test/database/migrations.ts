@@ -2,9 +2,12 @@ import { readFileSync, readdirSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 
 const directory = new URL("../../../migrations/", import.meta.url);
-export const migrations = readdirSync(directory)
-  .filter((file) => file.endsWith(".sql"))
-  .sort();
+const heatmapDirectory = new URL("../../../migrations-heatmap/", import.meta.url);
+const listMigrations = (path: URL) =>
+  readdirSync(path)
+    .filter((file) => file.endsWith(".sql"))
+    .sort();
+export const migrations = listMigrations(directory);
 
 /** Explicit file lists let historical tests stop and resume at a migration boundary. */
 export function applyMigrations(sqlite: DatabaseSync, files: string[] = migrations): void {
@@ -19,6 +22,7 @@ export function applyMigrations(sqlite: DatabaseSync, files: string[] = migratio
         "0040_unified_users.sql",
         "0041_ugc_event_facts.sql",
         "0042_notification_inbox.sql",
+        "0043_endfield_multi_binding.sql",
       ].includes(file)
     ) {
       sqlite.exec("BEGIN");
@@ -32,5 +36,11 @@ export function applyMigrations(sqlite: DatabaseSync, files: string[] = migratio
     } else {
       sqlite.exec(sql);
     }
+  }
+}
+
+export function applyHeatmapMigrations(sqlite: DatabaseSync): void {
+  for (const file of listMigrations(heatmapDirectory)) {
+    sqlite.exec(readFileSync(new URL(file, heatmapDirectory), "utf8"));
   }
 }

@@ -1,6 +1,6 @@
 import type { StatementSync } from "node:sqlite";
 
-import { Hono } from "hono";
+import { Hono, type ExecutionContext } from "hono";
 import { createMiddleware } from "hono/factory";
 import { expect, vi, type Mock } from "vitest";
 
@@ -10,6 +10,7 @@ import { createRoutes as locatorRoutes } from "@/routes/locator/createRoutes";
 import { createRoutes as positionRoutes } from "@/routes/locator/positionRoutes";
 import { createRoutes as syncRoutes } from "@/routes/sync/createRoutes";
 import type { EndfieldRoleOption } from "@/services/official/client/types";
+import type { EndfieldProvider } from "@/services/official/contract/provider";
 import { createTestDatabase, type TestDatabase } from "@/test/database/createTestDatabase";
 import type { AppEnv, Bindings } from "@/types/app";
 
@@ -17,6 +18,14 @@ import { insertAuthUser, insertSession, testAuthConfig } from "./auth";
 import { insertUser } from "./users";
 
 export type PendingEndfieldFlows = Map<string, { value: unknown; expiresAt: number }>;
+export type EndfieldFlowFixtureOptions = {
+  provider?: EndfieldProvider;
+  officialUid?: string;
+  cred?: string;
+  signingToken?: string;
+  accountToken?: string;
+  deviceId?: string;
+};
 export interface EndfieldHttpFixture {
   database: TestDatabase;
   sessions: Map<string, ReturnType<typeof insertSession>>;
@@ -28,7 +37,13 @@ export interface EndfieldHttpFixture {
     uid?: string,
     headers?: Record<string, string>,
   ): Response | Promise<Response>;
-  startFlow(uid?: string, roles?: EndfieldRoleOption[], kind?: "code" | "token"): Promise<string>;
+  post(path: string, body?: string, uid?: string): Response | Promise<Response>;
+  startFlow(
+    uid?: string,
+    roles?: EndfieldRoleOption[],
+    kind?: "code" | "token",
+    options?: EndfieldFlowFixtureOptions,
+  ): Promise<string>;
   selectRole(flowId: string, role?: EndfieldRoleOption, uid?: string): Response | Promise<Response>;
   bind(uid?: string, role?: EndfieldRoleOption, kind?: "code" | "token"): Promise<void>;
   expectError(response: Response, status: number, code: string): Promise<void>;
@@ -59,11 +74,22 @@ export const position = {
   mapId: "map01",
   levelId: "talos-outpost",
 };
-export function createEndfieldHttpFixture(pending: PendingEndfieldFlows): EndfieldHttpFixture {
+
+export function endfieldCatalogResponse(roles: readonly unknown[]): Response {
+  return Response.json({
+    code: 0,
+    data: { list: [{ appCode: "endfield", bindingList: [{ roles }] }] },
+  });
+}
+
+export function createEndfieldHttpFixture(
+  pending: PendingEndfieldFlows,
+  executionCtx?: ExecutionContext,
+  database = createTestDatabase(),
+): EndfieldHttpFixture {
   const external = vi.fn<typeof fetch>();
   const positionFetch = vi.fn<(request: Request) => Promise<Response>>();
 
-  const database = createTestDatabase();
   const sessions = new Map<string, ReturnType<typeof insertSession>>();
   for (const uid of ["owner", "neighbor"]) {
     insertUser(database.sqlite, { uid });
@@ -106,19 +132,40 @@ export function createEndfieldHttpFixture(pending: PendingEndfieldFlows): Endfie
     uid = "owner",
     headers: Record<string, string> = {},
   ) {
+    return send(
+      path,
+      payload === undefined ? "GET" : "POST",
+      JSON.stringify(payload),
+      uid,
+      headers,
+    );
+  }
+
+  function post(path: string, body?: string, uid = "owner") {
+    return send(path, "POST", body, uid, {});
+  }
+
+  function send(
+    path: string,
+    method: "GET" | "POST",
+    body: string | undefined,
+    uid: string,
+    headers: Record<string, string>,
+  ) {
     return app.request(
       `http://localhost${path}`,
       {
-        method: payload === undefined ? "GET" : "POST",
+        method,
         headers: {
           ...sessions.get(uid)?.headers,
           "content-type": "application/json",
           "user-agent": "endfield-test-browser",
           ...headers,
         },
-        ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
+        body,
       },
       env,
+      executionCtx,
     );
   }
 
@@ -126,26 +173,34 @@ export function createEndfieldHttpFixture(pending: PendingEndfieldFlows): Endfie
     uid = "owner",
     roles = [talosRole, wulingRole],
     kind: "code" | "token" = "code",
+    options: EndfieldFlowFixtureOptions = {},
   ) {
     if (kind === "token") {
-      external.mockResolvedValueOnce(Response.json({ status: 0, data: { code: "granted-code" } }));
+      external.mockResolvedValueOnce(
+        Response.json({ status: 0, data: { code: "granted-code", uid: options.officialUid } }),
+      );
     }
     external
       .mockResolvedValueOnce(
         Response.json({
           code: 0,
-          data: { cred: "player-credential", token: "player-signing-token" },
+          data: {
+            cred: options.cred ?? "player-credential",
+            token: options.signingToken ?? "player-signing-token",
+          },
         }),
       )
-      .mockResolvedValueOnce(
-        Response.json({
-          code: 0,
-          data: { list: [{ appCode: "endfield", bindingList: [{ roles }] }] },
-        }),
-      );
+      .mockResolvedValueOnce(endfieldCatalogResponse(roles));
     const response = await request(
       `/binding/v1/endfield/exchange-${kind}`,
-      { provider: "skland", [kind]: "external-account-token", deviceId },
+      {
+        provider: options.provider ?? "skland",
+        [kind]:
+          kind === "code"
+            ? "external-authorization-code"
+            : (options.accountToken ?? "external-account-token"),
+        deviceId: options.deviceId ?? deviceId,
+      },
       uid,
     );
     expect(response.status).toBe(200);
@@ -193,6 +248,7 @@ export function createEndfieldHttpFixture(pending: PendingEndfieldFlows): Endfie
     external,
     positionFetch,
     request,
+    post,
     startFlow,
     selectRole,
     bind,

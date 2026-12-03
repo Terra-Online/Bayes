@@ -3,6 +3,12 @@ let mode = "position";
 let initialFailureSent = false;
 let initialRefreshRejected = false;
 let credentialsRefreshed = false;
+const heatmapPosition = {
+  pos: { x: -50, y: 2.41, z: -8 },
+  levelId: "base01_lv001",
+  isOnline: true,
+  mapId: "base01",
+};
 export default {
   async fetch(request) {
     const path = new URL(request.url).pathname;
@@ -36,6 +42,9 @@ export default {
       if (mode === "http-down" || mode === "fallback-expired") {
         return Response.json({ code: 1 }, { status: 503 });
       }
+      if (mode === "heatmap") {
+        return Response.json({ code: 0, data: heatmapPosition });
+      }
       return Response.json({
         code: 0,
         data: { pos: { x: 9, y: 0, z: 8 }, levelId: "http-level", isOnline: true, mapId: "map" },
@@ -65,6 +74,10 @@ export default {
       }
       if (type === 1011) {
         if (mode === "silent") {
+          return;
+        }
+        if (mode === "heatmap") {
+          server.send(JSON.stringify({ type: 1012, data: heatmapPosition }));
           return;
         }
         if (mode === "device-rejected") {

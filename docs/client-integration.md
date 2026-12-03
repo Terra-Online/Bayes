@@ -8,6 +8,9 @@ to users. Use the reference from the backend deployment your client connects to.
 
 `/doc` redirects to `/docs` and follows the same documentation access setting.
 
+The [community footprint heatmap](heatmap.md) specifies the locator preference,
+public time windows, scene keys, and binary tile format.
+
 ## Open the reference
 
 Start the configured local backend with `pnpm dev:local`, then open

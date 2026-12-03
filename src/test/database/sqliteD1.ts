@@ -16,7 +16,9 @@ class SqliteStatement {
     return new SqliteStatement(
       this.database,
       this.sql,
-      values as SQLInputValue[],
+      values.map((value) =>
+        value instanceof ArrayBuffer ? new Uint8Array(value) : value,
+      ) as SQLInputValue[],
     ) as unknown as D1PreparedStatement;
   }
 

@@ -1,15 +1,27 @@
-import { decryptSecret } from "@/lib/crypto";
+import { raceAbort } from "@/lib/abort";
+import { decryptSecretWithKey, getSecretAesKey } from "@/lib/crypto";
 import { ApiError } from "@/lib/errors";
 import { getBinding } from "@/repositories/binding/repository";
-import type { EndfieldBindingRow } from "@/repositories/binding/types";
+import type { BindingSelection, EndfieldBindingRow } from "@/repositories/binding/types";
+import { invalidateBindingCaches } from "@/services/official/auth/credentialCache";
 import { getCredentialSecret } from "@/services/official/auth/credentials";
 import { getBindingDeviceProfile } from "@/services/official/auth/deviceProfile";
 import { publicBinding } from "@/services/official/auth/publicBinding";
+import {
+  bindingMismatch,
+  bindingSelection,
+  matchesBindingSelection,
+} from "@/services/official/auth/selection";
 import { agreePolicy } from "@/services/official/client/mapClient";
 import type { Bindings } from "@/types/app";
 
-export async function preparePositionPolicy(input: { uid: string }, env: Bindings) {
-  const binding = await getBinding(env.DB, input.uid);
+export async function preparePositionPolicy(
+  input: { uid: string; signal?: AbortSignal },
+  env: Bindings,
+) {
+  input.signal?.throwIfAborted();
+  const binding = await raceAbort(getBinding(env.DB, input.uid), input.signal);
+  input.signal?.throwIfAborted();
   if (!binding) {
     throw new ApiError(404, "ENDFIELD_BINDING_NOT_FOUND", "Endfield binding is not configured.");
   }
@@ -22,30 +34,55 @@ export async function preparePositionPolicy(input: { uid: string }, env: Binding
 export async function authorizePositionPolicy(
   input: {
     binding: EndfieldBindingRow;
-    target?: { roleId?: string; serverId?: number | string };
+    target?: Partial<Omit<BindingSelection, "serverId">> & { serverId?: number | string };
+    signal?: AbortSignal;
   },
   env: Bindings,
 ) {
-  const { binding, target } = input;
+  const { binding, target, signal } = input;
   if (
-    (target?.roleId && target.roleId !== binding.role_id) ||
-    (target?.serverId !== undefined && Number(target.serverId) !== Number(binding.server_id))
+    !matchesBindingSelection(binding, {
+      ...target,
+      serverId: target?.serverId === undefined ? undefined : Number(target.serverId),
+    })
   ) {
-    throw new ApiError(
-      409,
-      "ENDFIELD_BINDING_MISMATCH",
-      "Policy authorization target does not match the current Endfield binding.",
-    );
+    throw bindingMismatch();
   }
-  const secret = getCredentialSecret(env);
+  signal?.throwIfAborted();
+  const key = await raceAbort(getSecretAesKey(getCredentialSecret(env)), signal);
+  signal?.throwIfAborted();
+  const [cred, token] = await raceAbort(
+    Promise.all([
+      decryptSecretWithKey(binding.cred_enc, key),
+      decryptSecretWithKey(binding.token_enc, key),
+    ]),
+    signal,
+  );
+  signal?.throwIfAborted();
+  // Profile lookup verifies that the prepared selection is still active before the write.
+  const deviceProfile = await getBindingDeviceProfile(env.DB, binding, {
+    signal,
+    onUpdated: () => invalidateBindingCaches(env, binding.uid),
+  });
+  signal?.throwIfAborted();
   // Authorization is an upstream write. Preserve the existing single attempt.
   await agreePolicy({
     provider: binding.provider,
     roleId: binding.role_id,
     serverId: Number(binding.server_id),
-    cred: await decryptSecret(binding.cred_enc, secret),
-    token: await decryptSecret(binding.token_enc, secret),
-    deviceProfile: await getBindingDeviceProfile(env.DB, binding),
+    cred,
+    token,
+    deviceProfile,
+    signal,
   });
-  return publicBinding(binding);
+  signal?.throwIfAborted();
+  const current = await raceAbort(getBinding(env.DB, binding.uid), signal);
+  signal?.throwIfAborted();
+  if (
+    !matchesBindingSelection(current, bindingSelection(binding)) ||
+    current.status !== "enabled"
+  ) {
+    throw bindingMismatch();
+  }
+  return publicBinding(current);
 }

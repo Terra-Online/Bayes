@@ -1,0 +1,346 @@
+import { createHash } from "node:crypto";
+import { gunzipSync } from "node:zlib";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { admitCell } from "@/repositories/heatmap/admission";
+import { D1HeatmapObjectStore, R2HeatmapObjectStore } from "@/repositories/heatmap/objectStore";
+import type { HeatmapObject } from "@/repositories/heatmap/objectStore";
+import { createMockBindings } from "@/test/bindings";
+import { createTestDatabase, createTestHeatmapDatabase } from "@/test/database/createTestDatabase";
+
+import { cellObservation, coverHours, hourMs, tileOf, utcHour } from "./contract";
+import { parseTilePath } from "./objectKeys";
+import { readCalendar, readManifest, readPublicTile } from "./publicRead";
+import { runHeatmapMaintenance } from "./publisher";
+import { encodeTile } from "./tile";
+
+describe("frozen heatmap grid", () => {
+  it("uses the live Dijiang axes and preserves negative grid and tile indices", () => {
+    const position = {
+      mapId: " BASE01_LV001 ",
+      levelId: "base01_lv001",
+      isOnline: true,
+      pos: { x: -50, y: 2.41, z: 0 },
+    };
+    expect(cellObservation(position)?.cell).toEqual({ scene: "base01_lv001", cx: -4, cz: 0 });
+    expect(tileOf(-4, -33)).toEqual({ tx: -1, tz: -2, lx: 28, lz: 31 });
+    expect(cellObservation({ ...position, isOnline: false })).toBeUndefined();
+    expect(cellObservation({ ...position, pos: { ...position.pos, y: Infinity } })).toBeUndefined();
+    expect(cellObservation({ ...position, pos: { ...position.pos, x: -10_000 } })).toBeUndefined();
+  });
+
+  it("keeps the same XZ on the separate authored tiers of Si’s Painting", () => {
+    const position = {
+      mapId: "map02",
+      levelId: "map02_lv010",
+      isOnline: true,
+      pos: { x: 910, y: 297, z: 1138 },
+    };
+    expect(cellObservation(position)?.cell).toEqual({ scene: "map02_lv010.f2", cx: 56, cz: 71 });
+    expect(cellObservation({ ...position, pos: { ...position.pos, y: 269 } })?.cell).toEqual({
+      scene: "map02_lv010.f1",
+      cx: 56,
+      cz: 71,
+    });
+    expect(cellObservation({ ...position, pos: { ...position.pos, y: 400 } })?.cell?.scene).toBe(
+      "map02_lv010",
+    );
+    expect(
+      cellObservation({
+        ...position,
+        levelId: "indie_dg016",
+        pos: { x: 10, y: 0, z: 20 },
+      })?.cell.scene,
+    ).toBe("indie_dg016");
+    expect(cellObservation({ ...position, mapId: "map01" })).toBeUndefined();
+    expect(cellObservation({ ...position, levelId: "map02_lv999" })).toBeUndefined();
+  });
+
+  it("covers the full 90-day detail horizon with at most 24 aligned blocks", () => {
+    expect(coverHours(3, 14)).toEqual([
+      { start: 3, hours: 1 },
+      { start: 4, hours: 4 },
+      { start: 8, hours: 4 },
+      { start: 12, hours: 2 },
+    ]);
+    let most = 0;
+    for (let start = 490_000; start < 492_048; start++) {
+      for (const length of [1, 31, 63, 127, 255, 511, 1023, 2047, 2160]) {
+        const cover = coverHours(start, start + length);
+        most = Math.max(most, cover.length);
+        if (
+          cover.some(
+            (block, i) =>
+              block.start % block.hours !== 0 ||
+              (i > 0 && cover[i - 1].start + cover[i - 1].hours !== block.start),
+          ) ||
+          cover.at(-1)!.start + cover.at(-1)!.hours !== start + length
+        ) {
+          throw new Error("The aligned intervals leave a gap or overlap.");
+        }
+      }
+    }
+    expect(most).toBeLessThanOrEqual(24);
+  });
+
+  it("writes the HM01 header, unsigned 64-bit counts, and a strong validator over the stored bytes", async () => {
+    const tile = await encodeTile(new Map([[63, 0x1_0203_0405n]]));
+    expect(tile?.encoding).toBe("gzip");
+    const wire = Buffer.from(tile!.body);
+    const decoded = gunzipSync(wire);
+    expect(decoded.subarray(0, 8).toString("hex")).toBe("484d303101080000");
+    expect(decoded.byteLength).toBe(8200);
+    expect(decoded.readBigUInt64LE(8 + 63 * 8)).toBe(0x1_0203_0405n);
+    expect(decoded.readBigUInt64LE(8 + 62 * 8)).toBe(0n);
+    expect(tile?.etag).toBe(`"${createHash("sha256").update(wire).digest("hex")}"`);
+    expect(await encodeTile(new Map([[63, 0n]]))).toBeUndefined();
+    const dense = new Map(
+      Array.from({ length: 1024 }, (_, i) => [
+        i,
+        BigInt(createHash("sha256").update(String(i)).digest().readUInt32LE(0)),
+      ]),
+    );
+    expect((await encodeTile(dense))?.encoding).toBe("identity");
+  });
+});
+
+const epoch = "v1";
+const scene = "base01_lv001";
+const first = utcHour(Date.parse("2026-12-02T00:00:00Z"));
+const at = (hour: number) => hour * hourMs + 5 * 60_000;
+const position = { scene, cx: -4, cz: -1 };
+
+describe("migration-backed heatmap publication fixtures", () => {
+  const databases: ReturnType<typeof createTestHeatmapDatabase>[] = [];
+  afterEach(() => {
+    for (const db of databases.splice(0)) {
+      db.close();
+    }
+  });
+
+  function fixture(level = scene) {
+    const primary = createTestDatabase();
+    const heatmapDb = createTestHeatmapDatabase();
+    databases.push(primary, heatmapDb);
+    const env = createMockBindings({ DB: primary.db, heatmapDb: heatmapDb.db }).bindings;
+    env.HEATMAP_PUBLISH_ENABLED = "1";
+    // Limit this publisher fixture to the scene under test. The native fixture
+    // also tests initial epoch and scene registration.
+    heatmapDb.sqlite
+      .prepare("INSERT INTO hm_epoch (epoch, starts_at, min_contributors) VALUES (?, ?, 5)")
+      .run(epoch, first);
+    heatmapDb.sqlite
+      .prepare("INSERT INTO hm_head VALUES (?, ?, ?, 0, ?)")
+      .run(epoch, level, first, new Date(at(first)).toISOString());
+    return { heatmapDb, env };
+  }
+
+  async function contribute(db: D1Database, hour: number, n: number, cell = position) {
+    for (let account = 0; account < n; account++) {
+      const tag = new Uint8Array(16);
+      new DataView(tag.buffer).setUint32(0, account, true);
+      new DataView(tag.buffer).setInt32(4, cell.cx, true);
+      new DataView(tag.buffer).setInt32(8, cell.cz, true);
+      await admitCell(db, {
+        ...cell,
+        epoch,
+        hour,
+        tag: tag.buffer,
+        receiptKey: new ArrayBuffer(16),
+        nowHour: hour,
+        minContributors: 5,
+      });
+    }
+  }
+
+  async function tileAt(env: ReturnType<typeof fixture>["env"], path: string, timestamp: number) {
+    return readPublicTile(env, parseTilePath(path)!, timestamp);
+  }
+
+  it("seals across UTC midnight and never rolls four contributors into any aggregate", async () => {
+    const { env, heatmapDb } = fixture();
+    await contribute(heatmapDb.db, first, 4);
+    await contribute(heatmapDb.db, first + 1, 4);
+    await contribute(heatmapDb.db, first + 23, 4);
+    await runHeatmapMaintenance(env, (first + 1) * hourMs + 4 * 60_000 + 59_999);
+    expect(
+      await tileAt(env, `/locator/heatmap/v1/v1/${scene}/b/${first}/1/0/-1/-1.hm`, at(first + 1)),
+    ).toBeUndefined();
+    await runHeatmapMaintenance(env, at(first + 1));
+    expect(
+      (await tileAt(env, `/locator/heatmap/v1/v1/${scene}/b/${first}/1/0/-1/-1.hm`, at(first + 1)))
+        ?.object,
+    ).toBeUndefined();
+    // Even a distinct receipt cannot reopen an already sealed hour.
+    await contribute(heatmapDb.db, first, 5);
+    expect(heatmapDb.sqlite.prepare("SELECT n FROM hm_cell WHERE hour = ?").get(first)).toEqual({
+      n: 4,
+    });
+    for (let through = first + 2; through <= first + 24; through++) {
+      await runHeatmapMaintenance(env, at(through));
+    }
+    expect(heatmapDb.sqlite.prepare("SELECT COUNT(*) AS n FROM hm_object").get()).toEqual({ n: 0 });
+    const before = await readCalendar(
+      env,
+      scene,
+      { from: first / 24, to: first / 24 + 2 },
+      at(first + 24),
+    );
+    expect(before.days).toEqual([
+      { date: "2026-12-02", releasedCount: 0, publishedHours: 24, complete: true },
+      { date: "2026-12-03", releasedCount: null, publishedHours: 0, complete: false },
+    ]);
+    await contribute(heatmapDb.db, first + 24, 5);
+    await contribute(heatmapDb.db, first + 25, 4);
+    await runHeatmapMaintenance(env, at(first + 25));
+    await runHeatmapMaintenance(env, at(first + 26));
+    for (const window of ["24h", "7d", "30d", "all"] as const) {
+      const manifest = await readManifest(env, scene, { window }, at(first + 26));
+      const path = manifest.blocks[0].tileUrl.replace("{lod}/{tx}/{tz}", "0/-1/-1");
+      const tile = await tileAt(env, path, at(first + 26));
+      expect(gunzipSync(Buffer.from(tile!.object!.body)).readUInt32LE(8 + (31 * 32 + 28) * 4)).toBe(
+        5,
+      );
+    }
+    const block = await tileAt(
+      env,
+      `/locator/heatmap/v1/v1/${scene}/b/${first + 24}/2/0/-1/-1.hm`,
+      at(first + 26),
+    );
+    expect(gunzipSync(Buffer.from(block!.object!.body)).readUInt32LE(8 + (31 * 32 + 28) * 4)).toBe(
+      5,
+    );
+    const after = await readCalendar(
+      env,
+      scene,
+      { from: first / 24, to: first / 24 + 2 },
+      at(first + 26),
+    );
+    expect(after.days[1]).toEqual({
+      date: "2026-12-03",
+      releasedCount: 5,
+      publishedHours: 2,
+      complete: false,
+    });
+  });
+
+  it("resumes an interrupted page and a ready release, with the same digest and bytes as a clean run", async () => {
+    const level = "map02_lv010";
+    const clean = fixture(level);
+    const crashed = fixture(level);
+    for (const { heatmapDb } of [clean, crashed]) {
+      for (const cx of [16, 40, 72]) {
+        for (const cz of [31, 40, 72]) {
+          await contribute(heatmapDb.db, first, 5, { scene: level, cx, cz });
+        }
+      }
+    }
+    const query = "SELECT digest, cursor, state FROM hm_release WHERE scene = ? AND hour = ?";
+    for (let page = 0; page < 2; page++) {
+      await runHeatmapMaintenance(clean.env, at(first + 1));
+    }
+    crashed.heatmapDb.hooks.beforeQuery = (sql) => {
+      if (sql.includes("UPDATE hm_release SET state = ?")) {
+        throw new Error("after object upload");
+      }
+    };
+    await expect(runHeatmapMaintenance(crashed.env, at(first + 1))).rejects.toThrow(
+      "after object upload",
+    );
+    expect(crashed.heatmapDb.sqlite.prepare("SELECT COUNT(*) AS n FROM hm_object").get()).toEqual({
+      n: 40,
+    });
+    expect(
+      await tileAt(
+        crashed.env,
+        `/locator/heatmap/v1/v1/${level}/b/${first}/1/0/0/0.hm`,
+        at(first + 1),
+      ),
+    ).toBeUndefined();
+    crashed.heatmapDb.hooks.beforeQuery = (sql) => {
+      if (sql.includes("UPDATE hm_head SET published_through")) {
+        throw new Error("before head advancement");
+      }
+    };
+    await runHeatmapMaintenance(crashed.env, at(first + 1));
+    await expect(runHeatmapMaintenance(crashed.env, at(first + 1))).rejects.toThrow(
+      "before head advancement",
+    );
+    expect(crashed.heatmapDb.sqlite.prepare(query).get(level, first)?.state).toBe("ready");
+    expect(crashed.heatmapDb.sqlite.prepare("SELECT COUNT(*) AS n FROM hm_day").get()).toEqual({
+      n: 0,
+    });
+    delete crashed.heatmapDb.hooks.beforeQuery;
+    await Promise.all([
+      runHeatmapMaintenance(crashed.env, at(first + 1)),
+      runHeatmapMaintenance(crashed.env, at(first + 1)),
+    ]);
+    expect(crashed.heatmapDb.sqlite.prepare(query).get(level, first)).toEqual(
+      clean.heatmapDb.sqlite.prepare(query).get(level, first),
+    );
+    const objects = "SELECT key, etag, hex(body) AS bytes FROM hm_object ORDER BY key";
+    expect(crashed.heatmapDb.sqlite.prepare(objects).all()).toEqual(
+      clean.heatmapDb.sqlite.prepare(objects).all(),
+    );
+    expect(
+      crashed.heatmapDb.sqlite.prepare("SELECT released_count, published_hours FROM hm_day").get(),
+    ).toEqual({
+      released_count: 45,
+      published_hours: 1,
+    });
+  });
+
+  it("stores byte-identical representation metadata and content in D1 and R2", async () => {
+    const { heatmapDb } = fixture();
+    const d1 = new D1HeatmapObjectStore(heatmapDb.db);
+    const memory = new Map<string, Pick<R2ObjectBody, "customMetadata" | "arrayBuffer">>();
+    const bucket = {
+      async put(key: string, body: ArrayBuffer, options: R2PutOptions) {
+        memory.set(key, {
+          customMetadata: options.customMetadata,
+          arrayBuffer: async () => body.slice(0),
+        });
+      },
+      async get(key: string) {
+        return memory.get(key) ?? null;
+      },
+      async list({ prefix = "" }: R2ListOptions) {
+        return {
+          objects: [...memory.keys()]
+            .filter((key) => key.startsWith(prefix))
+            .map((key) => ({ key })),
+          truncated: false,
+        };
+      },
+    } as unknown as R2Bucket;
+    const r2 = new R2HeatmapObjectStore(bucket);
+    const key = `v1/${scene}/b/${first}/1/0/-1/-1.hm`;
+    const encoded = await encodeTile(new Map([[7, 5n]]));
+    const object: HeatmapObject = { ...encoded!, key, expiresAt: at(first + 2160) };
+    await Promise.all([d1.putMany([object]), r2.putMany([object])]);
+    expect(await d1.getMany([key])).toEqual(await r2.getMany([key]));
+    expect(await r2.list("v1/base01_lv001/")).toEqual([key]);
+  });
+
+  it("expires receipts and objects while holding unpublished counters for recovery", async () => {
+    const { env, heatmapDb } = fixture();
+    const db = heatmapDb.db;
+    await contribute(db, first, 5);
+    await runHeatmapMaintenance(env, at(first + 1));
+    await contribute(db, first + 1, 4);
+    heatmapDb.sqlite.exec(
+      `INSERT INTO hm_object VALUES ('retired-object', '"retired"', 'identity', X'00', 1000)`,
+    );
+    env.HEATMAP_PUBLISH_ENABLED = "0";
+    await runHeatmapMaintenance(env, at(first + 50));
+    expect(heatmapDb.sqlite.prepare("SELECT COUNT(*) AS n FROM hm_seen").get()).toEqual({ n: 0 });
+    expect(heatmapDb.sqlite.prepare("SELECT hour, n FROM hm_cell").all()).toEqual([
+      { hour: first + 1, n: 4 },
+    ]);
+    expect(
+      heatmapDb.sqlite.prepare("SELECT key FROM hm_object WHERE key = 'retired-object'").get(),
+    ).toBeUndefined();
+    expect(heatmapDb.sqlite.prepare("SELECT COUNT(*) AS n FROM hm_object").get()).toEqual({ n: 5 });
+  });
+});

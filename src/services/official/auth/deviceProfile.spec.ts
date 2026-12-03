@@ -45,8 +45,12 @@ it("keeps a historical binding usable during fingerprint outage and saves its re
     );
   vi.stubGlobal("fetch", fingerprint);
   const recoveredBinding = await getBindingWithDeviceProfile(database.db, "user");
-  expect(recoveredBinding?.binding).toEqual(originalBinding);
   expect(recoveredBinding?.deviceProfile.deviceId).toBeTruthy();
+  const profile = serializeEndfieldDeviceProfile(recoveredBinding!.deviceProfile);
+  expect(recoveredBinding?.binding).toEqual({ ...originalBinding, device_profile: profile });
+  expect(
+    database.sqlite.prepare("SELECT device_profile, revision FROM endfield_binding_accounts").get(),
+  ).toEqual({ device_profile: profile, revision: 2 });
   const saved = database.sqlite
     .prepare("SELECT device_profile FROM endfield_role_device_profiles WHERE role_id = 'role'")
     .get()!;
@@ -54,7 +58,9 @@ it("keeps a historical binding usable during fingerprint outage and saves its re
   expect(await getBindingWithDeviceProfile(database.db, "user")).toEqual(recoveredBinding);
   // Reusing the persisted fallback avoids registering a new device on every read.
   expect(fingerprint).toHaveBeenCalledOnce();
-  expect(database.sqlite.prepare("SELECT * FROM endfield_bindings").get()).toEqual(originalBinding);
+  expect(database.sqlite.prepare("SELECT * FROM endfield_bindings").get()).toEqual(
+    recoveredBinding?.binding,
+  );
 });
 
 it("moves a historical binding's valid device identity into role storage without registering another device", async () => {
@@ -80,6 +86,36 @@ it("moves a historical binding's valid device identity into role storage without
     .prepare("SELECT device_profile FROM endfield_role_device_profiles WHERE role_id = 'role'")
     .get()!;
   expect(JSON.parse(String(saved.device_profile))).toEqual(legacyProfile);
+  expect(
+    database.sqlite.prepare("SELECT device_profile FROM endfield_binding_accounts").get(),
+  ).toEqual({ device_profile: serializeEndfieldDeviceProfile(legacyProfile) });
   expect(database.sqlite.prepare("SELECT * FROM endfield_bindings").get()).toEqual(originalBinding);
   expect(fingerprint).not.toHaveBeenCalled();
+});
+
+it("prefers the account's device when the active and legacy profiles disagree", async () => {
+  const accountProfile = createEndfieldDeviceProfile("account-device-1234567890");
+  await saveBinding(
+    database.db,
+    "user",
+    "skland",
+    role,
+    { cred: "cred", token: "token" },
+    accountProfile,
+  );
+  const projected = createEndfieldDeviceProfile("projection-device-1234567890");
+  const legacy = createEndfieldDeviceProfile("legacy-role-device-1234567890");
+  database.sqlite
+    .prepare("UPDATE endfield_bindings SET device_profile = ?")
+    .run(serializeEndfieldDeviceProfile(projected));
+  database.sqlite
+    .prepare("UPDATE endfield_role_device_profiles SET device_profile = ?")
+    .run(serializeEndfieldDeviceProfile(legacy));
+
+  expect((await getBindingWithDeviceProfile(database.db, "user"))?.deviceProfile).toEqual(
+    accountProfile,
+  );
+  expect(database.sqlite.prepare("SELECT revision FROM endfield_binding_accounts").get()).toEqual({
+    revision: 1,
+  });
 });

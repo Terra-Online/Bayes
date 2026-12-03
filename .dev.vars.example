@@ -2,6 +2,11 @@ UPSTASH_REDIS_REST_URL=""
 UPSTASH_REDIS_REST_TOKEN=""
 SERVICE_ID_HMAC_SECRET=""
 
+# Apply the local HEATMAP_DB migration and set LOCK_SCHEDULED_JOBS=false to publish locally.
+# HEATMAP_RECEIPT_SECRET=""
+# HEATMAP_INGEST_ENABLED="true"
+# HEATMAP_PUBLISH_ENABLED="true"
+
 BETTER_AUTH_SECRET=""
 # Override only if you serve Bayes at a different local URL.
 # BETTER_AUTH_URL="http://127.0.0.1:8787"

@@ -1,3 +1,5 @@
+import { ApiError } from "@/lib/errors";
+import { getBinding } from "@/repositories/binding/repository";
 import type { DecryptedBinding } from "@/services/official/auth/types";
 import { getEndfieldMapMarkList } from "@/services/official/client/mapClient";
 import officialMarkerHashToPointId from "@/services/official/officialMarkerHashToPointId.json";
@@ -6,9 +8,15 @@ import type { Bindings } from "@/types/app";
 
 import {
   createCredentialRecoveryScope,
-  readBindingCredentials,
+  readActiveBindingCredentials,
   recoverBindingCredentials,
 } from "./auth/credentials";
+import { publicBinding } from "./auth/publicBinding";
+import {
+  bindingSelection,
+  bindingVersionConflict,
+  matchesBindingSelection,
+} from "./auth/selection";
 
 const OFFICIAL_MARKER_HASH_TO_POINT_ID = officialMarkerHashToPointId as Record<string, string>;
 
@@ -87,24 +95,62 @@ function officialMarkedPointIds(markedIds: string[]): string[] {
   ];
 }
 
-export async function readOfficialMarks(input: { uid: string }, env: Bindings) {
-  let binding = await readBindingCredentials(input, env);
+export async function readOfficialMarks(
+  input: { uid: string; expectedVersion?: number },
+  env: Bindings,
+) {
+  let binding: DecryptedBinding;
+  try {
+    binding = await readActiveBindingCredentials(
+      {
+        uid: input.uid,
+        expectedSelection:
+          input.expectedVersion === undefined
+            ? undefined
+            : { bindingVersion: input.expectedVersion },
+      },
+      env,
+    );
+  } catch (error) {
+    if (error instanceof ApiError && error.code === "ENDFIELD_BINDING_MISMATCH") {
+      throw bindingVersionConflict();
+    }
+    throw error;
+  }
+
+  const selection = bindingSelection(binding.binding);
+  const accountId = binding.accountId;
+  async function requirePinnedSelection() {
+    const latest = await getBinding(env.DB, input.uid);
+    if (
+      !matchesBindingSelection(latest, selection) ||
+      latest.status !== "enabled" ||
+      latest.account_id !== accountId
+    ) {
+      throw bindingVersionConflict();
+    }
+    return latest;
+  }
+
   let result: OfficialMarksResult;
   try {
-    result = await getOfficialMarks(binding);
-  } catch (rejection) {
-    binding = await recoverBindingCredentials(
-      { uid: input.uid, rejectedCredentials: binding, rejection },
-      { env, recoveryScope: createCredentialRecoveryScope() },
-    );
-    // Preserve the existing single retry. A recovered identity can still be rejected.
-    result = await getOfficialMarks(binding);
+    result = await getOfficialMarks(binding).catch(async (rejection) => {
+      const recovered = await recoverBindingCredentials(
+        { uid: input.uid, rejectedCredentials: binding, rejection },
+        { env, recoveryScope: createCredentialRecoveryScope() },
+      );
+      return getOfficialMarks(recovered);
+    });
+  } catch (error) {
+    await requirePinnedSelection();
+    throw error;
   }
+  const latest = await requirePinnedSelection();
   const markedIds = [
     ...new Set(result.markers.filter((marker) => marker.isUserMarked).map((marker) => marker.id)),
   ];
   return {
-    binding: binding.publicBinding,
+    binding: publicBinding(latest),
     timestamp: new Date().toISOString(),
     markedIds,
     pointIds: officialMarkedPointIds(markedIds),

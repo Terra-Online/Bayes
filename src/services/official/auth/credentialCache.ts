@@ -1,3 +1,4 @@
+import type { EndfieldBindingWithDeviceProfileRow } from "@/repositories/binding/types";
 import { deleteLocatorCaches } from "@/services/official/locator/cache";
 import type { Bindings } from "@/types/app";
 
@@ -26,12 +27,27 @@ export function getCredentialCache(env: Bindings): CredentialCache {
 export function readDecryptedBindingCache(
   env: Bindings,
   uid: string,
-  now = Date.now(),
+  stored?: EndfieldBindingWithDeviceProfileRow,
 ): DecryptedBinding | null {
   const cache = getCredentialCache(env).bindings;
   const cached = cache.get(uid);
-  if (cached && cached.expiresAt > now) {
-    return cached;
+  if (cached && cached.expiresAt > Date.now()) {
+    const { binding } = cached;
+    if (
+      !stored ||
+      (binding.provider === stored.provider &&
+        binding.server_id === stored.server_id &&
+        binding.role_id === stored.role_id &&
+        binding.binding_version === stored.binding_version &&
+        binding.account_id === stored.account_id &&
+        cached.accountRevision === (stored.account_revision ?? 0) &&
+        binding.cred_enc === stored.cred_enc &&
+        binding.token_enc === stored.token_enc &&
+        binding.account_token_enc === stored.account_token_enc &&
+        binding.device_profile === stored.device_profile)
+    ) {
+      return cached;
+    }
   }
   cache.delete(uid);
   return null;

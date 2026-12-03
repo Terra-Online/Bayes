@@ -2,6 +2,7 @@ import {
   createPositionStream,
   type PositionStreamCloseReason,
 } from "@/services/official/locator/stream";
+import type { LocatorSocketTicketClaims } from "@/services/official/locator/ticket";
 import type { LocatorIdentity } from "@/services/official/locator/types";
 import type { Bindings } from "@/types/app";
 
@@ -25,41 +26,53 @@ export function bridgePositionStream(
   env: Bindings,
   options: {
     resolveIdentity(): Promise<LocatorIdentity>;
+    ticketClaims?: LocatorSocketTicketClaims;
+    colo: string | null;
     includeBinding: boolean;
+    heatmapVeto?: boolean;
     requestId: string;
     schedule(task: Promise<unknown>): void;
   },
 ): void {
-  const stream = createPositionStream({ resolveIdentity: options.resolveIdentity }, env, {
-    onEvent(event) {
-      let payload: unknown = event;
-      if (event.type === "error") {
-        payload = {
-          type: "error",
-          error: serializeLocatorError(event.error, options.requestId),
-          requestId: options.requestId,
-        };
-      } else if (event.type === "position") {
-        payload = {
-          type: "position",
-          data: event.data,
-          ...(options.includeBinding ? { binding: event.binding } : {}),
-        };
-      }
-      server.send(JSON.stringify(payload));
+  const stream = createPositionStream(
+    {
+      resolveIdentity: options.resolveIdentity,
+      ticketClaims: options.ticketClaims,
+      colo: options.colo,
+      heatmapVeto: options.heatmapVeto,
     },
-    onClose(code, reason) {
-      server.removeEventListener("close", onClientClose);
-      server.removeEventListener("error", onClientError);
-      server.removeEventListener("message", onClientMessage);
-      try {
-        server.close(code, reason);
-      } catch {
-        // Peer may already be closed.
-      }
+    env,
+    {
+      onEvent(event) {
+        let payload: unknown = event;
+        if (event.type === "error") {
+          payload = {
+            type: "error",
+            error: serializeLocatorError(event.error, options.requestId),
+            requestId: options.requestId,
+          };
+        } else if (event.type === "position") {
+          payload = {
+            type: "position",
+            data: event.data,
+            ...(options.includeBinding ? { binding: event.binding } : {}),
+          };
+        }
+        server.send(JSON.stringify(payload));
+      },
+      onClose(code, reason) {
+        server.removeEventListener("close", onClientClose);
+        server.removeEventListener("error", onClientError);
+        server.removeEventListener("message", onClientMessage);
+        try {
+          server.close(code, reason);
+        } catch {
+          // Peer may already be closed.
+        }
+      },
+      schedule: options.schedule,
     },
-    schedule: options.schedule,
-  });
+  );
   function onClientClose(event: CloseEvent) {
     stream.close(event.code || 1000, classifyClientClose(event));
   }

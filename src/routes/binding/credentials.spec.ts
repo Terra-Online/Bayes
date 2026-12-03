@@ -2,14 +2,22 @@ import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { raceAbort } from "@/lib/abort";
 import { decryptSecret, encryptSecret } from "@/lib/crypto";
 import { ApiError } from "@/lib/errors";
 import { onAppError } from "@/middleware/error-handler";
+import { saveBinding } from "@/repositories/binding/repository";
+import { createRoutes as createLocatorRoutes } from "@/routes/locator/createRoutes";
 import { createRoutes as createSyncRoutes } from "@/routes/sync/createRoutes";
 import { runWithAuthRequest } from "@/services/auth/betterAuth";
-import { readDecryptedBindingCache } from "@/services/official/auth/credentialCache";
+import {
+  getCredentialCache,
+  readDecryptedBindingCache,
+} from "@/services/official/auth/credentialCache";
 import {
   createCredentialRecoveryScope,
+  readAccountCredentials,
+  readActiveBindingCredentials,
   readBindingCredentials,
   recoverBindingCredentials,
 } from "@/services/official/auth/credentials";
@@ -19,6 +27,11 @@ import {
 } from "@/services/official/client/deviceProfile";
 import { getSignature } from "@/services/official/client/signature";
 import { serializeEndfieldDeviceProfile } from "@/services/official/contract/deviceProfile";
+import {
+  getLocatorCache,
+  getPositionCacheKey,
+  writePositionCache,
+} from "@/services/official/locator/cache";
 import { createMockBindings } from "@/test/bindings";
 import { createTestDatabase, type TestDatabase } from "@/test/database/createTestDatabase";
 import { insertAuthenticatedUser, type AuthenticatedUserFixture } from "@/test/fixtures/auth";
@@ -166,19 +179,17 @@ beforeEach(async () => {
   const mocks = createMockBindings({ DB: database.db });
   mocks.bindingRateLimit.limit.mockResolvedValue({ success: true });
   env = mocks.bindings;
-  database.sqlite
-    .prepare(`INSERT INTO endfield_bindings
-    (uid, provider, server_id, role_id, cred_enc, token_enc, status, updated_at)
-    VALUES ('user', 'skland', 1, 'role', ?, ?, 'enabled', 'old')`)
-    .run(
-      await encryptSecret("cred", env.BETTER_AUTH_SECRET!),
-      await encryptSecret("token", env.BETTER_AUTH_SECRET!),
-    );
-  database.sqlite
-    .prepare(
-      "INSERT INTO endfield_role_device_profiles (role_id, device_profile) VALUES ('role', ?)",
-    )
-    .run(oldProfile);
+  await saveBinding(
+    env.DB,
+    "user",
+    "skland",
+    { serverId: 1, roleId: "role", nickname: "", serverName: "" },
+    {
+      cred: await encryptSecret("cred", env.BETTER_AUTH_SECRET!),
+      token: await encryptSecret("token", env.BETTER_AUTH_SECRET!),
+    },
+    createEndfieldDeviceProfile(oldDevice, SKLAND_DEVICE_PROFILE_USER_AGENT),
+  );
   // Observe every credential update, so a transient late-token write cannot be
   // hidden by a later restoration of the winning value.
   database.sqlite.function("observe_token_write", (value) => {
@@ -284,6 +295,28 @@ afterEach(async () => {
 });
 
 describe("request-owned credential refresh and conditional persistence", () => {
+  it("does not repair a historical profile for a mismatched selection or disabled binding", async () => {
+    database.sqlite.exec(`UPDATE endfield_binding_accounts SET device_profile = '{"version":1}';
+      UPDATE endfield_bindings SET device_profile = NULL;
+      DELETE FROM endfield_role_device_profiles;`);
+    await expect(
+      readActiveBindingCredentials({ uid: "user", expectedSelection: { bindingVersion: 2 } }, env),
+    ).rejects.toMatchObject({ code: "ENDFIELD_BINDING_MISMATCH" });
+    database.sqlite.prepare("UPDATE endfield_bindings SET status = 'disabled'").run();
+    await expect(readActiveBindingCredentials({ uid: "user" }, env)).rejects.toMatchObject({
+      code: "ENDFIELD_BINDING_DISABLED",
+    });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(
+      database.sqlite
+        .prepare("SELECT device_profile, revision FROM endfield_binding_accounts")
+        .get(),
+    ).toEqual({ device_profile: '{"version":1}', revision: 1 });
+    expect(database.sqlite.prepare("SELECT * FROM endfield_role_device_profiles").all()).toEqual(
+      [],
+    );
+  });
+
   it("preserves valid stored credentials after incomplete provider refresh and retries on a later sync", async () => {
     const before = storedCredentials();
     refresh = () => Response.json({ code: 0, data: {} });
@@ -319,6 +352,39 @@ describe("request-owned credential refresh and conditional persistence", () => {
     ]);
   });
 
+  it("lets a canceled caller leave a shared refresh running for another caller", async () => {
+    const gate = holdRefresh();
+    refresh = () => {
+      gate.entered = true;
+      return gate.response;
+    };
+    const dependencies = { env, recoveryScope: createCredentialRecoveryScope() };
+    const input = {
+      uid: "user",
+      rejectedCredentials: await readBindingCredentials({ uid: "user" }, env),
+      rejection: new ApiError(401, "ENDFIELD_CREDENTIAL_REJECTED", "rejected"),
+    };
+    const shared = recoverBindingCredentials(input, dependencies);
+    pending.push(shared);
+    await vi.waitFor(() => expect(gate.entered).toBe(true));
+
+    const controller = new AbortController();
+    const canceling = recoverBindingCredentials(
+      { ...input, signal: controller.signal },
+      dependencies,
+    );
+    pending.push(canceling);
+    const canceled = expect(completesWhileHeld(canceling)).rejects.toBeInstanceOf(DOMException);
+    // Let the second caller reach the in-flight refresh before canceling it.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    controller.abort();
+    await canceled;
+
+    gate.release();
+    await expect(shared).resolves.toMatchObject({ token: "late-token" });
+    expect(refreshDevices).toEqual([oldDevice]);
+  });
+
   it("does not block another request or let a late refresh overwrite its committed credentials", async () => {
     const gate = holdRefresh();
     refresh = () => {
@@ -339,6 +405,14 @@ describe("request-owned credential refresh and conditional persistence", () => {
     );
     await expectStoredWinner();
     await expectOnlyWinningTokenWasWritten();
+    expect(
+      database.sqlite
+        .prepare(
+          `SELECT a.revision, a.token_enc = b.token_enc AS mirrored, b.binding_version
+       FROM endfield_binding_accounts AS a JOIN endfield_bindings AS b USING (account_id)`,
+        )
+        .get(),
+    ).toEqual({ revision: 2, mirrored: 1, binding_version: 1 });
   });
 
   it("cannot resurrect a binding unlinked during a refresh", async () => {
@@ -354,8 +428,8 @@ describe("request-owned credential refresh and conditional persistence", () => {
     expect(await unlinked.json()).toEqual({ ok: true, binding: { bound: false, enabled: false } });
     gate.release();
     const response = await first;
-    expect(response.status).toBe(404);
-    expect(await response.json()).toMatchObject({ code: "ENDFIELD_BINDING_NOT_FOUND" });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "ENDFIELD_BINDING_VERSION_CONFLICT" });
     expect(database.sqlite.prepare("SELECT * FROM endfield_bindings").all()).toEqual([]);
     expect(readDecryptedBindingCache(env, "user")).toBeNull();
   });
@@ -437,5 +511,348 @@ describe("request-owned credential refresh and conditional persistence", () => {
     expect(rejectedProfileWrites).toBe(1);
     expect(storedCredentials()).toEqual(before);
     expect(storedProfile()).toBe(oldProfile);
+  });
+
+  it("observes late D1 rejections on canceled account credential reads without unhandled rejections", async () => {
+    const accountId = String(
+      (
+        database.sqlite
+          .prepare("SELECT account_id FROM endfield_binding_accounts WHERE uid = 'user'")
+          .get() as { account_id: string }
+      ).account_id,
+    );
+    database.sqlite.exec("UPDATE endfield_binding_accounts SET device_profile = '{\"version\":1}'");
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const controller = new AbortController();
+
+    let rejectSecondRead!: (error: Error) => void;
+    let secondReadStarted!: () => void;
+    const secondStarted = new Promise<void>((resolve) => {
+      secondReadStarted = resolve;
+    });
+    const prepare = env.DB.prepare.bind(env.DB);
+    let accountSelectCount = 0;
+    vi.spyOn(env.DB, "prepare").mockImplementation((sql) => {
+      const stmt = prepare(sql);
+      if (sql.includes("FROM endfield_binding_accounts WHERE account_id = ?1 AND uid = ?2")) {
+        const originalBind = stmt.bind.bind(stmt);
+        stmt.bind = (...values: unknown[]) => {
+          const bound = originalBind(...values);
+          const originalFirst = bound.first.bind(bound);
+          bound.first = (async <T = unknown>() => {
+            accountSelectCount += 1;
+            if (accountSelectCount === 2) {
+              secondReadStarted();
+              return await new Promise<T | null>((_resolve, reject) => {
+                rejectSecondRead = reject;
+              });
+            }
+            return originalFirst<T>();
+          }) as typeof bound.first;
+          return bound;
+        };
+      }
+      return stmt;
+    });
+
+    try {
+      const read = readAccountCredentials({ uid: "user", accountId }, env, controller.signal);
+      await secondStarted;
+      controller.abort(new DOMException("canceled", "AbortError"));
+      await expect(completesWhileHeld(read)).rejects.toBeInstanceOf(DOMException);
+      rejectSecondRead(new Error("late D1 failure"));
+
+      const alreadyAborted = new AbortController();
+      alreadyAborted.abort(new DOMException("already aborted", "AbortError"));
+      await expect(
+        raceAbort(Promise.reject(new Error("already aborted target")), alreadyAborted.signal),
+      ).rejects.toBeInstanceOf(DOMException);
+
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      rejectSecondRead?.(new Error("cleanup"));
+    }
+  });
+
+  async function warmBindingAndPositionCaches() {
+    const binding = await readBindingCredentials({ uid: "user" }, env);
+    writePositionCache(env, getPositionCacheKey("user", binding.binding), {
+      data: { pos: { x: 1, y: 0, z: 2 }, levelId: "outpost", isOnline: true, mapId: "map01" },
+      refreshedAt: Date.now(),
+    });
+    const credentialRevisionBefore = getCredentialCache(env).revision;
+    const locatorRevisionBefore = getLocatorCache(env).revision;
+    expect(readDecryptedBindingCache(env, "user")).not.toBeNull();
+    expect(getLocatorCache(env).positions.size).toBe(1);
+    return { binding, credentialRevisionBefore, locatorRevisionBefore };
+  }
+
+  function holdAccountUpdateBatch() {
+    let batchEntered!: () => void;
+    const writeEntered = new Promise<void>((resolve) => {
+      batchEntered = resolve;
+    });
+    let released = false;
+    let releaseBatch!: () => void;
+    const holdBatch = new Promise<void>((resolve) => {
+      releaseBatch = () => {
+        released = true;
+        resolve();
+      };
+    });
+    const repairStatements = new WeakSet<D1PreparedStatement>();
+    const prepare = env.DB.prepare.bind(env.DB);
+    vi.spyOn(env.DB, "prepare").mockImplementation((sql) => {
+      const stmt = prepare(sql);
+      if (sql.includes("UPDATE endfield_binding_accounts")) {
+        repairStatements.add(stmt);
+        const originalBind = stmt.bind.bind(stmt);
+        stmt.bind = (...values: unknown[]) => {
+          const bound = originalBind(...values);
+          repairStatements.add(bound);
+          return bound;
+        };
+      }
+      return stmt;
+    });
+    const batch = env.DB.batch.bind(env.DB);
+    let held = false;
+    vi.spyOn(env.DB, "batch").mockImplementation(async (statements) => {
+      const results = await batch(statements);
+      if (!held && statements.some((stmt) => repairStatements.has(stmt))) {
+        held = true;
+        batchEntered();
+        await holdBatch;
+      }
+      return results;
+    });
+    return { writeEntered, releaseBatch, isReleased: () => released };
+  }
+
+  it("invalidates credential and position caches even when the caller aborts before a committed write returns", async () => {
+    const { binding, credentialRevisionBefore, locatorRevisionBefore } =
+      await warmBindingAndPositionCaches();
+    const { writeEntered, releaseBatch } = holdAccountUpdateBatch();
+
+    const controller = new AbortController();
+    const dependencies = { env, recoveryScope: createCredentialRecoveryScope() };
+    const recovery = recoverBindingCredentials(
+      {
+        uid: "user",
+        rejectedCredentials: binding,
+        rejection: new ApiError(401, "ENDFIELD_CREDENTIAL_REJECTED", "rejected"),
+        signal: controller.signal,
+      },
+      dependencies,
+    );
+    try {
+      await writeEntered;
+      controller.abort(new DOMException("canceled during write", "AbortError"));
+      await expect(completesWhileHeld(recovery)).rejects.toBeInstanceOf(DOMException);
+      releaseBatch();
+      await vi.waitFor(() => {
+        expect(getCredentialCache(env).revision).toBeGreaterThan(credentialRevisionBefore);
+        expect(getLocatorCache(env).revision).toBeGreaterThan(locatorRevisionBefore);
+      });
+      expect(readDecryptedBindingCache(env, "user")).toBeNull();
+      expect(getLocatorCache(env).positions.size).toBe(0);
+      expect(
+        database.sqlite
+          .prepare("SELECT revision FROM endfield_binding_accounts WHERE uid = 'user'")
+          .get(),
+      ).toEqual({ revision: 2 });
+    } finally {
+      releaseBatch();
+      await Promise.allSettled([recovery]);
+    }
+  });
+
+  it("rejects direct account credential reads immediately if aborted while WebCrypto decrypt is pending", async () => {
+    const accountId = String(
+      (
+        database.sqlite
+          .prepare("SELECT account_id FROM endfield_binding_accounts WHERE uid = 'user'")
+          .get() as { account_id: string }
+      ).account_id,
+    );
+    const controller = new AbortController();
+    let decryptStarted!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      decryptStarted = resolve;
+    });
+    let released = false;
+    let releaseDecrypt!: () => void;
+    const holdDecrypt = new Promise<void>((resolve) => {
+      releaseDecrypt = () => {
+        released = true;
+        resolve();
+      };
+    });
+    const decrypt = crypto.subtle.decrypt.bind(crypto.subtle);
+    vi.spyOn(crypto.subtle, "decrypt").mockImplementation(async (...args) => {
+      decryptStarted();
+      await holdDecrypt;
+      return decrypt(...args);
+    });
+
+    const read = readAccountCredentials({ uid: "user", accountId }, env, controller.signal);
+    try {
+      await entered;
+      controller.abort(new DOMException("canceled during decrypt", "AbortError"));
+      const settled = await completesWhileHeld(
+        read.then(
+          () => ({ ok: true as const, released }),
+          (error: unknown) => ({ ok: false as const, error, released }),
+        ),
+      );
+      expect(settled.ok).toBe(false);
+      expect(settled.released).toBe(false);
+      expect((settled as { error: unknown }).error).toBeInstanceOf(DOMException);
+    } finally {
+      releaseDecrypt();
+      await Promise.allSettled([read]);
+    }
+  });
+
+  function createAgreePolicyApp() {
+    return new Hono<AppEnv<{ requestId: string }>>()
+      .onError(onAppError)
+      .use(
+        "*",
+        createMiddleware<AppEnv<{ requestId: string }>>(async (c, next) => {
+          c.set("requestId", "agree-policy-abort-request");
+          await next();
+        }),
+      )
+      .route("/locator", createLocatorRoutes());
+  }
+
+  it("invalidates credential and position caches on aborted POST /locator/agree-policy after profile repair commits", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { credentialRevisionBefore, locatorRevisionBefore } =
+      await warmBindingAndPositionCaches();
+    database.sqlite.exec("UPDATE endfield_binding_accounts SET device_profile = '{\"version\":1}'");
+    const { writeEntered, releaseBatch, isReleased } = holdAccountUpdateBatch();
+    const app = createAgreePolicyApp();
+
+    const controller = new AbortController();
+    const policyRequest = runWithAuthRequest(async () =>
+      app.request(
+        "http://localhost/locator/agree-policy",
+        {
+          method: "POST",
+          headers: { ...identity.headers, "content-type": "application/json" },
+          body: "{}",
+          signal: controller.signal,
+        },
+        env,
+      ),
+    );
+    pending.push(policyRequest);
+
+    try {
+      await writeEntered;
+      controller.abort(new DOMException("canceled during agree-policy repair", "AbortError"));
+      const settled = await completesWhileHeld(
+        policyRequest.then((response) => ({ status: response.status, released: isReleased() })),
+      );
+      expect(settled).toEqual({ status: 500, released: false });
+      expect(fetch).not.toHaveBeenCalled();
+
+      releaseBatch();
+      await vi.waitFor(() => {
+        expect(getCredentialCache(env).revision).toBeGreaterThan(credentialRevisionBefore);
+        expect(getLocatorCache(env).revision).toBeGreaterThan(locatorRevisionBefore);
+      });
+      expect(readDecryptedBindingCache(env, "user")).toBeNull();
+      expect(getLocatorCache(env).positions.size).toBe(0);
+      expect(
+        database.sqlite
+          .prepare("SELECT revision FROM endfield_binding_accounts WHERE uid = 'user'")
+          .get(),
+      ).toEqual({ revision: 2 });
+    } finally {
+      releaseBatch();
+      await Promise.allSettled([policyRequest]);
+    }
+  });
+
+  it("aborts POST /locator/agree-policy immediately when canceled while reading the request body", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const app = createAgreePolicyApp();
+    const controller = new AbortController();
+
+    let bodyReadStarted!: () => void;
+    const readStarted = new Promise<void>((resolve) => {
+      bodyReadStarted = resolve;
+    });
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let released = false;
+    let releaseBody!: () => void;
+    const holdBody = new Promise<void>((resolve) => {
+      releaseBody = () => {
+        if (!released) {
+          released = true;
+          try {
+            streamController?.enqueue(new TextEncoder().encode('{"bindingVersion":'));
+            streamController?.close();
+          } catch {
+            // Ignore if stream is already closed/canceled.
+          }
+        }
+        resolve();
+      };
+    });
+
+    const bodyStream = new ReadableStream<Uint8Array>(
+      {
+        start(c) {
+          streamController = c;
+        },
+        pull() {
+          bodyReadStarted();
+          return holdBody;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+
+    const requestInit = {
+      method: "POST",
+      headers: { ...identity.headers, "content-type": "application/json" },
+      body: bodyStream,
+      duplex: "half",
+      signal: controller.signal,
+    } as unknown as RequestInit;
+
+    const policyRequest = runWithAuthRequest(async () =>
+      app.request("http://localhost/locator/agree-policy", requestInit, env),
+    );
+    pending.push(policyRequest);
+
+    try {
+      await readStarted;
+      controller.abort(new DOMException("canceled during upload", "AbortError"));
+      const settled = await completesWhileHeld(
+        policyRequest.then((response) => ({ status: response.status, released })),
+      );
+      expect(settled).toEqual({ status: 500, released: false });
+      expect(fetch).not.toHaveBeenCalled();
+
+      releaseBody();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      releaseBody();
+      await Promise.allSettled([policyRequest]);
+    }
   });
 });

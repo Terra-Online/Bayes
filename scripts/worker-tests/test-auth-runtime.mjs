@@ -26,6 +26,7 @@ async function runtime() {
       DB: "local-regression-primary",
       DB_SECOND: "local-regression-secondary",
       DB_MIGRATION: "local-user-migration",
+      DB_ENDFIELD_MIGRATION: "local-endfield-migration",
     },
     ratelimits: {
       OEM_PUBLIC_RATE_LIMIT: { namespace_id: "100", simple: { limit: 100, period: 60 } },
@@ -420,6 +421,68 @@ try {
             );
           }
           assert.deepEqual((await db.prepare("PRAGMA foreign_key_check").all()).results, []);
+        },
+      );
+      await t.test(
+        "Endfield multi-binding backfill rolls back schema and data on native D1",
+        async () => {
+          const db = await worker.getD1Database("DB_ENDFIELD_MIGRATION");
+          const migration = "0043_endfield_multi_binding.sql";
+          const files = (await readdir(join(root, "migrations")))
+            .filter((file) => file.endsWith(".sql") && file < migration)
+            .sort();
+          await migrateNativeDatabase(db, files);
+          await sql(
+            db,
+            `
+          INSERT INTO users (id, email, nickname, uid_number, uid_suffix)
+          VALUES ('legacy', 'legacy@example.test', 'Legacy', 100001, 'AA');
+          INSERT INTO endfield_bindings (uid, provider, server_id, role_id, cred_enc, token_enc)
+          VALUES ('legacy', 'skland', 1, 'role', 'cred', 'token');
+          CREATE TRIGGER reject_endfield_backfill BEFORE UPDATE ON endfield_bindings
+          BEGIN SELECT RAISE(ABORT, 'injected backfill failure'); END;
+        `,
+          );
+          const binding = db.prepare("SELECT * FROM endfield_bindings");
+          const before = await binding.first();
+
+          await assert.rejects(migrateNativeDatabase(db, [migration]), /injected backfill failure/);
+          assert.deepEqual(await binding.first(), before);
+          assert.deepEqual(
+            (
+              await db
+                .prepare(
+                  "SELECT name FROM sqlite_schema WHERE type = 'table' AND name GLOB 'endfield_binding_*'",
+                )
+                .all()
+            ).results,
+            [],
+          );
+
+          await sql(db, "DROP TRIGGER reject_endfield_backfill");
+          await migrateNativeDatabase(db, [migration]);
+          assert.deepEqual(await db.prepare("SELECT role_id FROM endfield_binding_roles").first(), {
+            role_id: "role",
+          });
+          await migrateNativeDatabase(db, ["0044_heatmap_preference.sql"]);
+          await db
+            .prepare(
+              "INSERT INTO heatmap_preference (uid, enabled, changed_at, notice_version) VALUES ('legacy', 0, ?, 'v1')",
+            )
+            .bind(new Date().toISOString())
+            .run();
+          assert.deepEqual(
+            await db.prepare("SELECT enabled, revision FROM heatmap_preference").first(),
+            {
+              enabled: 0,
+              revision: 1,
+            },
+          );
+          assert.deepEqual(
+            (await db.prepare("SELECT name FROM sqlite_schema WHERE name GLOB 'hm_*'").all())
+              .results,
+            [],
+          );
         },
       );
       await t.test("user creation rolls back its UID allocation on native D1", async () => {

@@ -1,7 +1,7 @@
 name = "oem-backend"
 main = "src/index.ts"
 compatibility_date = "2026-07-22"
-compatibility_flags = ["nodejs_compat"]
+compatibility_flags = ["nodejs_compat", "enable_request_signal"]
 
 workers_dev = false
 preview_urls = false
@@ -45,6 +45,12 @@ binding = "DB"
 database_name = "oem-db"
 database_id = "9ba2f958-0e96-48e8-9049-57ce712b5faf"
 migrations_dir = "migrations"
+
+[[d1_databases]]
+binding = "HEATMAP_DB"
+database_name = "oem-heatmap"
+database_id = "3a3f125c-33b2-4385-8c99-bc30cc3fd607"
+migrations_dir = "migrations-heatmap"
 
 [[r2_buckets]]
 binding = "UGC_BUCKET"
@@ -166,6 +172,12 @@ binding = "DB"
 database_name = "oem-db"
 database_id = "9ba2f958-0e96-48e8-9049-57ce712b5faf"
 migrations_dir = "migrations"
+
+[[env.local.d1_databases]]
+binding = "HEATMAP_DB"
+database_name = "oem-heatmap"
+database_id = "00000000-0000-4000-8000-000000000001"
+migrations_dir = "migrations-heatmap"
 
 [[env.local.r2_buckets]]
 binding = "UGC_BUCKET"

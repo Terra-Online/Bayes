@@ -1,26 +1,37 @@
 import { ApiError } from "@/lib/errors";
+import type { BindingSelection } from "@/repositories/binding/types";
+import { clearHttpHeatmapSampler, createHeatmapSampler } from "@/services/heatmap/sampler";
 import {
   createCredentialRecoveryScope,
   isAutoRefreshableEndfieldError,
   recoverBindingCredentials,
   readBindingCredentials,
 } from "@/services/official/auth/credentials";
+import {
+  bindingMismatch,
+  bindingSelection,
+  matchesBindingSelection,
+} from "@/services/official/auth/selection";
 import type { DecryptedBinding } from "@/services/official/auth/types";
 import {
+  errorFromEnvelope,
   isEndfieldCredentialErrorCode,
   isEndfieldCredentialExpiredErrorCode,
-  parseEndfieldPositionSocketError,
-  parseEndfieldPositionSocketMessage,
+  isEndfieldDeviceErrorCode,
+  positionFromEnvelope,
 } from "@/services/official/client/positionParser";
 import {
   connectEndfieldPositionSocket,
   type EndfieldPositionConnection,
   type EndfieldPositionTermination,
 } from "@/services/official/client/positionSocket";
+import { createSigningKeyScope } from "@/services/official/client/signature";
+import type { EndfieldProvider } from "@/services/official/contract/provider";
 import type { Bindings } from "@/types/app";
 
 import { getPositionCacheKey, writePositionCache } from "./cache";
 import { positionReconnectDelay } from "./reconnect";
+import type { LocatorSocketTicketClaims } from "./ticket";
 import type { PositionCacheEntry, LocatorIdentity } from "./types";
 
 export type LocatorStreamEvent =
@@ -46,6 +57,7 @@ export type PositionStreamCloseReason =
   | "client-command"
   | "client-error"
   | "send-failed"
+  | "binding-changed"
   | "stream-unavailable";
 
 const positionStreamCloseText: Record<PositionStreamCloseReason, string> = {
@@ -56,15 +68,31 @@ const positionStreamCloseText: Record<PositionStreamCloseReason, string> = {
   "client-command": "closed",
   "client-error": "client socket error",
   "send-failed": "send failed",
+  "binding-changed": "binding changed",
   "stream-unavailable": "locator stream unavailable",
 };
 
+function isBindingStateError(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (error.code === "ENDFIELD_BINDING_MISMATCH" ||
+      error.code === "ENDFIELD_BINDING_DISABLED" ||
+      error.code === "ENDFIELD_BINDING_NOT_FOUND")
+  );
+}
+
 export function createPositionStream(
-  input: { resolveIdentity(): Promise<LocatorIdentity> },
+  input: {
+    resolveIdentity(): Promise<LocatorIdentity>;
+    ticketClaims?: LocatorSocketTicketClaims;
+    colo?: string | null;
+    heatmapVeto?: boolean;
+  },
   env: Bindings,
   callbacks: PositionStreamCallbacks,
 ) {
   const recoveryScope = createCredentialRecoveryScope();
+  const signingKeys = createSigningKeyScope();
   let closed = false;
   let upstream: EndfieldPositionConnection | undefined;
   const lifetime = new AbortController();
@@ -72,22 +100,46 @@ export function createPositionStream(
   let upstreamGeneration = 0;
   let reconnectAttempt = 0;
   let upstreamSubscribedAt: number | undefined;
-  let userUid: string | undefined;
-  let binding: DecryptedBinding | undefined;
+  let pinned: { uid: string; selection: BindingSelection } | undefined;
+  let sampler: ReturnType<typeof createHeatmapSampler>;
   const streamStartedAt = Date.now();
+  const colo = input.colo ?? null;
+  let provider: EndfieldProvider | null = input.ticketClaims?.provider ?? null;
+  let wsTokenMs: number | null = null;
+  let wsUpgradeMs: number | null = null;
+  let authAckMs: number | null = null;
+  let authAckStartedAt: number | undefined;
+  let firstPositionMs: number | null = null;
+  let upstreamDisconnectCount = 0;
+
+  const finishAuthAck = () => {
+    if (authAckMs === null && authAckStartedAt !== undefined) {
+      authAckMs = Math.max(0, Date.now() - authAckStartedAt);
+    }
+  };
 
   const close = (code = 1000, reason: PositionStreamCloseReason = "client-closed") => {
     if (closed) {
       return;
     }
     closed = true;
-    console.warn("[locator][position-stream] closed", {
-      code,
-      reason,
-      lifetimeMs: Date.now() - streamStartedAt,
-      upstreamLifetimeMs:
-        upstreamSubscribedAt === undefined ? 0 : Date.now() - upstreamSubscribedAt,
-      reconnectAttempts: reconnectAttempt,
+    sampler?.stop();
+    if (pinned && (reason === "client-stopped" || reason === "client-command")) {
+      clearHttpHeatmapSampler(env.DB, pinned.uid);
+    }
+    finishAuthAck();
+    // eslint-disable-next-line no-console -- Locator telemetry contains only bounded dimensions and measurements.
+    console.log({
+      event: "locator.position_stream",
+      schemaVersion: 1,
+      provider,
+      colo,
+      wsTokenMs,
+      wsUpgradeMs,
+      authAckMs,
+      firstPositionMs,
+      upstreamDisconnectCount,
+      closeReason: reason,
     });
     upstreamGeneration += 1;
     if (reconnectTimer !== undefined) {
@@ -105,7 +157,7 @@ export function createPositionStream(
     reason: "upstream-closed" | "upstream-error" | "credentials-refresh" | "bridge-failed",
     termination?: EndfieldPositionTermination,
   ) => {
-    if (closed || reconnectTimer !== undefined || !binding || !userUid) {
+    if (closed || reconnectTimer !== undefined) {
       return;
     }
     const upstreamLifetimeMs =
@@ -114,6 +166,7 @@ export function createPositionStream(
       reconnectAttempt = 0;
     }
     upstreamSubscribedAt = undefined;
+    sampler?.breakObservationSequence();
     const delay = positionReconnectDelay(reconnectAttempt++);
     console.warn("[locator][position-stream] reconnect scheduled", {
       reason,
@@ -140,25 +193,86 @@ export function createPositionStream(
 
   const emit = (payload: LocatorStreamEvent) => {
     if (closed) {
-      return;
+      return false;
     }
     try {
       callbacks.onEvent(payload);
+      return true;
     } catch {
       close(1011, "send-failed");
+      return false;
     }
   };
 
-  const bridgeUpstream = async (announceConnecting = true) => {
-    const currentBinding = binding;
-    const currentUserUid = userUid;
-    if (closed || !currentBinding || !currentUserUid) {
+  const isCurrent = (generation: number) => !closed && generation === upstreamGeneration;
+
+  const closeForBindingChange = () => {
+    emit({ type: "error", error: bindingMismatch() });
+    close(1008, "binding-changed");
+  };
+
+  const recoverAndReconnect = async (
+    uid: string,
+    rejectedCredentials: DecryptedBinding,
+    rejection: unknown,
+    generation: number,
+  ): Promise<boolean> => {
+    if (!isCurrent(generation)) {
+      return false;
+    }
+    try {
+      // Recovery verifies the active selection and account both before and after refreshing.
+      await recoverBindingCredentials(
+        { uid, rejectedCredentials, rejection },
+        { env, recoveryScope },
+      );
+    } catch (error) {
+      if (isCurrent(generation) && isBindingStateError(error)) {
+        closeForBindingChange();
+      }
+      return false;
+    }
+    if (!isCurrent(generation)) {
+      return false;
+    }
+    scheduleReconnect("credentials-refresh");
+    return true;
+  };
+
+  const bridgeUpstream = async (admittedBinding?: DecryptedBinding) => {
+    if (closed || !pinned) {
       return;
     }
-    const generation = upstreamGeneration + 1;
-    upstreamGeneration = generation;
+    const { uid, selection } = pinned;
+    const generation = ++upstreamGeneration;
+    const firstAttempt = admittedBinding !== undefined;
+    let upgradeFinishedAt: number | undefined;
+    let attemptedBinding: DecryptedBinding | undefined;
+    const startFirstAuthAck = () => {
+      if (firstAttempt) {
+        authAckStartedAt ??= upgradeFinishedAt ?? Date.now();
+      }
+    };
+    const endUpstream = (
+      reason: "upstream-closed" | "upstream-error",
+      termination: EndfieldPositionTermination,
+    ) => {
+      if (!isCurrent(generation)) {
+        return;
+      }
+      startFirstAuthAck();
+      finishAuthAck();
+      upstreamGeneration += 1;
+      upstreamDisconnectCount += 1;
+      emit({
+        type: "status",
+        status: "reconnecting",
+        reason: reason === "upstream-closed" ? "upstream closed" : "upstream error",
+      });
+      scheduleReconnect(reason, termination);
+    };
     try {
-      if (announceConnecting) {
+      if (!firstAttempt) {
         emit({
           type: "status",
           status: "connecting",
@@ -167,6 +281,15 @@ export function createPositionStream(
       if (closed) {
         return;
       }
+      const currentBinding =
+        admittedBinding ??
+        (await readBindingCredentials({ uid, expectedSelection: selection }, env, {
+          bypassCache: true,
+        }));
+      if (!isCurrent(generation)) {
+        return;
+      }
+      attemptedBinding = currentBinding;
       const connectedSocket = await connectEndfieldPositionSocket(
         {
           provider: currentBinding.binding.provider,
@@ -177,10 +300,32 @@ export function createPositionStream(
           wsBaseUrl: env.ENDFIELD_WS_BASE_URL,
           signal: lifetime.signal,
           deviceProfile: currentBinding.deviceProfile,
+          signingKeys,
         },
         {
+          onTokenFetched: firstAttempt
+            ? (elapsedMs) => {
+                if (isCurrent(generation)) {
+                  wsTokenMs = Math.max(0, Math.round(elapsedMs));
+                }
+              }
+            : undefined,
+          onUpgradeCompleted: firstAttempt
+            ? (elapsedMs) => {
+                if (isCurrent(generation)) {
+                  wsUpgradeMs = Math.max(0, Math.round(elapsedMs));
+                  upgradeFinishedAt = Date.now();
+                }
+              }
+            : undefined,
+          onAuthenticated: () => {
+            if (isCurrent(generation)) {
+              startFirstAuthAck();
+              finishAuthAck();
+            }
+          },
           onSubscribed: () => {
-            if (closed || generation !== upstreamGeneration) {
+            if (!isCurrent(generation)) {
               return;
             }
             upstreamSubscribedAt ??= Date.now();
@@ -189,15 +334,17 @@ export function createPositionStream(
               status: "connected",
             });
           },
-          onMessage: (data) => {
-            if (closed || generation !== upstreamGeneration) {
+          onMessage: (frame) => {
+            if (!isCurrent(generation)) {
               return;
             }
-            const error = parseEndfieldPositionSocketError(data);
+            const error = errorFromEnvelope(frame);
             if (error) {
+              startFirstAuthAck();
+              finishAuthAck();
               const credentialRejected = isEndfieldCredentialErrorCode(error.code);
               const credentialExpired = isEndfieldCredentialExpiredErrorCode(error.code);
-              const deviceRejected = error.code === 10001;
+              const deviceRejected = isEndfieldDeviceErrorCode(error.code);
               let code = "ENDFIELD_POSITION_UNAVAILABLE";
               let message =
                 "Player is not currently logged into the game or position is unavailable.";
@@ -213,9 +360,9 @@ export function createPositionStream(
                 upstreamMessage: error.message,
               });
               const errorPayload: LocatorStreamEvent = { type: "error", error: rejection };
+              sampler?.breakObservationSequence();
               if ((credentialRejected && !credentialExpired) || deviceRejected) {
-                upstreamGeneration += 1;
-                const recoveryGeneration = upstreamGeneration;
+                const recoveryGeneration = ++upstreamGeneration;
                 emit({
                   type: "status",
                   status: "reconnecting",
@@ -223,26 +370,16 @@ export function createPositionStream(
                 });
                 upstream?.close(1000, "refreshing credentials");
                 upstream = undefined;
-                const recovery = recoverBindingCredentials(
-                  {
-                    uid: currentUserUid,
-                    rejectedCredentials: currentBinding,
-                    rejection,
-                  },
-                  { env, recoveryScope },
-                )
-                  .then((refreshed) => {
-                    if (closed || recoveryGeneration !== upstreamGeneration) {
-                      return;
-                    }
-                    binding = refreshed;
-                    scheduleReconnect("credentials-refresh");
-                  })
-                  .catch(() => {
-                    if (!closed && recoveryGeneration === upstreamGeneration) {
-                      emit(errorPayload);
-                    }
-                  });
+                const recovery = recoverAndReconnect(
+                  uid,
+                  currentBinding,
+                  rejection,
+                  recoveryGeneration,
+                ).then((reconnecting) => {
+                  if (!reconnecting && isCurrent(recoveryGeneration)) {
+                    emit(errorPayload);
+                  }
+                });
                 callbacks.schedule(recovery);
                 return;
               }
@@ -250,51 +387,57 @@ export function createPositionStream(
               return;
             }
 
-            const position = parseEndfieldPositionSocketMessage(data);
+            const position = positionFromEnvelope(frame);
             if (!position) {
               return;
             }
-            writePositionCache(env, getPositionCacheKey(currentUserUid, currentBinding.binding), {
+            const observedAt = Date.now();
+            writePositionCache(env, getPositionCacheKey(uid, currentBinding.binding), {
               data: position,
-              refreshedAt: Date.now(),
+              refreshedAt: observedAt,
             });
-            emit({
+            const forwarded = emit({
               type: "position",
               data: position,
               binding: currentBinding.publicBinding,
             });
-          },
-          onClose: (termination) => {
-            if (!closed && generation === upstreamGeneration) {
-              upstreamGeneration += 1;
-              emit({
-                type: "status",
-                status: "reconnecting",
-                reason: "upstream closed",
+            if (forwarded) {
+              const task = sampler?.observe(position, {
+                observedAt,
+                isCurrent: () => isCurrent(generation),
               });
-              scheduleReconnect("upstream-closed", termination);
+              if (task) {
+                callbacks.schedule(task);
+              }
+            }
+            if (forwarded && firstPositionMs === null) {
+              firstPositionMs = Math.max(0, Date.now() - streamStartedAt);
+              // eslint-disable-next-line no-console -- Locator telemetry contains only bounded dimensions and measurements.
+              console.log({
+                event: "locator.position_stream_first_position",
+                schemaVersion: 1,
+                provider,
+                colo,
+                firstPositionMs,
+              });
             }
           },
-          onError: (termination) => {
-            if (!closed && generation === upstreamGeneration) {
-              upstreamGeneration += 1;
-              emit({
-                type: "status",
-                status: "reconnecting",
-                reason: "upstream error",
-              });
-              scheduleReconnect("upstream-error", termination);
-            }
-          },
+          onClose: (termination) => endUpstream("upstream-closed", termination),
+          onError: (termination) => endUpstream("upstream-error", termination),
         },
       );
-      if (closed || generation !== upstreamGeneration) {
+      if (!isCurrent(generation)) {
         connectedSocket.close(1000, "connection superseded");
         return;
       }
+      startFirstAuthAck();
       upstream = connectedSocket;
     } catch (error) {
-      if (closed || generation !== upstreamGeneration) {
+      if (!isCurrent(generation)) {
+        return;
+      }
+      if (isBindingStateError(error)) {
+        closeForBindingChange();
         return;
       }
       const details =
@@ -311,17 +454,9 @@ export function createPositionStream(
         });
         return;
       }
-      if (isAutoRefreshableEndfieldError(error)) {
-        const refreshed = await recoverBindingCredentials(
-          { uid: currentUserUid, rejectedCredentials: currentBinding, rejection: error },
-          { env, recoveryScope },
-        ).catch(() => null);
-        if (closed || generation !== upstreamGeneration) {
-          return;
-        }
-        if (refreshed) {
-          binding = refreshed;
-          scheduleReconnect("credentials-refresh");
+      if (attemptedBinding && isAutoRefreshableEndfieldError(error)) {
+        const reconnecting = await recoverAndReconnect(uid, attemptedBinding, error, generation);
+        if (reconnecting || !isCurrent(generation)) {
           return;
         }
         if (
@@ -351,20 +486,44 @@ export function createPositionStream(
       return;
     }
     try {
-      const identity = await input.resolveIdentity();
-      const credentials = await readBindingCredentials(identity, env);
+      const { ticketClaims } = input;
+      const { uid } = ticketClaims ?? (await input.resolveIdentity());
       if (closed) {
         return;
       }
-      userUid = identity.uid;
-      binding = credentials;
-      void bridgeUpstream(false);
+      const credentials = await readBindingCredentials(
+        ticketClaims ? { uid, expectedSelection: ticketClaims } : { uid },
+        env,
+        { bypassCache: true },
+      );
+      if (closed) {
+        return;
+      }
+      if (
+        ticketClaims &&
+        (ticketClaims.uid !== credentials.binding.uid ||
+          !matchesBindingSelection(credentials.binding, ticketClaims))
+      ) {
+        closeForBindingChange();
+        return;
+      }
+      pinned = { uid, selection: bindingSelection(credentials.binding) };
+      if (!input.heatmapVeto && !ticketClaims?.heatmapVeto) {
+        sampler = createHeatmapSampler(env, uid, pinned.selection);
+      }
+      provider = pinned.selection.provider;
+      void bridgeUpstream(credentials);
     } catch (error) {
       emit({
         type: "error",
         error,
       });
-      close(error instanceof ApiError && error.status === 401 ? 1008 : 1011, "stream-unavailable");
+      const status = error instanceof ApiError ? error.status : 500;
+      if (status === 409 && isBindingStateError(error)) {
+        close(1008, "binding-changed");
+      } else {
+        close(status === 401 || status === 404 ? 1008 : 1011, "stream-unavailable");
+      }
     }
   };
 

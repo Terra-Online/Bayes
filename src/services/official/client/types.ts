@@ -8,6 +8,11 @@ export interface EndfieldRoleOption {
   isDefault: boolean;
 }
 
+export type EndfieldRoleCatalog = {
+  roles: EndfieldRoleOption[];
+  complete: boolean;
+};
+
 export interface EndfieldPositionData {
   pos: {
     x: number;
@@ -27,6 +32,7 @@ export type ApiEnvelope<T> = {
 
 export type ApiEnvelopeOptions = {
   positionRequest?: boolean;
+  signal?: AbortSignal;
 };
 
 export type AuthEnvelope<T> = {
@@ -64,26 +70,6 @@ export type WebSocketTokenData = {
 export type EndfieldMapId = "map01" | "map02";
 
 export type EndfieldMapMarkListEnvelope = ApiEnvelope<unknown>;
-
-export type BindingRole = {
-  serverId: string;
-  roleId: string;
-  nickname?: string;
-  level?: number;
-  isDefault?: boolean;
-  serverType?: string;
-  serverName?: string;
-};
-
-export type PlayerBindingData = {
-  list?: Array<{
-    appCode?: string;
-    bindingList?: Array<{
-      roles?: BindingRole[];
-      defaultRole?: BindingRole;
-    }>;
-  }>;
-};
 
 export type EndfieldHostConfig = {
   appCode: string;

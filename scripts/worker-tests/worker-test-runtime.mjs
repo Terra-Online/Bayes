@@ -9,7 +9,7 @@ const { build } = runtimeRequire("esbuild");
 export const root = resolve(import.meta.dirname, "../..");
 export const compatibility = {
   compatibilityDate: "2026-07-22",
-  compatibilityFlags: ["nodejs_compat"],
+  compatibilityFlags: ["nodejs_compat", "enable_request_signal"],
 };
 
 export async function bundleFixture(

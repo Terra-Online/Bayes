@@ -4,7 +4,9 @@ import { decryptSecret } from "@/lib/crypto";
 import { testAuthConfig } from "@/test/fixtures/auth";
 import {
   createEndfieldHttpFixture,
+  endfieldCatalogResponse,
   type EndfieldHttpFixture,
+  talosRole,
   wulingRole,
   deviceId,
   position,
@@ -12,6 +14,7 @@ import {
 
 const boundary = vi.hoisted(() => ({
   pending: new Map<string, { value: unknown; expiresAt: number }>(),
+  rejectDelete: false,
 }));
 
 // Substitute lookup data while keeping the official-marks application service real.
@@ -33,15 +36,28 @@ vi.mock("@upstash/redis", () => ({
       return record && record.expiresAt > Date.now() ? record.value : null;
     }
     async del(key: string) {
+      if (boundary.rejectDelete) {
+        throw new Error("Redis delete unavailable");
+      }
       return Number(boundary.pending.delete(key));
     }
   },
 }));
 let fixture: EndfieldHttpFixture;
+let background: Promise<unknown>[];
 beforeEach(() => {
-  fixture = createEndfieldHttpFixture(boundary.pending);
+  boundary.rejectDelete = false;
+  background = [];
+  fixture = createEndfieldHttpFixture(boundary.pending, {
+    waitUntil: (task) => {
+      background.push(task);
+    },
+    passThroughOnException() {},
+    props: {},
+  });
 });
-afterEach(() => {
+afterEach(async () => {
+  await Promise.all(background);
   fixture.database.close();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -153,6 +169,7 @@ describe("binding ownership and lifecycle through HTTP", () => {
         provider: "skland",
         serverId: 2,
         roleId: "wuling-role",
+        bindingVersion: 1,
         nickname: "Wuling Explorer",
         serverName: "Wuling",
         updatedAt: expect.any(String),
@@ -178,6 +195,83 @@ describe("binding ownership and lifecycle through HTTP", () => {
       "ENDFIELD_BINDING_FLOW_EXPIRED",
     );
     expect(fixture.storedBinding()).toEqual(stored);
+    const roles = await fixture.request("/binding/v1/endfield/roles");
+    expect(roles.status).toBe(200);
+    expect(roles.headers.get("cache-control")).toBe("private, no-store");
+    expect(await roles.json()).toMatchObject({
+      binding: { bindingVersion: 1, roleId: wulingRole.roleId },
+      roles: [
+        { roleId: wulingRole.roleId, accountId: stored.account_id },
+        { roleId: talosRole.roleId, accountId: stored.account_id },
+      ],
+      catalogSynced: true,
+      needsReauth: false,
+    });
+  });
+
+  it("keeps one receipt when simultaneous confirmations race and Redis deletion fails", async () => {
+    const flow = await fixture.startFlow();
+    const [flowKey] = boundary.pending.keys();
+    fixture.database.sqlite
+      .prepare("INSERT INTO endfield_binding_flow_receipts VALUES ('expired', 'owner', ?)")
+      .run(Date.now() - 1);
+    boundary.rejectDelete = true;
+    const started = Date.now();
+    const responses = await Promise.all([fixture.selectRole(flow), fixture.selectRole(flow)]);
+    expect(responses.map((response) => response.status).sort()).toEqual([200, 410]);
+    await fixture.expectError(
+      responses.find((response) => response.status === 410)!,
+      410,
+      "ENDFIELD_BINDING_FLOW_EXPIRED",
+    );
+    expect(fixture.storedBinding()).toMatchObject({ binding_version: 1 });
+    expect(boundary.pending.has(flowKey)).toBe(true);
+    const [receipt] = fixture.database.sqlite
+      .prepare("SELECT flow_key, expires_at FROM endfield_binding_flow_receipts")
+      .all();
+    expect(receipt.flow_key).toBe(flowKey);
+    expect(receipt.expires_at).toBeGreaterThanOrEqual(started + 15 * 60 * 1000);
+    expect(receipt.expires_at).toBeLessThanOrEqual(Date.now() + 15 * 60 * 1000);
+
+    expect((await fixture.post("/binding/v1/endfield/unlink")).status).toBe(200);
+    await fixture.expectError(await fixture.selectRole(flow), 410, "ENDFIELD_BINDING_FLOW_EXPIRED");
+    expect(fixture.storedBinding()).toBeUndefined();
+    expect(
+      fixture.database.sqlite.prepare("SELECT flow_key FROM endfield_binding_flow_receipts").all(),
+    ).toEqual([{ flow_key: flowKey }]);
+  });
+
+  it("retains the selection counter through unlink and same-role rebind", async () => {
+    const path = "/binding/v1/endfield/unlink";
+    await fixture.bind();
+    const before = fixture.storedBinding();
+    for (const payload of [
+      "{",
+      "null",
+      '{"accountId":"some-account"}',
+      '{"roleId":"talos-role"}',
+    ]) {
+      await fixture.expectError(await fixture.post(path, payload), 422, "VALIDATION_ERROR");
+    }
+    expect(fixture.storedBinding()).toEqual(before);
+    expect((await fixture.post(path)).status).toBe(200);
+    expect((await fixture.post(path, "{}")).status).toBe(200);
+    const emptyCatalog = await fixture.request("/binding/v1/endfield/roles");
+    expect(await emptyCatalog.json()).toEqual({
+      binding: { bound: false, enabled: false },
+      roles: [],
+      catalogSynced: true,
+      needsReauth: false,
+    });
+    expect(
+      fixture.database.sqlite.prepare("SELECT version FROM endfield_binding_versions").get(),
+    ).toEqual({ version: 2 });
+    await fixture.bind();
+    expect(fixture.storedBinding()).toMatchObject({
+      binding_version: 3,
+      role_id: talosRole.roleId,
+    });
+    expect(fixture.storedBinding()?.account_id).not.toBe(before?.account_id);
   });
 
   it.each(["disable", "unlink"])(
@@ -262,12 +356,17 @@ describe("locator policy authorization through HTTP", () => {
     expect(fixture.storedBinding()).toEqual(previous);
   });
 
-  it("rejects another role or server before contacting the provider", async () => {
+  it("rejects each mismatched target field before contacting the provider", async () => {
     await fixture.bind();
     await fixture.bind("neighbor", wulingRole);
     const previous = fixture.storedBinding();
     fixture.external.mockClear();
-    for (const payload of [{ roleId: "wuling-role" }, { serverId: 2 }]) {
+    for (const payload of [
+      { roleId: "wuling-role" },
+      { serverId: 2 },
+      { provider: "skport" },
+      { bindingVersion: 2 },
+    ]) {
       await fixture.expectError(
         await fixture.request("/locator/agree-policy", payload),
         409,
@@ -282,6 +381,20 @@ describe("locator policy authorization through HTTP", () => {
     });
   });
 
+  it("rejects a truncated policy target without calling the provider", async () => {
+    await fixture.bind();
+    fixture.external.mockClear().mockResolvedValueOnce(Response.json({ code: 0 }));
+
+    await fixture.expectError(
+      await fixture.post("/locator/agree-policy", '{"bindingVersion":'),
+      422,
+      "VALIDATION_ERROR",
+    );
+    expect(fixture.external).not.toHaveBeenCalled();
+    expect((await fixture.post("/locator/agree-policy")).status).toBe(200);
+    expect(fixture.external).toHaveBeenCalledOnce();
+  });
+
   it("authorizes the owner's selected role with its stored credentials and returns a public summary", async () => {
     await fixture.bind("owner", wulingRole);
     const previous = fixture.storedBinding();
@@ -292,8 +405,10 @@ describe("locator policy authorization through HTTP", () => {
       return Response.json({ code: 0 });
     });
     const response = await fixture.request("/locator/agree-policy", {
+      provider: "skland",
       roleId: "wuling-role",
       serverId: "2",
+      bindingVersion: 1,
     });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
@@ -304,12 +419,87 @@ describe("locator policy authorization through HTTP", () => {
         provider: "skland",
         serverId: 2,
         roleId: "wuling-role",
+        bindingVersion: 1,
         nickname: "Wuling Explorer",
         serverName: "Wuling",
         updatedAt: expect.any(String),
       },
     });
     expect(fixture.storedBinding()).toEqual(previous);
+  });
+
+  it("preserves an explicit heatmap opt-out through older policy clients and notice-only requests", async () => {
+    await fixture.bind();
+    fixture.external.mockImplementation(async () => Response.json({ code: 0 }));
+    const initial = await fixture.request("/locator/agree-policy", {
+      heatmapEnabled: false,
+      heatmapRevision: 0,
+      noticeVersion: "first",
+    });
+    expect(initial.status).toBe(200);
+    const saved = await fixture.request("/locator/heatmap-preference");
+    expect(saved.status).toBe(200);
+    const preference = await saved.json();
+    expect(preference).toMatchObject({ enabled: false, revision: 1, noticeVersion: "first" });
+    for (const result of [
+      await fixture.post("/locator/agree-policy"),
+      await fixture.request("/locator/agree-policy", { noticeVersion: "later" }),
+    ]) {
+      expect(result.status).toBe(200);
+    }
+    expect(await (await fixture.request("/locator/heatmap-preference")).json()).toEqual(preference);
+  });
+
+  it("reports a binding change when consent completes after the user selects another role", async () => {
+    await fixture.bind();
+    const replacement = await fixture.startFlow("owner", [wulingRole]);
+    let markConsentStarted!: () => void;
+    let finishConsent!: (response: Response) => void;
+    const consentStarted = new Promise<void>((resolve) => {
+      markConsentStarted = resolve;
+    });
+    const consentResult = new Promise<Response>((resolve) => {
+      finishConsent = resolve;
+    });
+    fixture.external.mockClear().mockImplementationOnce(async () => {
+      markConsentStarted();
+      return consentResult;
+    });
+    const pending = fixture.request("/locator/agree-policy", {
+      provider: "skland",
+      serverId: 1,
+      roleId: "talos-role",
+      bindingVersion: 1,
+    });
+    await consentStarted;
+    try {
+      expect((await fixture.selectRole(replacement, wulingRole)).status).toBe(200);
+    } finally {
+      finishConsent(Response.json({ code: 0 }));
+    }
+    await fixture.expectError(await pending, 409, "ENDFIELD_BINDING_MISMATCH");
+    expect(fixture.external).toHaveBeenCalledOnce();
+    expect(fixture.storedBinding()).toMatchObject({
+      role_id: wulingRole.roleId,
+      binding_version: 2,
+    });
+  });
+
+  it("checks missing and disabled bindings before validation of consent target fields", async () => {
+    await fixture.expectError(
+      await fixture.request("/locator/agree-policy", { provider: false }),
+      404,
+      "ENDFIELD_BINDING_NOT_FOUND",
+    );
+    await fixture.bind();
+    expect((await fixture.request("/binding/v1/endfield/disable", {})).status).toBe(200);
+    fixture.external.mockClear();
+    await fixture.expectError(
+      await fixture.request("/locator/agree-policy", { bindingVersion: 0 }),
+      409,
+      "ENDFIELD_BINDING_DISABLED",
+    );
+    expect(fixture.external).not.toHaveBeenCalled();
   });
 });
 
@@ -322,13 +512,14 @@ describe("private locator access through HTTP", () => {
     const result = (await response.json()) as { socketTicket: string };
     expect(result).toEqual({
       data: position,
-      socketTicket: expect.any(String),
+      socketTicket: expect.stringMatching(/^v2\./),
       binding: {
         bound: true,
         enabled: true,
         provider: "skland",
         serverId: 1,
         roleId: "talos-role",
+        bindingVersion: 1,
         nickname: "Talos Explorer",
         serverName: "Talos",
         updatedAt: expect.any(String),
@@ -344,12 +535,12 @@ describe("private locator access through HTTP", () => {
       result.socketTicket.slice(0, middle) +
       (result.socketTicket[middle] === "A" ? "B" : "A") +
       result.socketTicket.slice(middle + 1);
-    for (const ticket of ["invalid-ticket", changedTicket]) {
+    for (const ticket of ["", "invalid-ticket", changedTicket]) {
       await fixture.expectError(
         await fixture.request(
           `/locator/position-stream?ticket=${encodeURIComponent(ticket)}`,
           undefined,
-          "",
+          "owner",
           { upgrade: "websocket" },
         ),
         401,
@@ -369,6 +560,139 @@ describe("private locator access through HTTP", () => {
     );
     expect(fixture.storedBinding()).toMatchObject({ role_id: "talos-role", status: "enabled" });
   });
+
+  it.each([
+    { action: "switch", status: 409, code: "ENDFIELD_BINDING_MISMATCH", reason: "binding changed" },
+    {
+      action: "disable",
+      status: 409,
+      code: "ENDFIELD_BINDING_DISABLED",
+      reason: "binding changed",
+    },
+    {
+      action: "unlink",
+      status: 404,
+      code: "ENDFIELD_BINDING_NOT_FOUND",
+      reason: "locator stream unavailable",
+    },
+    { action: "rebind", status: 409, code: "ENDFIELD_BINDING_MISMATCH", reason: "binding changed" },
+  ])(
+    "rejects a previously issued v2 ticket on stream admission after $action",
+    async ({ action, status, code, reason }) => {
+      if (action === "switch") {
+        const replacement = await fixture.startFlow("owner", [wulingRole], "code", {
+          provider: "skport",
+        });
+        expect((await fixture.selectRole(replacement, wulingRole)).status).toBe(200);
+      }
+      await fixture.bind();
+      const initial = await fixture.request("/locator/position?socket_ticket=1");
+      expect(initial.status).toBe(200);
+      const { socketTicket } = await initial.json<{ socketTicket: string }>();
+      expect(socketTicket).toMatch(/^v2\./);
+
+      if (action === "switch") {
+        fixture.external.mockResolvedValueOnce(endfieldCatalogResponse([wulingRole]));
+        expect(
+          (
+            await fixture.request("/binding/v1/endfield/switch-role", {
+              provider: "skport",
+              serverId: wulingRole.serverId,
+              roleId: wulingRole.roleId,
+              expectedVersion: 2,
+            })
+          ).status,
+        ).toBe(200);
+        // An invalid historical profile would normally trigger fingerprinting and repair.
+        fixture.database.sqlite
+          .exec(`UPDATE endfield_binding_accounts SET device_profile = '{"version":1}'
+          WHERE provider = 'skport';
+          UPDATE endfield_bindings SET device_profile = NULL WHERE provider = 'skport';
+          DELETE FROM endfield_role_device_profiles WHERE role_id = 'wuling-role';`);
+      } else {
+        const operation = action === "rebind" ? "unlink" : action;
+        expect((await fixture.request(`/binding/v1/endfield/${operation}`, {})).status).toBe(200);
+        if (action === "rebind") {
+          await fixture.bind();
+          expect(fixture.storedBinding()).toMatchObject({
+            role_id: talosRole.roleId,
+            binding_version: 3,
+          });
+        }
+      }
+
+      const { sqlite } = fixture.database;
+      const accounts = sqlite.prepare(
+        "SELECT * FROM endfield_binding_accounts ORDER BY account_id",
+      );
+      const profiles = sqlite.prepare(
+        "SELECT * FROM endfield_role_device_profiles ORDER BY role_id",
+      );
+      const saved = {
+        binding: fixture.storedBinding(),
+        accounts: accounts.all(),
+        profiles: profiles.all(),
+      };
+      fixture.external.mockClear();
+      const streamLog = vi.spyOn(console, "log").mockImplementation(() => {});
+      const server = {
+        accept: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        send: vi.fn<(frame: string) => void>(),
+        close: vi.fn(),
+      };
+      vi.stubGlobal(
+        "WebSocketPair",
+        class {
+          0 = {};
+          1 = server;
+        },
+      );
+      // Node cannot construct a 101 Response. The Worker lifecycle suite uses native upgrades.
+      vi.stubGlobal(
+        "Response",
+        class extends Response {
+          constructor(body?: BodyInit | null, init?: ResponseInit) {
+            super(body, init?.status === 101 ? { ...init, status: 200 } : init);
+            if (init?.status === 101) {
+              Object.defineProperty(this, "status", { value: 101 });
+            }
+          }
+        },
+      );
+      const upgraded = await fixture.request(
+        `/locator/position-stream?ticket=${encodeURIComponent(socketTicket)}`,
+        undefined,
+        "",
+        { upgrade: "websocket" },
+      );
+      expect(upgraded.status).toBe(101);
+      await Promise.all(background);
+      expect(server.send.mock.calls.map(([frame]) => JSON.parse(frame))).toEqual([
+        { type: "status", status: "connecting" },
+        expect.objectContaining({
+          type: "error",
+          error: expect.objectContaining({ status, code }),
+        }),
+      ]);
+      expect(server.close).toHaveBeenCalledExactlyOnceWith(1008, reason);
+      if (action === "switch") {
+        expect(streamLog).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: "locator.position_stream",
+            closeReason: "binding-changed",
+          }),
+        );
+      }
+      expect(fixture.external).not.toHaveBeenCalled();
+      expect({
+        binding: fixture.storedBinding(),
+        accounts: accounts.all(),
+        profiles: profiles.all(),
+      }).toEqual(saved);
+    },
+  );
 
   it("keeps cached positions scoped to the authenticated owner and supports query-token clients", async () => {
     await fixture.bind();

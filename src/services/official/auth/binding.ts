@@ -1,13 +1,14 @@
-import { encryptSecret } from "@/lib/crypto";
+import { encryptSecretWithKey, getSecretAesKey } from "@/lib/crypto";
 import { ApiError } from "@/lib/errors";
 import { createRedisClient } from "@/lib/redis";
 import {
+  activateBinding,
   deleteBinding,
   disableBinding as disableStoredBinding,
-  getBinding,
-  saveBinding,
-  saveRoleDeviceProfile,
-} from "@/repositories/binding/repository";
+  findMatchingAccounts,
+  hasBindingFlowReceipt,
+  pruneExpiredBindingFlowReceipts,
+} from "@/repositories/binding/selection";
 import {
   generateEndfieldCredByCode,
   grantEndfieldOAuthCode,
@@ -17,7 +18,7 @@ import {
   createEndfieldDeviceProfile,
   SKLAND_DEVICE_PROFILE_USER_AGENT,
 } from "@/services/official/client/deviceProfile";
-import { getEndfieldRoles } from "@/services/official/client/roleClient";
+import { getEndfieldRoleCatalog } from "@/services/official/client/roleClient";
 import type { GenerateCredData } from "@/services/official/client/types";
 import type { EndfieldDeviceProfile } from "@/services/official/contract/deviceProfile";
 import type { EndfieldProvider } from "@/services/official/contract/provider";
@@ -32,6 +33,8 @@ import {
   savePendingSession,
   type PendingSessionDependencies,
 } from "./pendingSession";
+
+const FLOW_RECEIPT_TTL_MS = 15 * 60 * 1000;
 
 function pendingDependencies(env: Bindings): PendingSessionDependencies {
   return {
@@ -62,19 +65,20 @@ async function exchangeDeviceProfile(input: ExchangeInput): Promise<EndfieldDevi
       );
     }
   }
-  return createEndfieldDeviceProfile(
-    deviceId,
-    input.deviceId ? input.userAgent : SKLAND_DEVICE_PROFILE_USER_AGENT,
-  );
+  // Keep the supplied device ID even if the caller sends a short, unusable user agent.
+  const userAgent = input.deviceId
+    ? (input.userAgent?.trim() ?? "")
+    : SKLAND_DEVICE_PROFILE_USER_AGENT;
+  return createEndfieldDeviceProfile(deviceId, userAgent.length >= 32 ? userAgent : undefined);
 }
 
 async function startBindingFlow(
-  input: ExchangeInput & { accountToken?: string },
+  input: ExchangeInput & { accountToken?: string; officialUid?: string },
   deviceProfile: EndfieldDeviceProfile,
   generated: GenerateCredData,
   pending: PendingSessionDependencies,
 ) {
-  const roles = await getEndfieldRoles(
+  const { roles, complete } = await getEndfieldRoleCatalog(
     input.provider,
     generated.cred,
     generated.token,
@@ -88,8 +92,10 @@ async function startBindingFlow(
     deviceProfile,
     cred: generated.cred,
     token: generated.token,
-    ...(input.accountToken !== undefined ? { accountToken: input.accountToken } : {}),
+    accountToken: input.accountToken,
+    officialUid: input.officialUid,
     roles,
+    catalogComplete: complete,
     createdAt: Date.now(),
   });
   return { flowId, roles };
@@ -102,8 +108,9 @@ export async function exchangeBindingToken(
   const deviceProfile = await exchangeDeviceProfile(input);
   const grant = await grantEndfieldOAuthCode(input.provider, input.token, deviceProfile);
   const generated = await generateEndfieldCredByCode(input.provider, grant.code, deviceProfile);
+  const officialUid = typeof grant.uid === "string" ? grant.uid.trim() || undefined : undefined;
   return startBindingFlow(
-    { ...input, accountToken: input.token },
+    { ...input, accountToken: input.token, officialUid },
     deviceProfile,
     generated,
     pendingDependencies(env),
@@ -116,11 +123,25 @@ export async function exchangeBindingCode(input: ExchangeInput & { code: string 
   return startBindingFlow(input, deviceProfile, generated, pendingDependencies(env));
 }
 
+function expiredFlow() {
+  return new ApiError(
+    410,
+    "ENDFIELD_BINDING_FLOW_EXPIRED",
+    "Binding flow expired. Please exchange the token again.",
+  );
+}
+
 export async function bindRole(
   input: { uid: string; flowId: string; serverId: number; roleId: string },
   env: Bindings,
 ) {
-  const pending = await readPendingSession(pendingDependencies(env), input.uid, input.flowId);
+  const { uid } = input;
+  const dependencies = pendingDependencies(env);
+  const flowKey = await dependencies.key(uid, input.flowId);
+  if (await hasBindingFlowReceipt(env.DB, uid, flowKey)) {
+    throw expiredFlow();
+  }
+  const pending = await readPendingSession(dependencies, flowKey);
   const role = pending.roles.find(
     (item) => item.serverId === input.serverId && item.roleId === input.roleId,
   );
@@ -133,40 +154,72 @@ export async function bindRole(
   }
 
   const secret = getCredentialSecret(env);
-  // Preserve the existing write order and leave the pending flow available if persistence fails.
-  await saveRoleDeviceProfile(
-    env.DB,
-    role.roleId,
-    pending.deviceProfile ?? createEndfieldDeviceProfile(),
-  );
-  await saveBinding(
-    env.DB,
-    input.uid,
-    pending.provider,
-    {
-      serverId: role.serverId,
-      roleId: role.roleId,
-      nickname: role.nickname,
-      serverName: role.serverName,
-    },
-    {
-      cred: await encryptSecret(pending.cred, secret),
-      token: await encryptSecret(pending.token, secret),
-      accountToken: pending.accountToken
-        ? await encryptSecret(pending.accountToken, secret)
-        : undefined,
-    },
-  );
-  invalidateBindingCaches(env, input.uid);
-  await deletePendingSession(pendingDependencies(env), input.uid, input.flowId);
+  const key = await getSecretAesKey(secret);
+  const [cred, token, accountToken] = await Promise.all([
+    encryptSecretWithKey(pending.cred, key),
+    encryptSecretWithKey(pending.token, key),
+    pending.accountToken ? encryptSecretWithKey(pending.accountToken, key) : undefined,
+  ]);
+  const identity = {
+    uid,
+    provider: pending.provider,
+    officialUid: pending.officialUid,
+    roles: pending.roles,
+  };
+  const deviceProfile = pending.deviceProfile ?? createEndfieldDeviceProfile();
 
-  return getBinding(env.DB, input.uid);
+  // Re-evaluate account ownership if another binding flow changed it before the batch.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const candidates = await findMatchingAccounts(env.DB, identity);
+    const [account] = candidates;
+    if (
+      candidates.length > 1 ||
+      (account?.official_uid && pending.officialUid && account.official_uid !== pending.officialUid)
+    ) {
+      if (await hasBindingFlowReceipt(env.DB, uid, flowKey)) {
+        throw expiredFlow();
+      }
+      throw new ApiError(
+        409,
+        "ENDFIELD_ACCOUNT_IDENTITY_CONFLICT",
+        "The provided authorization conflicts with a saved Endfield account.",
+      );
+    }
+
+    const now = Date.now();
+    const saved = await activateBinding(env.DB, {
+      ...identity,
+      existingAccountId: account?.account_id,
+      role,
+      encrypted: { cred, token, accountToken },
+      catalogComplete: pending.catalogComplete === true,
+      deviceProfile,
+      receipt: { flowKey, expiresAt: now + FLOW_RECEIPT_TTL_MS },
+    });
+    if (saved) {
+      invalidateBindingCaches(env, uid);
+      // The committed receipt covers replay if Redis deletion fails.
+      await Promise.allSettled([
+        deletePendingSession(dependencies, flowKey),
+        pruneExpiredBindingFlowReceipts(env.DB, now),
+      ]);
+      return saved;
+    }
+    if (await hasBindingFlowReceipt(env.DB, uid, flowKey)) {
+      throw expiredFlow();
+    }
+  }
+  throw new ApiError(
+    503,
+    "ENDFIELD_BINDING_BUSY",
+    "The Endfield binding changed. Please try again.",
+  );
 }
 
 export async function disableBinding(input: { uid: string }, env: Bindings) {
-  await disableStoredBinding(env.DB, input.uid);
+  const binding = await disableStoredBinding(env.DB, input.uid);
   invalidateBindingCaches(env, input.uid);
-  return getBinding(env.DB, input.uid);
+  return binding;
 }
 
 export async function unlinkBinding(input: { uid: string }, env: Bindings): Promise<void> {

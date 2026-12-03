@@ -119,7 +119,10 @@ function createImageTranscoder(): MockImageTranscoder {
  * Fresh external mocks for each test. DB remains the caller's real test database.
  * External operations fail until the test explicitly supplies their behavior.
  */
-export function createMockBindings(input: { DB: D1Database }): MockBindings {
+export function createMockBindings(input: {
+  DB: D1Database;
+  heatmapDb?: D1Database;
+}): MockBindings {
   const ugcBucket = createBucket();
   const autoModerationQueue = createQueue<AutoModerationMsg>("OEM_MODERATION_Q");
   const translationQueue = createQueue<TranslationMsg>("OEM_TRANSLATION_Q");
@@ -136,6 +139,7 @@ export function createMockBindings(input: { DB: D1Database }): MockBindings {
   const bindings: Bindings = {
     ...testAuthConfig,
     DB: input.DB,
+    HEATMAP_DB: input.heatmapDb,
     UGC_BUCKET: ugcBucket,
     OEM_USER_DO: userObjects,
     OEM_STATS_DO: statsObjects,

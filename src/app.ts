@@ -35,8 +35,14 @@ export function createApp() {
             : null;
         },
         allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allowHeaders: ["Content-Type", "Authorization", "x-request-id", "x-oem-locale"],
-        exposeHeaders: ["x-request-id"],
+        allowHeaders: [
+          "Content-Type",
+          "Authorization",
+          "x-request-id",
+          "x-oem-locale",
+          "If-None-Match",
+        ],
+        exposeHeaders: ["x-request-id", "ETag"],
         credentials: true,
         maxAge: 86400,
       }),

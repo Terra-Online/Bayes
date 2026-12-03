@@ -42,7 +42,7 @@ export function onAppError<E extends AppEnv<{ requestId?: string }>>(
   c: Context<E>,
 ) {
   const apiError = toApiError(error);
-  if (apiError.status >= 500) {
+  if (apiError.status >= 500 && apiError.code !== "HEATMAP_UNAVAILABLE") {
     console.error("request failed", {
       requestId: c.get("requestId"),
       code: apiError.code,

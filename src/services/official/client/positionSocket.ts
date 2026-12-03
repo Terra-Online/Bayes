@@ -5,32 +5,48 @@ import type { EndfieldProvider } from "@/services/official/contract/provider";
 import { parseApiEnvelope } from "./envelope";
 import { buildDeviceHeaders, buildUrl, buildWebSocketHttpUrl, getEndfieldHosts } from "./hosts";
 import {
+  errorFromEnvelope,
   isEndfieldCredentialErrorCode,
   isEndfieldDeviceErrorCode,
   normalizeEndfieldPositionData,
-  parseEndfieldPositionSocketError,
-  parseEndfieldPositionSocketMessage,
   parseEndfieldSocketEnvelope,
+  positionFromEnvelope,
+  type EndfieldSocketEnvelope,
 } from "./positionParser";
-import { createMessageId, getEndfieldTimestamp, getSignature } from "./signature";
+import {
+  createMessageId,
+  createSigningKeyScope,
+  getEndfieldTimestamp,
+  getSignature,
+  type SigningKeyScope,
+} from "./signature";
 import type { EndfieldPositionData, WebSocketTokenData } from "./types";
+
+export const ENDFIELD_POSITION_HTTP_TIMEOUT_MS = 6_000;
+export const ENDFIELD_POSITION_SOCKET_TOKEN_TIMEOUT_MS = 4_000;
+export const ENDFIELD_POSITION_SOCKET_UPGRADE_TIMEOUT_MS = 4_000;
 
 const ENDFIELD_POSITION_SOCKET_HEARTBEAT_MS = 10_000;
 const ENDFIELD_POSITION_SOCKET_AUTH_TIMEOUT_MS = 8_000;
 const ENDFIELD_POSITION_SOCKET_RESUBSCRIBE_MS = 5_000;
 
-type EndfieldCredentialRequest = {
+export type EndfieldCredentialRequest = {
   provider: EndfieldProvider;
   cred: string;
   token: string;
   deviceProfile?: EndfieldDeviceProfile;
   signal?: AbortSignal;
+  signingKeys?: SigningKeyScope;
 };
 
-type EndfieldPositionRequest = EndfieldCredentialRequest & {
+export type EndfieldPositionRequest = EndfieldCredentialRequest & {
   roleId: string;
   serverId: number;
   wsBaseUrl?: string;
+  timing?: {
+    onHttpAttempt?: (elapsedMs: number) => void;
+    onSocketAttempt?: (elapsedMs: number) => void;
+  };
 };
 
 export type EndfieldPositionConnection = {
@@ -44,19 +60,79 @@ export type EndfieldPositionTermination = {
   lifetimeMs: number;
 };
 
-type EndfieldPositionSocketHandlers = {
-  onMessage?: (data: string | ArrayBuffer) => void;
+export type EndfieldPositionSocketHandlers = {
+  onMessage?: (frame: EndfieldSocketEnvelope | null) => void;
   onClose?: (termination: EndfieldPositionTermination) => void;
   onError?: (termination: EndfieldPositionTermination) => void;
   onAuthenticated?: () => void;
   onSubscribed?: () => void;
+  onTokenFetched?: (elapsedMs: number) => void;
+  onUpgradeCompleted?: (elapsedMs: number) => void;
 };
+
+async function withUpstreamDeadline<T>(
+  parent: AbortSignal | undefined,
+  timeoutMs: number,
+  createTimeoutError: () => ApiError,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  parent?.throwIfAborted();
+  const timeoutController = new AbortController();
+  const signal = parent
+    ? AbortSignal.any([parent, timeoutController.signal])
+    : timeoutController.signal;
+  const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+  try {
+    const result = await Promise.race([run(signal), aborted]);
+    signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    parent?.throwIfAborted();
+    if (timeoutController.signal.aborted) {
+      throw createTimeoutError();
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function withStageTiming<T>(
+  report: ((elapsedMs: number) => void) | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (!report) {
+    return run();
+  }
+
+  const startedAt = Date.now();
+  return run().finally(() => {
+    try {
+      report(Math.max(0, Date.now() - startedAt));
+    } catch {
+      // A timing observer must not alter the request outcome.
+    }
+  });
+}
 
 export async function getEndfieldPosition(
   args: EndfieldPositionRequest,
 ): Promise<EndfieldPositionData> {
+  args.signal?.throwIfAborted();
+  const request = args.signingKeys ? args : { ...args, signingKeys: createSigningKeyScope() };
   try {
-    return await getEndfieldPositionHttpFallback(args);
+    const data = await withStageTiming(args.timing?.onHttpAttempt, () =>
+      getEndfieldPositionHttpFallback(request),
+    );
+    args.signal?.throwIfAborted();
+    return data;
   } catch (httpError) {
     args.signal?.throwIfAborted();
     if (
@@ -66,10 +142,17 @@ export async function getEndfieldPosition(
       throw httpError;
     }
     try {
-      return await getEndfieldPositionFromSocket(args);
+      const data = await withStageTiming(args.timing?.onSocketAttempt, () =>
+        getEndfieldPositionFromSocket(request),
+      );
+      args.signal?.throwIfAborted();
+      return data;
     } catch (socketError) {
       args.signal?.throwIfAborted();
-      if (socketError instanceof ApiError && socketError.status === 401) {
+      if (
+        socketError instanceof ApiError &&
+        (socketError.status === 401 || socketError.code === "ENDFIELD_DEVICE_REJECTED")
+      ) {
         throw socketError;
       }
       const httpDetails =
@@ -77,7 +160,7 @@ export async function getEndfieldPosition(
           ? (httpError.details as Record<string, unknown>)
           : {};
       throw new ApiError(
-        502,
+        socketError instanceof ApiError && socketError.status === 504 ? 504 : 502,
         "ENDFIELD_POSITION_UPSTREAM_UNAVAILABLE",
         "Endfield position upstream was unavailable.",
         {
@@ -93,86 +176,123 @@ export async function getEndfieldPosition(
 export async function getEndfieldPositionHttpFallback(
   args: EndfieldPositionRequest,
 ): Promise<EndfieldPositionData> {
-  const hosts = getEndfieldHosts(args.provider);
-  const path = "/web/v1/game/endfield/map/me/position";
-  const signPath = `${path}roleId=${args.roleId}&serverId=${args.serverId}`;
-  const timestamp = getEndfieldTimestamp();
-  const sign = await getSignature(
-    signPath,
-    timestamp,
-    args.token,
-    "",
-    args.deviceProfile?.deviceId ?? "",
-  );
-  const query = new URLSearchParams({
-    roleId: args.roleId,
-    serverId: String(args.serverId),
-  });
-  const origin = args.provider === "skland" ? "https://game.skland.com" : "https://game.skport.com";
+  return withUpstreamDeadline(
+    args.signal,
+    ENDFIELD_POSITION_HTTP_TIMEOUT_MS,
+    () =>
+      new ApiError(
+        504,
+        "ENDFIELD_POSITION_HTTP_TIMEOUT",
+        "Timed out reading the Endfield HTTP position.",
+      ),
+    async (signal) => {
+      const hosts = getEndfieldHosts(args.provider);
+      const path = "/web/v1/game/endfield/map/me/position";
+      const signPath = `${path}roleId=${args.roleId}&serverId=${args.serverId}`;
+      const timestamp = getEndfieldTimestamp();
+      const sign = await getSignature(
+        signPath,
+        timestamp,
+        args.token,
+        "",
+        args.deviceProfile?.deviceId ?? "",
+        args.signingKeys,
+      );
+      const query = new URLSearchParams({
+        roleId: args.roleId,
+        serverId: String(args.serverId),
+      });
+      const origin =
+        args.provider === "skland" ? "https://game.skland.com" : "https://game.skport.com";
 
-  const response = await fetch(`${buildUrl(hosts.baseUrl, path)}?${query.toString()}`, {
-    method: "GET",
-    signal: args.signal,
-    headers: {
-      accept: "*/*",
-      cred: args.cred,
-      origin,
-      platform: "3",
-      referer: `${origin}/`,
-      timestamp,
-      vname: "1.0.0",
-      sign,
-      "accept-language": "en-US",
-      "sk-language": "en",
-      ...buildDeviceHeaders(args.deviceProfile),
+      signal.throwIfAborted();
+      const response = await fetch(`${buildUrl(hosts.baseUrl, path)}?${query.toString()}`, {
+        method: "GET",
+        signal,
+        headers: {
+          accept: "*/*",
+          cred: args.cred,
+          origin,
+          platform: "3",
+          referer: `${origin}/`,
+          timestamp,
+          vname: "1.0.0",
+          sign,
+          "accept-language": "en-US",
+          "sk-language": "en",
+          ...buildDeviceHeaders(args.deviceProfile),
+        },
+      });
+      signal.throwIfAborted();
+      const data = await parseApiEnvelope<EndfieldPositionData>(response, {
+        positionRequest: true,
+      });
+      signal.throwIfAborted();
+      const normalized = normalizeEndfieldPositionData(data);
+      if (!normalized) {
+        throw new ApiError(
+          502,
+          "ENDFIELD_BAD_RESPONSE",
+          "Failed to parse upstream position response.",
+        );
+      }
+      return normalized;
     },
-  });
-
-  const data = await parseApiEnvelope<EndfieldPositionData>(response, { positionRequest: true });
-  const normalized = normalizeEndfieldPositionData(data);
-  if (!normalized) {
-    throw new ApiError(502, "ENDFIELD_BAD_RESPONSE", "Failed to parse upstream position response.");
-  }
-  return normalized;
+  );
 }
 
 export async function getEndfieldWebSocketToken(args: EndfieldCredentialRequest): Promise<string> {
-  const hosts = getEndfieldHosts(args.provider);
-  const path = "/api/v1/websocket/token";
-  const timestamp = getEndfieldTimestamp();
-  const sign = await getSignature(
-    path,
-    timestamp,
-    args.token,
-    "",
-    args.deviceProfile?.deviceId ?? "",
-  );
+  return withUpstreamDeadline(
+    args.signal,
+    ENDFIELD_POSITION_SOCKET_TOKEN_TIMEOUT_MS,
+    () =>
+      new ApiError(
+        504,
+        "ENDFIELD_POSITION_SOCKET_TOKEN_TIMEOUT",
+        "Timed out reading the Endfield WebSocket token.",
+      ),
+    async (signal) => {
+      const hosts = getEndfieldHosts(args.provider);
+      const path = "/api/v1/websocket/token";
+      const timestamp = getEndfieldTimestamp();
+      const sign = await getSignature(
+        path,
+        timestamp,
+        args.token,
+        "",
+        args.deviceProfile?.deviceId ?? "",
+        args.signingKeys,
+      );
 
-  const response = await fetch(buildUrl(hosts.baseUrl, path), {
-    method: "GET",
-    signal: args.signal,
-    headers: {
-      accept: "*/*",
-      cred: args.cred,
-      platform: "3",
-      timestamp,
-      vname: "1.0.0",
-      sign,
-      "accept-language": "en-US",
-      "sk-language": "en",
-      ...buildDeviceHeaders(args.deviceProfile),
+      signal.throwIfAborted();
+      const response = await fetch(buildUrl(hosts.baseUrl, path), {
+        method: "GET",
+        signal,
+        headers: {
+          accept: "*/*",
+          cred: args.cred,
+          platform: "3",
+          timestamp,
+          vname: "1.0.0",
+          sign,
+          "accept-language": "en-US",
+          "sk-language": "en",
+          ...buildDeviceHeaders(args.deviceProfile),
+        },
+      });
+      signal.throwIfAborted();
+      const data = await parseApiEnvelope<WebSocketTokenData>(response);
+      signal.throwIfAborted();
+      if (!data.token) {
+        throw new ApiError(
+          502,
+          "ENDFIELD_POSITION_SOCKET_TOKEN_MISSING",
+          "WebSocket token response did not include a token.",
+        );
+      }
+      return data.token;
     },
-  });
-
-  const data = await parseApiEnvelope<WebSocketTokenData>(response);
-  if (!data.token) {
-    throw new ApiError(
-      502,
-      "ENDFIELD_POSITION_SOCKET_TOKEN_MISSING",
-      "WebSocket token response did not include a token.",
-    );
-  }
-  return data.token;
+  );
 }
 
 function closeEndfieldSocket(socket: WebSocket, reason: string, code = 1011): void {
@@ -183,56 +303,117 @@ function closeEndfieldSocket(socket: WebSocket, reason: string, code = 1011): vo
   }
 }
 
+async function upgradeEndfieldPositionSocket(args: EndfieldPositionRequest): Promise<WebSocket> {
+  let pendingSocket: WebSocket | undefined;
+  const discardUpgrade = () => {
+    const socket = pendingSocket;
+    pendingSocket = undefined;
+    if (!socket) {
+      return;
+    }
+    try {
+      socket.accept();
+    } catch {
+      // The transport may already have closed the socket.
+    }
+    closeEndfieldSocket(
+      socket,
+      args.signal?.aborted ? "request canceled" : "upgrade abandoned",
+      1000,
+    );
+  };
+
+  try {
+    return await withUpstreamDeadline(
+      args.signal,
+      ENDFIELD_POSITION_SOCKET_UPGRADE_TIMEOUT_MS,
+      () =>
+        new ApiError(
+          504,
+          "ENDFIELD_POSITION_SOCKET_UPGRADE_TIMEOUT",
+          "Timed out upgrading the Endfield realtime position socket.",
+        ),
+      async (signal) => {
+        const hosts = getEndfieldHosts(args.provider);
+        const path = "/ws/v1/game/endfield/map";
+        const signPath = `${path}roleId=${args.roleId}&serverId=${args.serverId}`;
+        const timestamp = getEndfieldTimestamp();
+        const sign = await getSignature(
+          signPath,
+          timestamp,
+          args.token,
+          "",
+          args.deviceProfile?.deviceId ?? "",
+          args.signingKeys,
+        );
+        const query = new URLSearchParams({ roleId: args.roleId, serverId: String(args.serverId) });
+        const origin =
+          args.provider === "skland" ? "https://game.skland.com" : "https://game.skport.com";
+        const url = `${buildWebSocketHttpUrl(args.wsBaseUrl ?? hosts.wsBaseUrl, path)}?${query}`;
+
+        signal.throwIfAborted();
+        const response = await fetch(url, {
+          signal,
+          headers: {
+            upgrade: "websocket",
+            cred: args.cred,
+            origin,
+            platform: "3",
+            referer: `${origin}/`,
+            timestamp,
+            vname: "1.0.0",
+            sign,
+            "accept-language": "en-US",
+            "sk-language": "en",
+            ...buildDeviceHeaders(args.deviceProfile),
+          },
+        });
+        pendingSocket = response.webSocket ?? undefined;
+        if (signal.aborted) {
+          // The fetch can still return a socket after the deadline race settles.
+          discardUpgrade();
+          signal.throwIfAborted();
+        }
+        if (response.status !== 101 || !pendingSocket) {
+          const detail = await response.text().catch(() => "");
+          signal.throwIfAborted();
+          throw new ApiError(
+            response.status === 401 || response.status === 403 ? 401 : 502,
+            "ENDFIELD_POSITION_SOCKET_UNAVAILABLE",
+            "Endfield realtime position socket was unavailable.",
+            { upstreamStatus: response.status, url, detail: detail.slice(0, 240) },
+          );
+        }
+        return pendingSocket;
+      },
+    );
+  } catch (error) {
+    discardUpgrade();
+    throw error;
+  }
+}
+
 export async function connectEndfieldPositionSocket(
   args: EndfieldPositionRequest,
   handlers: EndfieldPositionSocketHandlers,
 ): Promise<EndfieldPositionConnection> {
   args.signal?.throwIfAborted();
-  const hosts = getEndfieldHosts(args.provider);
-  const socketToken = await getEndfieldWebSocketToken(args);
-  args.signal?.throwIfAborted();
-  const path = "/ws/v1/game/endfield/map";
-  const signPath = `${path}roleId=${args.roleId}&serverId=${args.serverId}`;
-  const timestamp = getEndfieldTimestamp();
-  const sign = await getSignature(
-    signPath,
-    timestamp,
-    args.token,
-    "",
-    args.deviceProfile?.deviceId ?? "",
-  );
-  const query = new URLSearchParams({ roleId: args.roleId, serverId: String(args.serverId) });
-  const origin = args.provider === "skland" ? "https://game.skland.com" : "https://game.skport.com";
-  const url = `${buildWebSocketHttpUrl(args.wsBaseUrl ?? hosts.wsBaseUrl, path)}?${query}`;
-  const response = await fetch(url, {
-    signal: args.signal,
-    headers: {
-      upgrade: "websocket",
-      cred: args.cred,
-      origin,
-      platform: "3",
-      referer: `${origin}/`,
-      timestamp,
-      vname: "1.0.0",
-      sign,
-      "accept-language": "en-US",
-      "sk-language": "en",
-      ...buildDeviceHeaders(args.deviceProfile),
-    },
-  });
-  if (response.status !== 101 || !response.webSocket) {
-    const detail = await response.text().catch(() => "");
-    args.signal?.throwIfAborted();
-    throw new ApiError(
-      response.status === 401 || response.status === 403 ? 401 : 502,
-      "ENDFIELD_POSITION_SOCKET_UNAVAILABLE",
-      "Endfield realtime position socket was unavailable.",
-      { upstreamStatus: response.status, url, detail: detail.slice(0, 240) },
+  const request = args.signingKeys ? args : { ...args, signingKeys: createSigningKeyScope() };
+  let socketToken: string;
+  let socket: WebSocket;
+  try {
+    socketToken = await withStageTiming(handlers.onTokenFetched, () =>
+      getEndfieldWebSocketToken(request),
     );
+    args.signal?.throwIfAborted();
+    socket = await withStageTiming(handlers.onUpgradeCompleted, () =>
+      upgradeEndfieldPositionSocket(request),
+    );
+    socket.accept();
+  } catch (error) {
+    args.signal?.throwIfAborted();
+    throw error;
   }
-
-  const socket = response.webSocket;
-  socket.accept();
   const connectedAt = Date.now();
   let closed = false;
   let phase: EndfieldPositionTermination["phase"] = "authenticating";
@@ -321,12 +502,11 @@ export async function connectEndfieldPositionSocket(
   };
   const sendHeartbeat = () => send({ type: 3, data: {}, msgId: createMessageId() });
   const onMessage = (event: MessageEvent) => {
-    const data = event.data as string | ArrayBuffer;
-    const message = parseEndfieldSocketEnvelope(data);
-    if (message?.type === 1012) {
+    const frame = parseEndfieldSocketEnvelope(event.data as string | ArrayBuffer);
+    if (frame?.type === 1012) {
       lastPositionFrameAt = Date.now();
     }
-    if (!subscriptionSent && message?.type === 2) {
+    if (!subscriptionSent && frame?.type === 2) {
       clearTimeout(authenticationTimer);
       handlers.onAuthenticated?.();
       if (!sendSubscription()) {
@@ -346,7 +526,7 @@ export async function connectEndfieldPositionSocket(
       }, ENDFIELD_POSITION_SOCKET_RESUBSCRIBE_MS);
     }
     if (!closed) {
-      handlers.onMessage?.(data);
+      handlers.onMessage?.(frame);
     }
   };
   socket.addEventListener("message", onMessage);
@@ -387,6 +567,13 @@ export async function getEndfieldPositionFromSocket(
     let subscriptionSent = false;
     const seenTypes = new Set<number>();
     const seenCodes = new Set<number>();
+    const diagnostics = () => ({
+      provider: args.provider,
+      seenTypes: [...seenTypes],
+      seenCodes: [...seenCodes],
+      authAckSeen,
+      subscriptionSent,
+    });
 
     const settle = (reason: string, callback: () => void) => {
       if (settled) {
@@ -414,19 +601,18 @@ export async function getEndfieldPositionFromSocket(
         onSubscribed: () => {
           subscriptionSent = true;
         },
-        onMessage: (data) => {
-          const envelope = parseEndfieldSocketEnvelope(data);
-          if (envelope?.type !== undefined) {
-            seenTypes.add(envelope.type);
+        onMessage: (frame) => {
+          if (frame?.type !== undefined) {
+            seenTypes.add(frame.type);
           }
 
-          const position = parseEndfieldPositionSocketMessage(data);
+          const position = positionFromEnvelope(frame);
           if (position) {
             settle("position received", () => resolve(position));
             return;
           }
 
-          const error = parseEndfieldPositionSocketError(data);
+          const error = errorFromEnvelope(frame);
           if (error) {
             seenCodes.add(error.code);
             const credentialRejected = isEndfieldCredentialErrorCode(error.code);
@@ -460,31 +646,22 @@ export async function getEndfieldPositionFromSocket(
                 502,
                 "ENDFIELD_POSITION_SOCKET_CLOSED",
                 "Endfield realtime position socket closed before sending a position.",
-                {
-                  provider: args.provider,
-                  seenTypes: [...seenTypes],
-                  seenCodes: [...seenCodes],
-                  authAckSeen,
-                  subscriptionSent,
-                },
+                diagnostics(),
               ),
             );
           });
         },
-        onError: () => {
+        onError: ({ kind }) => {
+          const timedOut = kind === "authentication-timeout";
           settle("upstream error", () => {
             reject(
               new ApiError(
-                502,
-                "ENDFIELD_POSITION_SOCKET_ERROR",
-                "Endfield realtime position socket failed before sending a position.",
-                {
-                  provider: args.provider,
-                  seenTypes: [...seenTypes],
-                  seenCodes: [...seenCodes],
-                  authAckSeen,
-                  subscriptionSent,
-                },
+                timedOut ? 504 : 502,
+                timedOut ? "ENDFIELD_POSITION_SOCKET_TIMEOUT" : "ENDFIELD_POSITION_SOCKET_ERROR",
+                timedOut
+                  ? "Timed out authenticating the Endfield realtime position socket."
+                  : "Endfield realtime position socket failed before sending a position.",
+                diagnostics(),
               ),
             );
           });
@@ -504,13 +681,7 @@ export async function getEndfieldPositionFromSocket(
                 504,
                 "ENDFIELD_POSITION_SOCKET_TIMEOUT",
                 "Timed out waiting for a parsable Endfield realtime position.",
-                {
-                  provider: args.provider,
-                  seenTypes: [...seenTypes],
-                  seenCodes: [...seenCodes],
-                  authAckSeen,
-                  subscriptionSent,
-                },
+                diagnostics(),
               ),
             );
           });

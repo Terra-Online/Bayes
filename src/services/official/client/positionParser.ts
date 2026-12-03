@@ -1,6 +1,17 @@
 import type { ApiEnvelope, EndfieldPositionData } from "./types";
 
 const textDecoder = new TextDecoder();
+const positionsWithoutElevation = new WeakSet<EndfieldPositionData>();
+
+export function hasEndfieldPositionElevation(position: EndfieldPositionData): boolean {
+  return !positionsWithoutElevation.has(position);
+}
+
+export type EndfieldSocketEnvelope = {
+  type?: number;
+  data?: unknown;
+  msgId?: string;
+};
 
 export function isEndfieldCredentialErrorCode(value: unknown): boolean {
   let code = Number.NaN;
@@ -56,28 +67,28 @@ function encodeWebSocketMessage(data: string | ArrayBuffer): string {
 
 export function parseEndfieldSocketEnvelope(
   data: string | ArrayBuffer,
-): { type?: number; data?: unknown; msgId?: string } | null {
-  const raw = encodeWebSocketMessage(data).trim();
-  if (!raw) {
-    return null;
-  }
-
+): EndfieldSocketEnvelope | null {
   try {
-    const parsed = JSON.parse(raw) as {
-      type?: unknown;
-      data?: unknown;
-      msgId?: unknown;
-    };
+    const raw = encodeWebSocketMessage(data).trim();
+    if (!raw) {
+      return null;
+    }
+
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    const { type, data: payload, msgId } = parsed as Record<string, unknown>;
     let normalizedType = Number.NaN;
-    if (typeof parsed.type === "number") {
-      normalizedType = parsed.type;
-    } else if (typeof parsed.type === "string" && parsed.type.trim() !== "") {
-      normalizedType = Number(parsed.type);
+    if (typeof type === "number") {
+      normalizedType = type;
+    } else if (typeof type === "string" && type.trim() !== "") {
+      normalizedType = Number(type);
     }
     return {
       type: Number.isFinite(normalizedType) ? normalizedType : undefined,
-      data: parsed.data,
-      msgId: typeof parsed.msgId === "string" ? parsed.msgId : undefined,
+      data: payload,
+      msgId: typeof msgId === "string" ? msgId : undefined,
     };
   } catch {
     return null;
@@ -106,7 +117,7 @@ export function normalizeEndfieldPositionData(value: unknown): EndfieldPositionD
     return null;
   }
 
-  return {
+  const position: EndfieldPositionData = {
     pos: {
       x,
       y,
@@ -116,6 +127,10 @@ export function normalizeEndfieldPositionData(value: unknown): EndfieldPositionD
     isOnline: candidate.isOnline,
     mapId: candidate.mapId,
   };
+  if (pos.y == null) {
+    positionsWithoutElevation.add(position);
+  }
+  return position;
 }
 
 function findPositionData(value: unknown, depth = 0): EndfieldPositionData | null {
@@ -165,25 +180,23 @@ function findPositionData(value: unknown, depth = 0): EndfieldPositionData | nul
   return null;
 }
 
-export function parseEndfieldPositionSocketMessage(
-  data: string | ArrayBuffer,
+export function positionFromEnvelope(
+  frame: EndfieldSocketEnvelope | null,
 ): EndfieldPositionData | null {
-  const envelope = parseEndfieldSocketEnvelope(data);
-  if (envelope?.type === 1012) {
-    return findPositionData(envelope.data);
+  if (!frame) {
+    return null;
   }
-  return findPositionData(envelope);
+  return findPositionData(frame.type === 1012 ? frame.data : frame);
 }
 
-export function parseEndfieldPositionSocketError(
-  data: string | ArrayBuffer,
+export function errorFromEnvelope(
+  frame: EndfieldSocketEnvelope | null,
 ): ApiEnvelope<unknown> | null {
-  const envelope = parseEndfieldSocketEnvelope(data);
-  if (!envelope?.data || typeof envelope.data !== "object") {
+  if (!frame?.data || typeof frame.data !== "object") {
     return null;
   }
 
-  const parsed = envelope.data as { code?: unknown; message?: string; data?: unknown };
+  const parsed = frame.data as { code?: unknown; message?: string; data?: unknown };
   let code = Number.NaN;
   if (typeof parsed.code === "number") {
     code = parsed.code;
@@ -197,4 +210,16 @@ export function parseEndfieldPositionSocketError(
         data: parsed.data,
       }
     : null;
+}
+
+export function parseEndfieldPositionSocketMessage(
+  data: string | ArrayBuffer,
+): EndfieldPositionData | null {
+  return positionFromEnvelope(parseEndfieldSocketEnvelope(data));
+}
+
+export function parseEndfieldPositionSocketError(
+  data: string | ArrayBuffer,
+): ApiEnvelope<unknown> | null {
+  return errorFromEnvelope(parseEndfieldSocketEnvelope(data));
 }
