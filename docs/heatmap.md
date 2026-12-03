@@ -49,22 +49,23 @@ and accepts `If-None-Match`.
 
 ## Tile grid and encoding
 
-Use live locator game coordinates. A cell is
-`cx = floor(x / 16)`, `cz = floor(z / 16)`. Tiles are 32 by 32 cells.
-`tx = floor(cx / 32)` and `tz = floor(cz / 32)`. Use a positive remainder
-for each local offset, `((c % 32) + 32) % 32`. In the payload,
-`index = lz * 32 + lx`. Counts increase in the order of increasing game X
-within a row and increasing game Z between rows.
+Use live locator game coordinates. Each floor uses a 2 m by 2 m horizontal
+grid, with `cx = floor(x / 2)` and `cz = floor(z / 2)`. Tiles are 256 by
+256 cells and cover 512 m on each side. The tile coordinates are
+`tx = floor(cx / 256)` and `tz = floor(cz / 256)`. Use a positive remainder
+for each local offset, `((c % 256) + 256) % 256`. The payload index is
+`lz * 256 + lx`. Game X increases within a row and game Z increases between
+rows.
 
 | Byte offset | Encoding |
 | --- | --- |
 | 0–3 | ASCII `HM01` |
-| 4 | Grid version `1` |
+| 4 | Grid version `2` |
 | 5 | Unsigned count width, `4` or `8` bytes |
 | 6–7 | Little-endian flags, currently zero |
-| 8 onward | Exactly 1,024 little-endian unsigned counts in row-major order |
+| 8 onward | Exactly 65,536 little-endian unsigned counts in row-major order |
 
-The decoded body is 4,104 or 8,200 bytes. Use BigInt for 8-byte counts.
+The decoded body is 262,152 or 524,296 bytes. Use BigInt for 8-byte counts.
 A nonempty tile with a smaller gzip representation carries
 `Content-Encoding: gzip`. The browser decodes that HTTP encoding before
 `Response.arrayBuffer()`. The strong ETag is a quoted, lowercase SHA-256 hex
@@ -122,7 +123,7 @@ is available in Atlos. Phase 1 stores tiles in D1. The optional R2 adapter
 requires object expiry and a copy of the existing object set before cutover.
 
 Ingestion and publication each default to disabled. Enabling ingestion needs
-`HEATMAP_RECEIPT_SECRET`. `HEATMAP_POLICY_EPOCH` defaults to `v1`.
+`HEATMAP_RECEIPT_SECRET`. `HEATMAP_POLICY_EPOCH` defaults to `v2`.
 The per-epoch threshold defaults to five. Keep the epoch and receipt key
 fixed during Phase 1. A configured epoch change starts collecting at the next
 UTC hour. It leaves a gap until that boundary and serves empty manifests for

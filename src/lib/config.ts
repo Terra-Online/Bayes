@@ -173,7 +173,7 @@ export function getHeatmapConfig(env: Bindings): HeatmapConfig {
   const epoch = env.HEATMAP_POLICY_EPOCH?.trim() ?? "";
   const sealGraceMinutes = Math.min(59, parsePositiveInt(env.HEATMAP_SEAL_GRACE_MINUTES, 5));
   return {
-    policyEpoch: heatmapEpochPattern.test(epoch) ? epoch : "v1",
+    policyEpoch: heatmapEpochPattern.test(epoch) ? epoch : "v2",
     noticeVersion: env.HEATMAP_NOTICE_VERSION?.trim().slice(0, 64) || "heatmap-v1",
     defaultEnabled: parseBoolean(env.HEATMAP_DEFAULT_ENABLED, true),
     ingestEnabled: parseBoolean(env.HEATMAP_INGEST_ENABLED, false),

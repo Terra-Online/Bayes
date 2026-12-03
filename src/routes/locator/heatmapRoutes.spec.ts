@@ -25,7 +25,7 @@ vi.mock("cloudflare:workers", () => ({
 }));
 vi.mock("@cloudflare/containers", () => ({ getRandom: vi.fn() }));
 
-const epoch = "v1";
+const epoch = "v2";
 const scene = "base01_lv001";
 const from = "2026-12-02T08:00:00.000Z";
 const to = "2026-12-02T09:00:00.000Z";
@@ -88,23 +88,25 @@ it("defaults to the recent window and exposes only the two supported windows", a
   expect(reply.headers.get("Cache-Control")).toBe("public, max-age=60, s-maxage=300");
   expect(await reply.json()).toEqual({
     v: 1,
-    policyEpoch: "v1",
-    gridVersion: 1,
+    policyEpoch: "v2",
+    gridVersion: 2,
     scene,
     mapId: "base01",
     levelId: scene,
     floor: 0,
-    cellSize: 16,
+    cellSize: 2,
     from,
     to,
     publishedThrough: to,
     detailFrom: from,
-    tileSize: 32,
+    tileSize: 256,
     lods: [0],
     blocks: [{ from, to, tileUrl: `${path.slice(0, -1)}{lod}/{tx}/{tz}.hm` }],
   });
   expect(await (await request(`${manifest}&window=all`)).json()).toMatchObject({
-    blocks: [{ tileUrl: `/locator/heatmap/v1/v1/${scene}/p/all/${hour + 1}/{lod}/{tx}/{tz}.hm` }],
+    blocks: [
+      { tileUrl: `/locator/heatmap/v1/${epoch}/${scene}/p/all/${hour + 1}/{lod}/{tx}/{tz}.hm` },
+    ],
   });
   for (const input of [
     "window=24h",
@@ -172,8 +174,8 @@ it("normalizes cache lookups across origins and credentials and keeps empty, unp
     `${path}/-1/%2D1.hm`,
     `${path}/-1/-1.hm/extra`,
     `${path}/0/0.png`,
-    `/locator/heatmap/v1/v1/${scene}/b/${hour + 1}/1/0/-1/-1.hm`,
-    "/locator/heatmap/v1/v1",
+    `/locator/heatmap/v1/${epoch}/${scene}/b/${hour + 1}/1/0/-1/-1.hm`,
+    `/locator/heatmap/v1/${epoch}`,
   ]) {
     const response = await request(invalid);
     expect(response.status, invalid).toBe(404);

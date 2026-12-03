@@ -2,9 +2,11 @@ import type { EndfieldPositionData } from "@/services/official/client/types";
 
 import registry from "./sceneRegistry.v1.json";
 
-export const gridVersion = 1;
-export const cellSize = 16;
-export const tileSize = 32;
+export const gridVersion = 2;
+export const cellSize = 2;
+// Keep each tile's footprint at 512 m while increasing its resolution.
+export const tileSize = 256;
+const cellInteriorMargin = cellSize * (3 / 16);
 export const heatmapLod = 0;
 export const hourMs = 3_600_000;
 export const maxDetailHours = 90 * 24;
@@ -236,7 +238,8 @@ export function cellObservation(position: EndfieldPositionData): CellObservation
   const offsetZ = z - cz * cellSize;
   return {
     cell: { scene: sceneId(levelId, floor), cx, cz },
-    inside: Math.min(offsetX, cellSize - offsetX, offsetZ, cellSize - offsetZ) >= 3,
+    inside:
+      Math.min(offsetX, cellSize - offsetX, offsetZ, cellSize - offsetZ) >= cellInteriorMargin,
   };
 }
 

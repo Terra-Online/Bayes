@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -9,7 +9,15 @@ import type { HeatmapObject } from "@/repositories/heatmap/objectStore";
 import { createMockBindings } from "@/test/bindings";
 import { createTestDatabase, createTestHeatmapDatabase } from "@/test/database/createTestDatabase";
 
-import { cellObservation, coverHours, hourMs, maxDetailHours, tileOf, utcHour } from "./contract";
+import {
+  cellObservation,
+  coverHours,
+  hourMs,
+  maxDetailHours,
+  tileSize,
+  tileOf,
+  utcHour,
+} from "./contract";
 import { parseTilePath } from "./objectKeys";
 import { readManifest, readPublicTile } from "./publicRead";
 import { runHeatmapMaintenance } from "./publisher";
@@ -23,8 +31,16 @@ describe("frozen heatmap grid", () => {
       isOnline: true,
       pos: { x: -50, y: 2.41, z: 0 },
     };
-    expect(cellObservation(position)?.cell).toEqual({ scene: "base01_lv001", cx: -4, cz: 0 });
-    expect(tileOf(-4, -33)).toEqual({ tx: -1, tz: -2, lx: 28, lz: 31 });
+    expect(cellObservation(position)?.cell).toEqual({ scene: "base01_lv001", cx: -25, cz: 0 });
+    expect(tileOf(-25, -257)).toEqual({ tx: -1, tz: -2, lx: 231, lz: 255 });
+    expect(cellObservation({ ...position, pos: { x: -49, y: 2.41, z: 1 } })).toEqual({
+      cell: { scene: "base01_lv001", cx: -25, cz: 0 },
+      inside: true,
+    });
+    expect(cellObservation({ ...position, pos: { x: -47, y: 2.41, z: 1 } })).toEqual({
+      cell: { scene: "base01_lv001", cx: -24, cz: 0 },
+      inside: true,
+    });
     expect(cellObservation({ ...position, isOnline: false })).toBeUndefined();
     expect(cellObservation({ ...position, pos: { ...position.pos, y: Infinity } })).toBeUndefined();
     expect(cellObservation({ ...position, pos: { ...position.pos, x: -10_000 } })).toBeUndefined();
@@ -37,11 +53,11 @@ describe("frozen heatmap grid", () => {
       isOnline: true,
       pos: { x: 910, y: 297, z: 1138 },
     };
-    expect(cellObservation(position)?.cell).toEqual({ scene: "map02_lv010.f2", cx: 56, cz: 71 });
+    expect(cellObservation(position)?.cell).toEqual({ scene: "map02_lv010.f2", cx: 455, cz: 569 });
     expect(cellObservation({ ...position, pos: { ...position.pos, y: 269 } })?.cell).toEqual({
       scene: "map02_lv010.f1",
-      cx: 56,
-      cz: 71,
+      cx: 455,
+      cz: 569,
     });
     expect(cellObservation({ ...position, pos: { ...position.pos, y: 400 } })?.cell?.scene).toBe(
       "map02_lv010",
@@ -89,27 +105,26 @@ describe("frozen heatmap grid", () => {
     expect(tile?.encoding).toBe("gzip");
     const wire = Buffer.from(tile!.body);
     const decoded = gunzipSync(wire);
-    expect(decoded.subarray(0, 8).toString("hex")).toBe("484d303101080000");
-    expect(decoded.byteLength).toBe(8200);
+    expect(decoded.subarray(0, 8).toString("hex")).toBe("484d303102080000");
+    expect(decoded.byteLength).toBe(524_296);
     expect(decoded.readBigUInt64LE(8 + 63 * 8)).toBe(0x1_0203_0405n);
     expect(decoded.readBigUInt64LE(8 + 62 * 8)).toBe(0n);
     expect(tile?.etag).toBe(`"${createHash("sha256").update(wire).digest("hex")}"`);
     expect(await encodeTile(new Map([[63, 0n]]))).toBeUndefined();
+    const raw = randomBytes(tileSize * tileSize * 4);
     const dense = new Map(
-      Array.from({ length: 1024 }, (_, i) => [
-        i,
-        BigInt(createHash("sha256").update(String(i)).digest().readUInt32LE(0)),
-      ]),
+      Array.from({ length: tileSize * tileSize }, (_, i) => [i, BigInt(raw.readUInt32LE(i * 4))]),
     );
     expect((await encodeTile(dense))?.encoding).toBe("identity");
   });
 });
 
-const epoch = "v1";
+const epoch = "v2";
 const scene = "base01_lv001";
 const first = utcHour(Date.parse("2026-12-02T00:00:00Z"));
 const at = (hour: number) => hour * hourMs + 5 * 60_000;
-const position = { scene, cx: -4, cz: -1 };
+const position = { scene, cx: -25, cz: -4 };
+const positionIndex = 252 * 256 + 231;
 
 describe("migration-backed heatmap publication fixtures", () => {
   const databases: ReturnType<typeof createTestHeatmapDatabase>[] = [];
@@ -167,7 +182,7 @@ describe("migration-backed heatmap publication fixtures", () => {
     expect(
       await tileAt(
         env,
-        `/locator/heatmap/v1/v1/${scene}/p/90d/${first + 1}/0/-1/-1.hm`,
+        `/locator/heatmap/v1/${epoch}/${scene}/p/90d/${first + 1}/0/-1/-1.hm`,
         at(first + 1),
       ),
     ).toBeUndefined();
@@ -176,7 +191,7 @@ describe("migration-backed heatmap publication fixtures", () => {
       (
         await tileAt(
           env,
-          `/locator/heatmap/v1/v1/${scene}/p/90d/${first + 1}/0/-1/-1.hm`,
+          `/locator/heatmap/v1/${epoch}/${scene}/p/90d/${first + 1}/0/-1/-1.hm`,
           at(first + 1),
         )
       )?.object,
@@ -198,7 +213,7 @@ describe("migration-backed heatmap publication fixtures", () => {
       const manifest = await readManifest(env, scene, window);
       const path = manifest.blocks[0].tileUrl.replace("{lod}/{tx}/{tz}", "0/-1/-1");
       const tile = await tileAt(env, path, at(first + 26));
-      expect(gunzipSync(Buffer.from(tile!.object!.body)).readUInt32LE(8 + (31 * 32 + 28) * 4)).toBe(
+      expect(gunzipSync(Buffer.from(tile!.object!.body)).readUInt32LE(8 + positionIndex * 4)).toBe(
         5,
       );
     }
@@ -210,12 +225,12 @@ describe("migration-backed heatmap publication fixtures", () => {
     heatmapDb.sqlite
       .prepare("UPDATE hm_head SET published_through=?, generation=1 WHERE scene=?")
       .run(hour, scene);
-    const index = 31 * 32 + 28;
+    const index = positionIndex;
     const old = (await encodeTile(new Map([[index, 7n]])))!;
     await new D1HeatmapObjectStore(heatmapDb.db).putMany([
       {
         ...old,
-        key: `v1/${scene}/p/all/${hour}/0/-1/-1.hm`,
+        key: `${epoch}/${scene}/p/all/${hour}/0/-1/-1.hm`,
         expiresAt: (hour + 48) * hourMs,
       },
     ]);
@@ -239,8 +254,8 @@ describe("migration-backed heatmap publication fixtures", () => {
     const clean = fixture(level);
     const crashed = fixture(level);
     for (const { heatmapDb } of [clean, crashed]) {
-      for (const cx of [16, 40, 72]) {
-        for (const cz of [31, 40, 72]) {
+      for (const cx of [128, 384, 640]) {
+        for (const cz of [255, 384, 640]) {
           await contribute(heatmapDb.db, first, 5, { scene: level, cx, cz });
         }
       }
@@ -263,7 +278,7 @@ describe("migration-backed heatmap publication fixtures", () => {
     expect(
       await tileAt(
         crashed.env,
-        `/locator/heatmap/v1/v1/${level}/p/90d/${first + 1}/0/0/0.hm`,
+        `/locator/heatmap/v1/${epoch}/${level}/p/90d/${first + 1}/0/0/0.hm`,
         at(first + 1),
       ),
     ).toBeUndefined();
@@ -319,12 +334,12 @@ describe("migration-backed heatmap publication fixtures", () => {
       },
     } as unknown as R2Bucket;
     const r2 = new R2HeatmapObjectStore(bucket);
-    const key = `v1/${scene}/p/90d/${first + 1}/0/-1/-1.hm`;
+    const key = `${epoch}/${scene}/p/90d/${first + 1}/0/-1/-1.hm`;
     const encoded = await encodeTile(new Map([[7, 5n]]));
     const object: HeatmapObject = { ...encoded!, key, expiresAt: at(first + 2160) };
     await Promise.all([d1.putMany([object]), r2.putMany([object])]);
     expect(await d1.getMany([key])).toEqual(await r2.getMany([key]));
-    expect(await r2.list("v1/base01_lv001/")).toEqual([key]);
+    expect(await r2.list(`${epoch}/base01_lv001/`)).toEqual([key]);
   });
 
   it("expires receipts and objects while holding unpublished counters for recovery", async () => {
@@ -346,9 +361,9 @@ describe("migration-backed heatmap publication fixtures", () => {
       heatmapDb.sqlite.prepare("SELECT key FROM hm_object WHERE key = 'retired-object'").get(),
     ).toBeUndefined();
     expect(heatmapDb.sqlite.prepare("SELECT key FROM hm_object ORDER BY key").all()).toEqual([
-      { key: `v1/${scene}/b/${first}/1/0/-1/-1.hm` },
-      { key: `v1/${scene}/p/90d/${first + 1}/0/-1/-1.hm` },
-      { key: `v1/${scene}/p/all/${first + 1}/0/-1/-1.hm` },
+      { key: `${epoch}/${scene}/b/${first}/1/0/-1/-1.hm` },
+      { key: `${epoch}/${scene}/p/90d/${first + 1}/0/-1/-1.hm` },
+      { key: `${epoch}/${scene}/p/all/${first + 1}/0/-1/-1.hm` },
     ]);
   });
 });

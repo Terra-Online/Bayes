@@ -73,10 +73,9 @@ export function decodeTile({ body, encoding }: Pick<TileBody, "body" | "encoding
   const counts = new Map<number, bigint>();
   for (let index = 0; index < tileCells; index++) {
     const offset = headerBytes + index * width;
-    const count =
-      width === 4 ? BigInt(view.getUint32(offset, true)) : view.getBigUint64(offset, true);
+    const count = width === 4 ? view.getUint32(offset, true) : view.getBigUint64(offset, true);
     if (count > 0n) {
-      counts.set(index, count);
+      counts.set(index, BigInt(count));
     }
   }
   return counts;

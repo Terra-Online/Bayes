@@ -225,7 +225,7 @@ it("samples a fresh background refresh, skips cached and stationary positions, a
   expect((await request()).headers.get("x-locator-cache")).toBe("stale");
   await Promise.all(background);
   expect(heatmapDb.sqlite.prepare("SELECT scene, cx, cz, n FROM hm_cell").all()).toEqual([
-    { scene: "base01_lv001", cx: -4, cz: -1, n: 1 },
+    { scene: "base01_lv001", cx: -25, cz: -4, n: 1 },
   ]);
   const admissions = () =>
     heatmapDb!.queries.filter(({ sql }) => sql.includes("INSERT INTO hm_admit"));

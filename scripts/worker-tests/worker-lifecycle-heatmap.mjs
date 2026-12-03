@@ -72,7 +72,7 @@ export async function testHeatmap(t, { worker, heatmapDb, read, connect, authHea
         }
         await delay(15);
       }
-      assert.deepEqual(rows, [{ scene, cx: -4, cz: -1, n: 1 }]);
+      assert.deepEqual(rows, [{ scene, cx: -25, cz: -4, n: 1 }]);
       await delay(275); // Let the HTTP cache return a stale position and refresh upstream.
       const http = await worker.dispatchFetch(
         "https://fixture.test/locator/position?socket_ticket=1",
@@ -103,7 +103,7 @@ export async function testHeatmap(t, { worker, heatmapDb, read, connect, authHea
     async () => {
       const { hour } = await heatmapDb.prepare("SELECT MIN(hour) AS hour FROM hm_cell").first();
       const base = await worker.ready;
-      const prefix = `/locator/heatmap/v1/v1/${scene}/p/90d/${hour + 1}/0`;
+      const prefix = `/locator/heatmap/v1/v2/${scene}/p/90d/${hour + 1}/0`;
       const tileUrl = new URL(`${prefix}/-1/-1.hm`, base);
       const before = await within(rawGet(tileUrl));
       assert.equal(before.status, 404);
@@ -111,7 +111,7 @@ export async function testHeatmap(t, { worker, heatmapDb, read, connect, authHea
         "INSERT INTO hm_admit (hour, tag, scene, cx, cz) VALUES (?, ?, ?, ?, ?)",
       );
       for (let i = 1; i <= 4; i++) {
-        await insert.bind(hour, new Uint8Array(16).fill(i).buffer, scene, -4, -1).run();
+        await insert.bind(hour, new Uint8Array(16).fill(i).buffer, scene, -25, -4).run();
       }
       const response = await worker.dispatchFetch("https://fixture.test/test-heatmap-publish", {
         method: "POST",
@@ -133,8 +133,8 @@ export async function testHeatmap(t, { worker, heatmapDb, read, connect, authHea
       assert.equal(tile.headers["access-control-allow-origin"], "http://localhost:5173");
       assert.match(tile.headers["access-control-expose-headers"], /ETag/i);
       const body = gunzipSync(tile.body);
-      assert.equal(body.subarray(0, 8).toString("hex"), "484d303101040000");
-      assert.equal(body.readUInt32LE(8 + (31 * 32 + 28) * 4), 5);
+      assert.equal(body.subarray(0, 8).toString("hex"), "484d303102040000");
+      assert.equal(body.readUInt32LE(8 + (252 * 256 + 231) * 4), 5);
       assert.equal(tile.headers.etag, `"${createHash("sha256").update(tile.body).digest("hex")}"`);
       const copy = await worker.dispatchFetch("https://fixture.test/test-heatmap-copy", {
         method: "POST",
@@ -181,7 +181,7 @@ export async function testHeatmap(t, { worker, heatmapDb, read, connect, authHea
       assert.equal(manifest.publishedThrough, new Date((hour + 1) * hourMs).toISOString());
       assert.equal(
         manifest.blocks[0].tileUrl.replace("{lod}/{tx}/{tz}", "0/-1/-1"),
-        `/locator/heatmap/v1/v1/${scene}/p/all/${hour + 1}/0/-1/-1.hm`,
+        `/locator/heatmap/v1/v2/${scene}/p/all/${hour + 1}/0/-1/-1.hm`,
       );
     },
   );

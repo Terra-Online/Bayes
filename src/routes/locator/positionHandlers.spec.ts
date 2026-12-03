@@ -219,7 +219,7 @@ describe("locator reconnection lifecycle", () => {
             mapId: "base01",
             levelId: "base01_lv001",
             isOnline: true,
-            pos: { x, y: 2.41, z: -8 },
+            pos: { x, y: 2.41, z: -7 },
           },
         });
         await Promise.all(waits.splice(0));
@@ -228,28 +228,28 @@ describe("locator reconnection lifecycle", () => {
       await push(-50, 3_000);
       await push(-47.9, 5_000);
       const cells = () => heatmapDb.sqlite.prepare("SELECT cx, n FROM hm_cell ORDER BY cx").all();
-      expect(cells()).toEqual([{ cx: -4, n: 1 }]);
+      expect(cells()).toEqual([{ cx: -25, n: 1 }]);
       await push(-47.9, 11_000);
       expect(cells()).toEqual([
-        { cx: -4, n: 1 },
-        { cx: -3, n: 1 },
+        { cx: -25, n: 1 },
+        { cx: -24, n: 1 },
       ]);
       await updateHeatmapPreference(context.env, claims.uid, { revision: 0, enabled: false });
-      await push(-28, 21_001);
-      expect(frames().at(-1)).toMatchObject({ type: "position", data: { pos: { x: -28 } } });
+      await push(-27, 21_001);
+      expect(frames().at(-1)).toMatchObject({ type: "position", data: { pos: { x: -27 } } });
       expect(cells()).toEqual([
-        { cx: -4, n: 1 },
-        { cx: -3, n: 1 },
+        { cx: -25, n: 1 },
+        { cx: -24, n: 1 },
       ]);
       expect(server.close).not.toHaveBeenCalled();
       await updateHeatmapPreference(context.env, claims.uid, { revision: 1, enabled: true });
       primary.sqlite
         .prepare("UPDATE endfield_bindings SET binding_version = binding_version + 1")
         .run();
-      await push(-10, 31_002);
+      await push(-9, 31_002);
       expect(cells()).toEqual([
-        { cx: -4, n: 1 },
-        { cx: -3, n: 1 },
+        { cx: -25, n: 1 },
+        { cx: -24, n: 1 },
       ]);
       expect(heatmapDb.sqlite.prepare("SELECT COUNT(*) AS n FROM hm_seen").get()).toEqual({ n: 2 });
       server.dispatchEvent(new Event("close"));
