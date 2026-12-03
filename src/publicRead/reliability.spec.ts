@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { PublicCommentNode } from "@/repositories/submission/types";
 import { publicReadResponse } from "@/routes/uploads/responses";
 import { createMockBindings } from "@/test/bindings";
 import { createTestDatabase, type TestDatabase } from "@/test/database/createTestDatabase";
+import { insertCommentSnapshot } from "@/test/fixtures/commentSnapshots";
 import { insertSubmission } from "@/test/fixtures/submissions";
 import { insertUser } from "@/test/fixtures/users";
 import type { Bindings } from "@/types/app";
@@ -124,6 +126,121 @@ describe("bounded public reads", () => {
         ),
       }),
     );
+  });
+
+  it("uses canonical comment trees on misses and hits while preserving branch limits and partial results", async () => {
+    const userId = "author";
+    insertUser(database.sqlite, { uid: userId });
+    insertCommentSnapshot(database.sqlite, { id: "older-root", userId });
+    insertCommentSnapshot(database.sqlite, {
+      id: "public-root",
+      userId,
+      createdAt: "2026-09-11T00:00:00.000Z",
+    });
+    insertCommentSnapshot(database.sqlite, {
+      id: "hidden-root",
+      userId,
+      createdAt: "2026-09-12T00:00:00.000Z",
+      reviewStatus: "pending_audit",
+    });
+    insertCommentSnapshot(database.sqlite, {
+      id: "hidden-connector",
+      userId,
+      parentId: "hidden-root",
+      depth: 1,
+      reviewStatus: "pending_audit",
+    });
+    for (const id of ["grandchild-1", "grandchild-2"]) {
+      insertCommentSnapshot(database.sqlite, {
+        id,
+        userId,
+        parentId: "hidden-connector",
+        depth: 2,
+      });
+    }
+    for (let index = 0; index < 10; index++) {
+      insertCommentSnapshot(database.sqlite, {
+        id: `reply-${index}`,
+        userId,
+        parentId: "hidden-root",
+        depth: 1,
+      });
+    }
+
+    const origin = new PublicReadCache(context, createMockBindings({ DB: database.db }).bindings);
+    const cache = new Map<number, { items: PublicCommentNode[] }>();
+    mocks.fetch.mockImplementation(async (request: Request) => {
+      const params = new URL(request.url).searchParams;
+      if (params.get("markerId") === "broken") {
+        return new Response(null, { status: 503 });
+      }
+      const replyLimit = Number(params.get("replyLimit"));
+      let decoded = cache.get(replyLimit);
+      if (!decoded) {
+        const response = await origin.fetch(request);
+        if (!response.ok) {
+          return response;
+        }
+        decoded = await response.json<{ items: PublicCommentNode[] }>();
+        cache.set(replyLimit, decoded);
+      }
+      // Keep the decoded body observable to catch a second traversal of canonical trees.
+      return { ok: true, status: 200, json: async () => decoded };
+    });
+    const payload = { markerIds: ["marker-1"], limit: 1, cacheNamespace: "prod" as const };
+    const read = async (replyLimit: number) => {
+      const result = await readPublicCommentsFromWorkersCache({ ...payload, replyLimit });
+      if (!result.ok) {
+        throw new Error(result.error.message);
+      }
+      return result.payload.items;
+    };
+
+    const rootsOnly = await read(0);
+    expect(rootsOnly).toMatchObject([{ type: "comment", id: "public-root", replies: [] }]);
+    expect(rootsOnly[0]).toBe(cache.get(0)?.items[0]);
+
+    const tree = await read(10);
+    expect(tree).toHaveLength(1);
+    expect(tree[0]).toMatchObject({ type: "placeholder", id: "hidden-root", replyCount: 11 });
+    expect(tree[0]?.replies).toHaveLength(10);
+    expect(tree[0]?.replies[0]).toMatchObject({
+      type: "placeholder",
+      id: "hidden-connector",
+      replies: [{ id: "grandchild-1" }, { id: "grandchild-2" }],
+    });
+    expect(tree[0]).toBe(cache.get(10)?.items[0]);
+    const queriesAfterMisses = database.queries.length;
+
+    const oneReply = await read(1);
+    expect(oneReply).toMatchObject([
+      {
+        id: "hidden-root",
+        replies: [{ id: "hidden-connector", replies: [{ id: "grandchild-1" }] }],
+      },
+    ]);
+    expect((await read(9))[0]?.replies).toHaveLength(9);
+    expect((await read(0))[0]).toBe(rootsOnly[0]);
+    expect((await read(10))[0]).toBe(tree[0]);
+    expect([...cache.keys()]).toEqual([0, 10]);
+    expect(database.queries).toHaveLength(queriesAfterMisses);
+
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const partial = publicReadResponse(
+      await readPublicCommentsFromWorkersCache({
+        ...payload,
+        markerIds: ["marker-1", "broken"],
+        replyLimit: 10,
+      }),
+      true,
+    );
+    expect(partial.status).toBe(200);
+    expect(partial.headers.get("cache-control")).toBe("private, no-store");
+    expect(await partial.json()).toEqual({
+      items: tree,
+      partial: true,
+      failedMarkerIds: ["broken"],
+    });
   });
 
   it("limits fanout until response bodies are consumed and preserves marker order", async () => {

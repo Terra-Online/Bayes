@@ -253,18 +253,22 @@ export async function readPublicCommentsFromWorkersCache(payload: {
   cacheNamespace: PublicReadCacheNamespace;
 }): Promise<PublicReadResult<PublicCommentNode>> {
   const markerIds = normalizePublicReadMarkerIds(payload.markerIds);
+  const canonicalReplyLimit = payload.replyLimit > 0 ? PUBLIC_MARKER_COMMENT_REPLY_CACHE_LIMIT : 0;
   const request = (markerId: string) =>
     fetchSingleMarker(
       PUBLIC_READ_COMMENTS_PATH,
       buildPublicCommentsSearchParams({
         markerIds: [markerId],
         limit: PUBLIC_MARKER_COMMENT_CACHE_LIMIT,
-        replyLimit: payload.replyLimit > 0 ? PUBLIC_MARKER_COMMENT_REPLY_CACHE_LIMIT : 0,
+        replyLimit: canonicalReplyLimit,
         cacheNamespace: payload.cacheNamespace,
       }),
     );
+  // The origin already applies the canonical branch limit to cached trees.
   const selectComments = (comments: PublicCommentNode[]) =>
-    selectCommentBranches(comments, payload.limit, payload.replyLimit);
+    payload.replyLimit === canonicalReplyLimit
+      ? comments.slice(0, payload.limit)
+      : selectCommentBranches(comments, payload.limit, payload.replyLimit);
   const markerItems =
     markerIds.length === 1
       ? await readSingleItem<PublicCommentNode>(
