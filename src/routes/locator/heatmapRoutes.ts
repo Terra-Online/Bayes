@@ -7,18 +7,8 @@ import { getHeatmapConfig } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
 import { operation } from "@/routes/openapi/operation";
 import * as docs from "@/routes/schema/heatmap";
-import { utcHour } from "@/services/heatmap/contract";
 import { parseTilePath } from "@/services/heatmap/objectKeys";
-import {
-  manifestCacheControl,
-  parseUtcDay,
-  parseUtcHour,
-  readCalendar,
-  readManifest,
-  readPublicTile,
-  type HeatmapRange,
-  type ManifestSelection,
-} from "@/services/heatmap/publicRead";
+import { manifestCacheControl, readManifest, readPublicTile } from "@/services/heatmap/publicRead";
 import type { AppEnv } from "@/types/app";
 
 type HeatmapContext = Pick<Context, "executionCtx"> & { req: { url: string } };
@@ -71,34 +61,6 @@ async function publicResponse(
   return response;
 }
 
-function getSelection(query: URLSearchParams): ManifestSelection | undefined {
-  const parsed = docs.manifestQuery.safeParse(Object.fromEntries(query));
-  if (
-    !parsed.success ||
-    ["scene", "window", "from", "to"].some((key) => query.getAll(key).length > 1)
-  ) {
-    return undefined;
-  }
-  const { window, from, to } = parsed.data;
-  if (window !== undefined) {
-    return from === undefined && to === undefined ? { window } : undefined;
-  }
-  return getRange(from, to, parseUtcHour);
-}
-
-function getRange(
-  from: string | undefined,
-  to: string | undefined,
-  parse: (text: string) => number | undefined,
-): HeatmapRange | undefined {
-  if (from === undefined || to === undefined) {
-    return undefined;
-  }
-  const start = parse(from);
-  const end = parse(to);
-  return start !== undefined && end !== undefined ? { from: start, to: end } : undefined;
-}
-
 function json(value: unknown): Response {
   return Response.json(value, { headers: { "Cache-Control": manifestCacheControl } });
 }
@@ -142,76 +104,32 @@ export function createRoutes() {
         errors: [503],
         response: docs.heatmapManifest,
         description:
-          "Send one preset window or both from and to. Custom intervals are half-open, whole UTC hours. A 422 includes publishedThrough and detailFrom in details. Each block's tileUrl is a template with lod, tx and tz.",
+          "Choose the past 90 days or all published activity. The default is 90d. The tileUrl is a template with lod, tx and tz.",
       }),
       async (c) => {
         const query = new URL(c.req.url).searchParams;
-        const scene = query.get("scene") ?? "";
-        const selection = getSelection(query);
-        const now = Date.now();
-        const load = async () =>
+        const parsed = docs.manifestQuery.safeParse(Object.fromEntries(query));
+        if (
+          !parsed.success ||
+          query.getAll("scene").length !== 1 ||
+          query.getAll("window").length > 1
+        ) {
+          throw new ApiError(
+            422,
+            "HEATMAP_RANGE_INVALID",
+            "Select a scene and a supported heatmap window.",
+          );
+        }
+        const { scene, window } = parsed.data;
+        const { policyEpoch } = getHeatmapConfig(c.env);
+        const canonical = new URLSearchParams({ scene, epoch: policyEpoch, window });
+        return publicResponse(c, `/locator/heatmap?${canonical}`, async () =>
           json(
-            (await readManifest(c.env, scene, selection, now)) satisfies z.output<
+            (await readManifest(c.env, scene, window)) satisfies z.output<
               typeof docs.heatmapManifest
             >,
-          );
-        if (!selection) {
-          return load();
-        }
-        const { policyEpoch, detailRetentionDays } = getHeatmapConfig(c.env);
-        const canonical = new URLSearchParams({
-          scene,
-          epoch: policyEpoch,
-          detail: String(detailRetentionDays),
-        });
-        if ("window" in selection) {
-          canonical.set("window", selection.window);
-        } else {
-          canonical.set("from", String(selection.from));
-          canonical.set("to", String(selection.to));
-          canonical.set("clockHour", String(utcHour(now)));
-        }
-        return publicResponse(c, `/locator/heatmap?${canonical}`, load);
-      },
-    )
-    .get(
-      "/heatmap/days",
-      operation("getHeatmapDays", "Locator", "Read released totals for UTC calendar days", {
-        query: docs.heatmapDaysQuery,
-        errors: [503],
-        response: docs.heatmapDays,
-        description:
-          "The from date is inclusive and the to date is exclusive. A count of zero means published hours had no released activity. Null means there are no available published hours.",
-      }),
-      async (c) => {
-        const query = new URL(c.req.url).searchParams;
-        const scene = query.get("scene") ?? "";
-        const unique = ["scene", "from", "to"].every((name) => query.getAll(name).length === 1);
-        const parsed = docs.heatmapDaysQuery.safeParse(Object.fromEntries(query));
-        const range =
-          unique && parsed.success
-            ? getRange(parsed.data.from, parsed.data.to, parseUtcDay)
-            : undefined;
-        const now = Date.now();
-        const load = async () =>
-          json(
-            (await readCalendar(c.env, scene, range, now)) satisfies z.output<
-              typeof docs.heatmapDays
-            >,
-          );
-        if (!range) {
-          return load();
-        }
-        const { policyEpoch, detailRetentionDays } = getHeatmapConfig(c.env);
-        const canonical = new URLSearchParams({
-          scene,
-          epoch: policyEpoch,
-          from: String(range.from),
-          to: String(range.to),
-          detail: String(detailRetentionDays),
-          clockHour: String(utcHour(now)),
-        });
-        return publicResponse(c, `/locator/heatmap/days?${canonical}`, load);
+          ),
+        );
       },
     )
     .use("/heatmap/v1/*", requireTilePath)
@@ -220,7 +138,7 @@ export function createRoutes() {
       operation("getHeatmapTile", "Locator", "Read a published binary heatmap tile", {
         errors: [404, 503],
         description:
-          "Follow a tileUrl from the manifest. UTC block keys use b/startHour/span/0/tx/tz.hm and preset keys use p/window/publishedThroughHour/0/tx/tz.hm.",
+          "Follow a tileUrl from the manifest. Published keys use p/window/publishedThroughHour/0/tx/tz.hm.",
         parameters: [
           { name: "epoch", in: "path", required: true, schema: { type: "string" } },
           { name: "scene", in: "path", required: true, schema: { type: "string" } },

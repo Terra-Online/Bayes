@@ -38,7 +38,6 @@ export type HeatmapConfig = {
   sealGraceMinutes: number;
   receiptTtlHours: number;
   counterTtlHours: number;
-  detailRetentionDays: number;
 };
 
 export const heatmapEpochPattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -184,7 +183,6 @@ export function getHeatmapConfig(env: Bindings): HeatmapConfig {
     sealGraceMinutes,
     receiptTtlHours: Math.max(2, parsePositiveInt(env.HEATMAP_RECEIPT_TTL_HOURS, 2)),
     counterTtlHours: parsePositiveInt(env.HEATMAP_COUNTER_TTL_HOURS, 48),
-    detailRetentionDays: Math.min(90, parsePositiveInt(env.HEATMAP_DETAIL_RETENTION_DAYS, 90)),
   };
 }
 

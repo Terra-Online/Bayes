@@ -7,15 +7,9 @@ export const cellSize = 16;
 export const tileSize = 32;
 export const heatmapLod = 0;
 export const hourMs = 3_600_000;
-export const hoursPerDay = 24;
-export const maxDetailHours = 90 * hoursPerDay;
-export const windows = ["24h", "7d", "30d", "all"] as const;
+export const maxDetailHours = 90 * 24;
+export const windows = ["90d", "all"] as const;
 export type HeatmapWindow = (typeof windows)[number];
-export const presetHours: Record<Exclude<HeatmapWindow, "all">, number> = {
-  "24h": 24,
-  "7d": 7 * hoursPerDay,
-  "30d": 30 * hoursPerDay,
-};
 
 type Vector = [number, number, number];
 type Point = [number, number];
@@ -268,10 +262,6 @@ export function tileInScene(scene: HeatmapScene, { tx, tz }: TileCoordinate): bo
 
 export function utcHour(timestamp: number): number {
   return Math.floor(timestamp / hourMs);
-}
-
-export function utcDay(hour: number): number {
-  return Math.floor(hour / hoursPerDay);
 }
 
 export function sealableThrough(timestamp: number, graceMinutes: number): number {

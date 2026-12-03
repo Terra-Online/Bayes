@@ -6,7 +6,6 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createApp } from "@/app";
 import { D1HeatmapObjectStore } from "@/repositories/heatmap/objectStore";
 import { hourMs, utcHour } from "@/services/heatmap/contract";
-import { runHeatmapMaintenance } from "@/services/heatmap/publisher";
 import { encodeTile } from "@/services/heatmap/tile";
 import { createMockBindings } from "@/test/bindings";
 import {
@@ -31,7 +30,7 @@ const scene = "base01_lv001";
 const from = "2026-12-02T08:00:00.000Z";
 const to = "2026-12-02T09:00:00.000Z";
 const hour = utcHour(Date.parse(from));
-const path = `/locator/heatmap/v1/${epoch}/${scene}/b/${hour}/1/0`;
+const path = `/locator/heatmap/v1/${epoch}/${scene}/p/90d/${hour + 1}/0`;
 const tile = `${path}/-1/-1.hm`;
 const manifest = `/locator/heatmap?scene=${scene}`;
 
@@ -70,7 +69,7 @@ beforeEach(async () => {
     {
       ...body,
       key: tile.replace("/locator/heatmap/v1/", ""),
-      expiresAt: (hour + 2161) * hourMs,
+      expiresAt: (hour + 49) * hourMs,
     },
   ]);
 });
@@ -83,8 +82,8 @@ afterEach(async () => {
   heatmapDb.close();
 });
 
-it("returns an anonymous manifest and schema-backed range errors with the available bounds", async () => {
-  const reply = await request(`${manifest}&from=${from}&to=${to}`);
+it("defaults to the recent window and exposes only the two supported windows", async () => {
+  const reply = await request(manifest);
   expect(reply.status).toBe(200);
   expect(reply.headers.get("Cache-Control")).toBe("public, max-age=60, s-maxage=300");
   expect(await reply.json()).toEqual({
@@ -103,59 +102,21 @@ it("returns an anonymous manifest and schema-backed range errors with the availa
     tileSize: 32,
     lods: [0],
     blocks: [{ from, to, tileUrl: `${path.slice(0, -1)}{lod}/{tx}/{tz}.hm` }],
-    daysUrl: `/locator/heatmap/days?scene=${scene}`,
+  });
+  expect(await (await request(`${manifest}&window=all`)).json()).toMatchObject({
+    blocks: [{ tileUrl: `/locator/heatmap/v1/v1/${scene}/p/all/${hour + 1}/{lod}/{tx}/{tz}.hm` }],
   });
   for (const input of [
-    `window=24h&from=${from}&to=${to}`,
-    `from=2026-12-02T08:30:00Z&to=${to}`,
-    `from=2026-12-02T07:00:00Z&to=${to}`,
-    `from=${from}&to=2026-12-02T10:00:00Z`,
-    "window=7d&window=24h",
+    "window=24h",
+    "window=7d",
+    "window=30d",
+    "window=90d&window=all",
+    `from=${from}&to=${to}`,
   ]) {
     const error = await request(`${manifest}&${input}`);
     expect(error.status).toBe(422);
-    expect(await error.json()).toMatchObject({
-      code: "HEATMAP_RANGE_INVALID",
-      details: { publishedThrough: to, detailFrom: from },
-    });
+    expect(await error.json()).toMatchObject({ code: "HEATMAP_RANGE_INVALID" });
   }
-  const days = await request(`/locator/heatmap/days?scene=${scene}&from=2026-09-01&to=2026-12-03`);
-  expect(days.status).toBe(422);
-});
-
-it("reports only the published hours still available on the oldest calendar date", async () => {
-  const hoursBeforeExpiry = hour + 2160;
-  const day = Math.floor(hour / 24);
-  heatmapDb.sqlite
-    .prepare(
-      "INSERT INTO hm_day (epoch, scene, day, released_count, published_hours) VALUES (?, ?, ?, 12, 2)",
-    )
-    .run(epoch, scene, day);
-  heatmapDb.sqlite.prepare("UPDATE hm_head SET published_through = ?").run(hour + 2);
-  const release = heatmapDb.sqlite.prepare(
-    "INSERT INTO hm_release (epoch, scene, hour, state, released_count, updated_at) VALUES (?, ?, ?, 'published', ?, ?)",
-  );
-  release.run(epoch, scene, hour, 5, to);
-  release.run(epoch, scene, hour + 1, 7, to);
-  const calendar = `/locator/heatmap/days?scene=${scene}&from=2026-12-02&to=2026-12-03`;
-
-  vi.setSystemTime((hoursBeforeExpiry + 1) * hourMs);
-  const partial = await request(calendar);
-  expect(partial.status).toBe(200);
-  expect((await partial.json<{ days: unknown[] }>()).days).toEqual([
-    { date: "2026-12-02", releasedCount: 7, publishedHours: 1, complete: false },
-  ]);
-
-  vi.setSystemTime((hoursBeforeExpiry + 2) * hourMs);
-  const expired = await request(calendar);
-  expect((await expired.json<{ days: unknown[] }>()).days).toEqual([
-    { date: "2026-12-02", releasedCount: null, publishedHours: 0, complete: false },
-  ]);
-  await runHeatmapMaintenance(env);
-  expect(heatmapDb.sqlite.prepare("SELECT released_count FROM hm_release").all()).toEqual([]);
-  expect(heatmapDb.sqlite.prepare("SELECT released_count FROM hm_day").all()).toEqual([
-    { released_count: 12 },
-  ]);
 });
 
 it("normalizes cache lookups across origins and credentials and keeps empty, unpublished, and cached tiles distinct", async () => {
@@ -220,17 +181,15 @@ it("normalizes cache lookups across origins and credentials and keeps empty, unp
   }
 });
 
-it("caps binary and negative cache lifetimes at the detail-retention boundary", async () => {
-  vi.setSystemTime((hour + 2161) * hourMs - 25_000);
+it("caps cache lifetimes at a superseded snapshot expiry", async () => {
+  heatmapDb.sqlite.prepare("UPDATE hm_head SET published_through = ?").run(hour + 2);
+  vi.setSystemTime((hour + 49) * hourMs - 25_000);
   expect((await request(tile)).headers.get("Cache-Control")).toBe(
     "public, max-age=25, s-maxage=25, no-transform",
   );
   expect((await request(`${path}/0/0.hm`)).headers.get("Cache-Control")).toBe(
     "public, max-age=25, s-maxage=25, no-transform",
   );
-  vi.setSystemTime((hour + 2161) * hourMs);
+  vi.setSystemTime((hour + 49) * hourMs);
   expect((await request(tile)).status).toBe(404);
-  const expired = await request(`${manifest}&from=${from}&to=${to}`);
-  expect(expired.status).toBe(422);
-  expect(await expired.json()).toMatchObject({ details: { publishedThrough: to, detailFrom: to } });
 });

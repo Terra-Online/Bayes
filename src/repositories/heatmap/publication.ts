@@ -141,8 +141,6 @@ export async function checkpointRelease(
 export async function completeRelease(
   db: D1Database,
   key: ReleaseKey,
-  day: number,
-  released: bigint,
   digest: string,
   now: string,
 ): Promise<void> {
@@ -155,49 +153,18 @@ export async function completeRelease(
   await db.batch([
     db
       .prepare(
-        `INSERT INTO hm_day (epoch, scene, day, released_count, published_hours)
-       SELECT ?1, ?2, ?5, CAST(?6 AS INTEGER), 1 WHERE ${pendingHead}
-       ON CONFLICT (epoch, scene, day) DO UPDATE
-       SET released_count = released_count + excluded.released_count, published_hours = published_hours + 1`,
-      )
-      .bind(epoch, scene, hour, digest, day, released.toString()),
-    db
-      .prepare(
         `UPDATE hm_head SET published_through = ?3 + 1, generation = generation + 1, updated_at = ?5
        WHERE epoch = ?1 AND scene = ?2 AND ${pendingHead}`,
       )
       .bind(epoch, scene, hour, digest, now),
     db
       .prepare(
-        `UPDATE hm_release SET state = 'published', updated_at = ?5, released_count = CAST(?6 AS INTEGER)
+        `UPDATE hm_release SET state = 'published', updated_at = ?5
        WHERE epoch = ?1 AND scene = ?2 AND hour = ?3 AND digest = ?4 AND state = 'ready'
          AND EXISTS (SELECT 1 FROM hm_head WHERE epoch = ?1 AND scene = ?2 AND published_through = ?3 + 1)`,
       )
-      .bind(epoch, scene, hour, digest, now, released.toString()),
+      .bind(epoch, scene, hour, digest, now),
   ]);
-}
-
-export async function readDays(
-  db: D1Database,
-  epoch: string,
-  scene: string,
-  fromDay: number,
-  toDay: number,
-  cutoff: { day: number; firstHour: number; endHour: number },
-) {
-  const { results } = await db
-    .prepare(
-      `SELECT day, released_count, published_hours FROM hm_day
-        WHERE epoch = ?1 AND scene = ?2 AND day >= ?3 AND day < ?4 AND day > ?5
-       UNION ALL
-       SELECT ?5, SUM(released_count), COUNT(*) FROM hm_release
-        WHERE epoch = ?1 AND scene = ?2 AND hour >= ?6 AND hour < ?7
-          AND state = 'published' AND ?5 >= ?3 AND ?5 < ?4
-        HAVING COUNT(*) > 0`,
-    )
-    .bind(epoch, scene, fromDay, toDay, cutoff.day, cutoff.firstHour, cutoff.endHour)
-    .all<{ day: number; released_count: number; published_hours: number }>();
-  return results;
 }
 
 export async function oldestUnfinishedHour(db: D1Database, through: number): Promise<number> {

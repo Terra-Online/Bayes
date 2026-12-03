@@ -46,7 +46,7 @@ describe("OpenAPI delivery and client contract", () => {
     const spec = (await response.json()) as Awaited<ReturnType<typeof generateSpecs>>;
     await SwaggerParser.validate(structuredClone(spec));
     expect(spec.paths?.["/locator/heatmap"]?.get?.security).toEqual([]);
-    expect(spec.paths?.["/locator/heatmap/days"]?.get?.security).toEqual([]);
+    expect(spec.paths).not.toHaveProperty("/locator/heatmap/days");
     expect(spec.paths?.["/locator/heatmap/v1/{epoch}/{scene}/{path}"]?.get).toMatchObject({
       security: [],
       responses: {

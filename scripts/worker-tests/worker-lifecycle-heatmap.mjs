@@ -103,7 +103,7 @@ export async function testHeatmap(t, { worker, heatmapDb, read, connect, authHea
     async () => {
       const { hour } = await heatmapDb.prepare("SELECT MIN(hour) AS hour FROM hm_cell").first();
       const base = await worker.ready;
-      const prefix = `/locator/heatmap/v1/v1/${scene}/b/${hour}/1/0`;
+      const prefix = `/locator/heatmap/v1/v1/${scene}/p/90d/${hour + 1}/0`;
       const tileUrl = new URL(`${prefix}/-1/-1.hm`, base);
       const before = await within(rawGet(tileUrl));
       assert.equal(before.status, 404);

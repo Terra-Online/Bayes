@@ -9,9 +9,9 @@ import type { HeatmapObject } from "@/repositories/heatmap/objectStore";
 import { createMockBindings } from "@/test/bindings";
 import { createTestDatabase, createTestHeatmapDatabase } from "@/test/database/createTestDatabase";
 
-import { cellObservation, coverHours, hourMs, tileOf, utcHour } from "./contract";
+import { cellObservation, coverHours, hourMs, maxDetailHours, tileOf, utcHour } from "./contract";
 import { parseTilePath } from "./objectKeys";
-import { readCalendar, readManifest, readPublicTile } from "./publicRead";
+import { readManifest, readPublicTile } from "./publicRead";
 import { runHeatmapMaintenance } from "./publisher";
 import { encodeTile } from "./tile";
 
@@ -165,12 +165,21 @@ describe("migration-backed heatmap publication fixtures", () => {
     await contribute(heatmapDb.db, first + 23, 4);
     await runHeatmapMaintenance(env, (first + 1) * hourMs + 4 * 60_000 + 59_999);
     expect(
-      await tileAt(env, `/locator/heatmap/v1/v1/${scene}/b/${first}/1/0/-1/-1.hm`, at(first + 1)),
+      await tileAt(
+        env,
+        `/locator/heatmap/v1/v1/${scene}/p/90d/${first + 1}/0/-1/-1.hm`,
+        at(first + 1),
+      ),
     ).toBeUndefined();
     await runHeatmapMaintenance(env, at(first + 1));
     expect(
-      (await tileAt(env, `/locator/heatmap/v1/v1/${scene}/b/${first}/1/0/-1/-1.hm`, at(first + 1)))
-        ?.object,
+      (
+        await tileAt(
+          env,
+          `/locator/heatmap/v1/v1/${scene}/p/90d/${first + 1}/0/-1/-1.hm`,
+          at(first + 1),
+        )
+      )?.object,
     ).toBeUndefined();
     // Even a distinct receipt cannot reopen an already sealed hour.
     await contribute(heatmapDb.db, first, 5);
@@ -181,48 +190,48 @@ describe("migration-backed heatmap publication fixtures", () => {
       await runHeatmapMaintenance(env, at(through));
     }
     expect(heatmapDb.sqlite.prepare("SELECT COUNT(*) AS n FROM hm_object").get()).toEqual({ n: 0 });
-    const before = await readCalendar(
-      env,
-      scene,
-      { from: first / 24, to: first / 24 + 2 },
-      at(first + 24),
-    );
-    expect(before.days).toEqual([
-      { date: "2026-12-02", releasedCount: 0, publishedHours: 24, complete: true },
-      { date: "2026-12-03", releasedCount: null, publishedHours: 0, complete: false },
-    ]);
     await contribute(heatmapDb.db, first + 24, 5);
     await contribute(heatmapDb.db, first + 25, 4);
     await runHeatmapMaintenance(env, at(first + 25));
     await runHeatmapMaintenance(env, at(first + 26));
-    for (const window of ["24h", "7d", "30d", "all"] as const) {
-      const manifest = await readManifest(env, scene, { window }, at(first + 26));
+    for (const window of ["90d", "all"] as const) {
+      const manifest = await readManifest(env, scene, window);
       const path = manifest.blocks[0].tileUrl.replace("{lod}/{tx}/{tz}", "0/-1/-1");
       const tile = await tileAt(env, path, at(first + 26));
       expect(gunzipSync(Buffer.from(tile!.object!.body)).readUInt32LE(8 + (31 * 32 + 28) * 4)).toBe(
         5,
       );
     }
-    const block = await tileAt(
-      env,
-      `/locator/heatmap/v1/v1/${scene}/b/${first + 24}/2/0/-1/-1.hm`,
-      at(first + 26),
-    );
-    expect(gunzipSync(Buffer.from(block!.object!.body)).readUInt32LE(8 + (31 * 32 + 28) * 4)).toBe(
-      5,
-    );
-    const after = await readCalendar(
-      env,
-      scene,
-      { from: first / 24, to: first / 24 + 2 },
-      at(first + 26),
-    );
-    expect(after.days[1]).toEqual({
-      date: "2026-12-03",
-      releasedCount: 5,
-      publishedHours: 2,
-      complete: false,
-    });
+  });
+
+  it("excludes older activity only from the 90-day window", async () => {
+    const { env, heatmapDb } = fixture();
+    const hour = first + maxDetailHours;
+    heatmapDb.sqlite
+      .prepare("UPDATE hm_head SET published_through=?, generation=1 WHERE scene=?")
+      .run(hour, scene);
+    const index = 31 * 32 + 28;
+    const old = (await encodeTile(new Map([[index, 7n]])))!;
+    await new D1HeatmapObjectStore(heatmapDb.db).putMany([
+      {
+        ...old,
+        key: `v1/${scene}/p/all/${hour}/0/-1/-1.hm`,
+        expiresAt: (hour + 48) * hourMs,
+      },
+    ]);
+    await contribute(heatmapDb.db, hour, 5);
+    await runHeatmapMaintenance(env, at(hour + 1));
+
+    const recent = await readManifest(env, scene, "90d");
+    const all = await readManifest(env, scene, "all");
+    expect(recent.from).toBe(new Date((first + 1) * hourMs).toISOString());
+    expect(all.from).toBe(new Date(first * hourMs).toISOString());
+    const count = async (url: string) => {
+      const tile = await tileAt(env, url.replace("{lod}/{tx}/{tz}", "0/-1/-1"), at(hour + 1));
+      return gunzipSync(Buffer.from(tile!.object!.body)).readUInt32LE(8 + index * 4);
+    };
+    expect(await count(recent.blocks[0].tileUrl)).toBe(5);
+    expect(await count(all.blocks[0].tileUrl)).toBe(12);
   });
 
   it("resumes an interrupted page and a ready release, with the same digest and bytes as a clean run", async () => {
@@ -249,12 +258,12 @@ describe("migration-backed heatmap publication fixtures", () => {
       "after object upload",
     );
     expect(crashed.heatmapDb.sqlite.prepare("SELECT COUNT(*) AS n FROM hm_object").get()).toEqual({
-      n: 40,
+      n: 24,
     });
     expect(
       await tileAt(
         crashed.env,
-        `/locator/heatmap/v1/v1/${level}/b/${first}/1/0/0/0.hm`,
+        `/locator/heatmap/v1/v1/${level}/p/90d/${first + 1}/0/0/0.hm`,
         at(first + 1),
       ),
     ).toBeUndefined();
@@ -268,9 +277,7 @@ describe("migration-backed heatmap publication fixtures", () => {
       "before head advancement",
     );
     expect(crashed.heatmapDb.sqlite.prepare(query).get(level, first)?.state).toBe("ready");
-    expect(crashed.heatmapDb.sqlite.prepare("SELECT COUNT(*) AS n FROM hm_day").get()).toEqual({
-      n: 0,
-    });
+    expect((await readManifest(crashed.env, level, "90d")).publishedThrough).toBeNull();
     delete crashed.heatmapDb.hooks.beforeQuery;
     await Promise.all([
       runHeatmapMaintenance(crashed.env, at(first + 1)),
@@ -283,12 +290,9 @@ describe("migration-backed heatmap publication fixtures", () => {
     expect(crashed.heatmapDb.sqlite.prepare(objects).all()).toEqual(
       clean.heatmapDb.sqlite.prepare(objects).all(),
     );
-    expect(
-      crashed.heatmapDb.sqlite.prepare("SELECT released_count, published_hours FROM hm_day").get(),
-    ).toEqual({
-      released_count: 45,
-      published_hours: 1,
-    });
+    expect((await readManifest(crashed.env, level, "90d")).publishedThrough).toBe(
+      new Date((first + 1) * hourMs).toISOString(),
+    );
   });
 
   it("stores byte-identical representation metadata and content in D1 and R2", async () => {
@@ -315,7 +319,7 @@ describe("migration-backed heatmap publication fixtures", () => {
       },
     } as unknown as R2Bucket;
     const r2 = new R2HeatmapObjectStore(bucket);
-    const key = `v1/${scene}/b/${first}/1/0/-1/-1.hm`;
+    const key = `v1/${scene}/p/90d/${first + 1}/0/-1/-1.hm`;
     const encoded = await encodeTile(new Map([[7, 5n]]));
     const object: HeatmapObject = { ...encoded!, key, expiresAt: at(first + 2160) };
     await Promise.all([d1.putMany([object]), r2.putMany([object])]);
@@ -341,6 +345,10 @@ describe("migration-backed heatmap publication fixtures", () => {
     expect(
       heatmapDb.sqlite.prepare("SELECT key FROM hm_object WHERE key = 'retired-object'").get(),
     ).toBeUndefined();
-    expect(heatmapDb.sqlite.prepare("SELECT COUNT(*) AS n FROM hm_object").get()).toEqual({ n: 5 });
+    expect(heatmapDb.sqlite.prepare("SELECT key FROM hm_object ORDER BY key").all()).toEqual([
+      { key: `v1/${scene}/b/${first}/1/0/-1/-1.hm` },
+      { key: `v1/${scene}/p/90d/${first + 1}/0/-1/-1.hm` },
+      { key: `v1/${scene}/p/all/${first + 1}/0/-1/-1.hm` },
+    ]);
   });
 });

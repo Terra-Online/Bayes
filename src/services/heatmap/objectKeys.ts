@@ -57,13 +57,6 @@ export function parseTilePath(pathname: string) {
   ) {
     return undefined;
   }
-  if (kind === "b" && unsignedInteger.test(arg1)) {
-    const start = Number(arg1);
-    const hours = Number(arg2);
-    if (hours > 0 && (hours & (hours - 1)) === 0 && start % hours === 0) {
-      return { epoch, scene, key, target: { kind: "block", start, hours } satisfies TileFamily };
-    }
-  }
   const window = windows.find((preset) => preset === arg1);
   if (kind === "p" && window) {
     return {

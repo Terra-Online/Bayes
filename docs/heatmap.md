@@ -30,32 +30,22 @@ changes can finish in flight.
 
 | Operation | Contract |
 | --- | --- |
-| `GET /locator/heatmap` | Send `scene` and either `window=24h\|7d\|30d\|all` or both `from` and `to`. Use half-open whole UTC hours, for example `2026-12-02T08:00:00.000Z`. A `422 HEATMAP_RANGE_INVALID` includes `details.publishedThrough` and `details.detailFrom`. |
-| `GET /locator/heatmap/days` | Send `scene`, inclusive `from` and exclusive `to` as `YYYY-MM-DD`. The range can contain up to 91 UTC days. Each item is `{ date, releasedCount, publishedHours, complete }`. Totals count the published hours still eligible for custom ranges. A zero count means those hours have no released activity. A null count means there are no available hours. A complete day has 24 available hours. |
-| `GET /locator/heatmap/v1/:epoch/:scene/*` | Substitute `{lod}`, `{tx}`, and `{tz}` in a manifest's `tileUrl`. A nonempty tile returns `200`, an empty published tile returns `204`, and an invalid, expired or unpublished key returns `404`. A matching `If-None-Match` returns `304`. |
+| `GET /locator/heatmap` | Send `scene` and optionally `window=90d\|all`. The default is `90d`. Both windows end at the latest published UTC hour. An unsupported scene or window returns `422 HEATMAP_RANGE_INVALID`. |
+| `GET /locator/heatmap/v1/:epoch/:scene/*` | Substitute `{lod}`, `{tx}`, and `{tz}` in the manifest's `tileUrl`. A nonempty tile returns `200`. A published empty tile returns `204`. Invalid, expired, or unpublished tiles return `404`. A matching `If-None-Match` returns `304`. |
 
-The manifest fields are `v`, `policyEpoch`, `gridVersion`, `scene`, `mapId`,
-`levelId`, `floor`, `cellSize`, `from`, `to`, `publishedThrough`, `detailFrom`,
-`tileSize`, `lods`, `blocks`, and `daysUrl`. Each block has
-`{ from, to, tileUrl }`. `v` and `gridVersion` are both `1`. `lods` is `[0]`.
-A valid preset before the first release has null time fields and an empty
-`blocks` array. Append the calendar dates to `daysUrl`.
+The manifest includes the scene and grid metadata, requested `from` and `to`,
+`publishedThrough`, `detailFrom`, and up to one entry in `blocks`.
+That entry describes a precomputed set of tiles. The first manifest for a
+scene has null time fields and an empty `blocks` array until publication.
 
-The public key grammar after `/locator/heatmap/v1/{epoch}/{scene}/` is
-`b/{startHour}/{spanHours}/0/{tx}/{tz}.hm` for aligned blocks and
-`p/{window}/{publishedThroughHour}/0/{tx}/{tz}.hm` for presets. Key timestamps
-are whole hours since the Unix epoch. The watermark is exclusive. Each custom
-range resolves to at most 24 disjoint, aligned power-of-two blocks. Sum their
-cell values at matching tile coordinates. A preset has one premerged block.
-
-Every value counts released account-presences at a cell in an hour. Bayes
-applies the contributor threshold to each hourly cell before computing any
-larger block, preset, or daily total. `all` accumulates released hours from
-the start of the policy epoch. Manifests and calendar reads use
-`Cache-Control: public, max-age=60, s-maxage=300`. Superseded preset snapshots
-are addressable for 48 hours from their watermark. Versioned tiles cache for
-at most 24 hours, bounded by the remaining retention period. CORS exposes
-`ETag` and accepts `If-None-Match`.
+A tile key ends in `p/{window}/{publishedThroughHour}/0/{tx}/{tz}.hm`.
+Each cell counts released account-presences in the selected window. Bayes
+applies the contributor threshold to each hourly cell before either rollup.
+The 90-day window contains up to 2,160 published hours. The all-time window
+starts at the beginning of the policy epoch. Manifests use
+`Cache-Control: public, max-age=60, s-maxage=300`. Superseded tile snapshots
+are addressable for 48 hours from their watermark. CORS exposes `ETag`
+and accepts `If-None-Match`.
 
 ## Tile grid and encoding
 
@@ -123,7 +113,7 @@ IDs as map IDs.
 
 The primary D1 migration adds account preferences. The dedicated
 `HEATMAP_DB` migration adds receipts, hourly counters, release checkpoints,
-watermarks, daily totals, and tile objects. The normal deployment script
+watermarks, and tile objects. The normal deployment script
 applies both production migrations. To prepare local databases, run
 `pnpm run db:migrate:local` and `pnpm run db:heatmap:migrate:local`.
 Local publication and cleanup require `LOCK_SCHEDULED_JOBS=false`.

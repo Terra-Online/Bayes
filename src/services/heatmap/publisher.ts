@@ -24,13 +24,10 @@ import {
   coverHours,
   heatmapSceneIds,
   hourMs,
-  hoursPerDay,
   maxDetailHours,
-  presetHours,
   sealableThrough,
   tileOf,
   tileSize,
-  utcDay,
   utcHour,
   type HourBlock,
 } from "./contract";
@@ -75,17 +72,17 @@ function publicationPlan(head: HeatmapHead) {
       expiresAt: (start + maxDetailHours + 1) * hourMs,
     };
   });
-  const rolling: TileSource[] = Object.entries(presetHours).map(([window, length]) => ({
-    prefix: prefix({ kind: "preset", window: window as keyof typeof presetHours, through }),
-    inputs: coverHours(Math.max(head.starts_at, through - length), through).map(block),
+  const rolling = {
+    prefix: prefix({ kind: "preset", window: "90d", through }),
+    inputs: coverHours(Math.max(head.starts_at, through - maxDetailHours), through).map(block),
     expiresAt,
-  }));
+  };
   const all = {
     prefix: prefix({ kind: "preset", window: "all", through }),
     inputs: head.generation > 0 ? [previousAll, leaf] : [leaf],
     expiresAt,
   };
-  const outputs = [...blocks, ...rolling, all];
+  const outputs = [...blocks, rolling, all];
   const local = new Set(outputs.map(({ prefix }) => prefix));
   const dependencies = new Set(
     outputs.flatMap(({ inputs }) => inputs).filter((input) => !local.has(input)),
@@ -95,7 +92,6 @@ function publicationPlan(head: HeatmapHead) {
 
 function toLeafTiles(rows: Awaited<ReturnType<typeof leafCells>>) {
   const tiles = new Map<string, Map<number, bigint>>();
-  let total = 0n;
   for (const { cx, cz, count } of rows) {
     const coordinates = tileOf(cx, cz);
     const suffix = tileSuffix(coordinates);
@@ -104,11 +100,9 @@ function toLeafTiles(rows: Awaited<ReturnType<typeof leafCells>>) {
       counts = new Map();
       tiles.set(suffix, counts);
     }
-    const n = BigInt(count);
-    counts.set(coordinates.lz * tileSize + coordinates.lx, n);
-    total += n;
+    counts.set(coordinates.lz * tileSize + coordinates.lx, BigInt(count));
   }
-  return { tiles, total };
+  return tiles;
 }
 
 async function writePage(
@@ -167,11 +161,11 @@ async function publishHead(
   if (progress.state === "published") {
     return 0;
   }
-  const { tiles, total } = toLeafTiles(await leafCells(db, key, head.min_contributors));
   if (progress.state === "ready" && progress.digest) {
-    await completeRelease(db, key, utcDay(key.hour), total, progress.digest, now);
+    await completeRelease(db, key, progress.digest, now);
     return 0;
   }
+  const tiles = toLeafTiles(await leafCells(db, key, head.min_contributors));
   const plan = publicationPlan(head);
   const previous = head.generation > 0 ? await store.list(plan.previousAll) : [];
   const suffixes = [
@@ -196,7 +190,7 @@ async function publishHead(
     now,
   );
   if (lastPage && checkpointed) {
-    await completeRelease(db, key, utcDay(key.hour), total, digest, now);
+    await completeRelease(db, key, digest, now);
   }
   return page.length;
 }
@@ -242,7 +236,7 @@ export async function runHeatmapMaintenance(env: Bindings, timestamp = Date.now(
       receipts: currentHour - config.receiptTtlHours,
       counters: currentHour - config.counterTtlHours,
       objects: oldestPending * hourMs,
-      releasedHours: currentHour - config.detailRetentionDays * hoursPerDay,
+      releasedHours: currentHour - maxDetailHours,
     });
   }
 }

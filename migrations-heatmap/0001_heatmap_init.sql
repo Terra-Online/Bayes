@@ -27,7 +27,6 @@ CREATE TABLE hm_release (
   state TEXT NOT NULL,
   cursor TEXT,
   digest TEXT,
-  released_count INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (epoch, scene, hour)
 );
@@ -59,15 +58,6 @@ CREATE TABLE hm_epoch (
   min_contributors INTEGER NOT NULL CHECK (min_contributors >= 5),
   receipt_key BLOB
 );
-
-CREATE TABLE hm_day (
-  epoch TEXT NOT NULL,
-  scene TEXT NOT NULL,
-  day INTEGER NOT NULL,
-  released_count INTEGER NOT NULL,
-  published_hours INTEGER NOT NULL,
-  PRIMARY KEY (epoch, scene, day)
-) WITHOUT ROWID;
 
 CREATE VIEW hm_admit (hour, tag, scene, cx, cz) AS
   SELECT 0, X'', '', 0, 0 WHERE 0;
