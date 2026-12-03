@@ -5,7 +5,14 @@ import globals from "globals";
 
 export default [
   {
-    ignores: ["node_modules/**", "dist/**", ".wrangler/**", ".wrangler-*/**", ".history/**"],
+    ignores: [
+      "node_modules/**",
+      "dist/**",
+      ".wrangler/**",
+      ".wrangler-*/**",
+      ".history/**",
+      ".cache/**",
+    ],
   },
   {
     files: ["**/*.{js,mjs,cjs,ts}"],
