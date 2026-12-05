@@ -74,6 +74,57 @@ async function request(path: string, headers?: HeadersInit) {
   );
 }
 
+it.each([
+  { published: null, pending: 1 },
+  { published: 1, pending: 0 },
+  { published: 0, pending: null },
+])(
+  "pairs owner attachment metadata with the pending snapshot ($published -> $pending)",
+  async ({ published, pending }) => {
+    insertSubmission(database.sqlite, { id: "root", userId: "viewer", snapshotId: "A" });
+    const insert = database.sqlite.prepare(`INSERT INTO ugc_snapshots
+    (id,submission_id,kind,revision,content,review_status,creator_user_id,file_path,mime_type,size_bytes,attachment_spoiler)
+    VALUES (?,'root','comment',?,'Solution',?,'viewer',?,?,?,?)`);
+    for (const [id, revision, status, spoiler] of [
+      ["B", 2, "approved", published],
+      ["C", 3, "pending_audit", pending],
+    ] as const) {
+      const file = spoiler !== null;
+      insert.run(
+        id,
+        revision,
+        status,
+        file ? "comment-attachments/test.webp" : null,
+        file ? "image/webp" : null,
+        file ? 10 : null,
+        spoiler,
+      );
+      database.sqlite
+        .prepare("UPDATE ugc_submissions SET revision=? WHERE id='root'")
+        .run(revision);
+    }
+    for (const [headers, id, spoiler] of [
+      [undefined, "B", published],
+      [viewerHeaders, "C", pending],
+    ] as const) {
+      const list = (await (await request("/comments?markerId=marker-1", headers)).json()) as {
+        items: { snapshotId: string; attachment?: { spoiler: boolean } }[];
+      };
+      const context = (await (
+        await request("/comments/root?markerId=marker-1", headers)
+      ).json()) as {
+        item: { path: typeof list.items };
+      };
+      for (const root of [list.items[0], context.item.path[0]]) {
+        expect(root.snapshotId).toBe(id);
+        expect(root.attachment).toEqual(
+          spoiler === null ? undefined : { spoiler: Boolean(spoiler) },
+        );
+      }
+    }
+  },
+);
+
 it("keeps public A cached while its author reads pending B with replies and reactions", async () => {
   insertSubmission(database.sqlite, {
     id: "root",

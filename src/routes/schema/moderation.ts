@@ -55,6 +55,7 @@ const managementSnapshotSchema = z.object({
   reviewVersion: z.number(),
   content: z.string().nullable(),
   filePath: z.string().nullable(),
+  attachmentSpoiler: z.boolean().nullable(),
   mimeType: z.string().nullable(),
   sizeBytes: z.number().nullable(),
   reviewStatus: reviewStatusSchema,

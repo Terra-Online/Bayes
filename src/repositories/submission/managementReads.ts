@@ -7,6 +7,7 @@ export interface ManagementSnapshot {
   reviewVersion: number;
   content: string | null;
   filePath: string | null;
+  attachmentSpoiler: boolean | null;
   mimeType: string | null;
   sizeBytes: number | null;
   reviewStatus: SnapshotReviewStatus;
@@ -84,6 +85,7 @@ const snapshot = (
   alias: string,
 ) => `json_object('snapshotId',${alias}.id,'revision',${alias}.revision,
   'content',${alias}.content,'filePath',${alias}.file_path,'mimeType',${alias}.mime_type,
+  'attachmentSpoiler',json(CASE ${alias}.attachment_spoiler WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE 'null' END),
   'sizeBytes',${alias}.size_bytes,'reviewStatus',${alias}.review_status,'reviewVersion',${alias}.review_version,'createdAt',${alias}.created_at)`;
 // One coherent record selects frontier/public content and their IDs together.
 const selection = `WITH management AS (SELECT

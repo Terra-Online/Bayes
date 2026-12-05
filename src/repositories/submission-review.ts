@@ -7,7 +7,7 @@ export async function listAllImageFilePaths(db: D1Database): Promise<string[]> {
       .prepare(
         `SELECT DISTINCT file_path
          FROM ugc_snapshots
-         WHERE kind = 'image'
+         WHERE (kind = 'image' OR attachment_spoiler IS NOT NULL)
            AND file_path IS NOT NULL
            AND file_path > ?1
          ORDER BY file_path ASC
