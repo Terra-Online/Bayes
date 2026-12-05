@@ -6,15 +6,16 @@ import { rateLimit } from "@/middleware/rate-limit";
 import { operation, sessionSecurity } from "@/routes/openapi/operation";
 import * as docs from "@/routes/schema/uploads";
 import { commentEditSchema, commentSubmissionSchema } from "@/routes/schema/uploads";
+import type { AttachmentChange } from "@/services/ugc/contract/commentAttachment";
 import { flagSubmission, unflagSubmission } from "@/services/ugc/interact/flags";
 import { voteComment } from "@/services/ugc/interact/votes";
 import { deleteSubmissionByAuthor } from "@/services/ugc/owner/deletion";
-import { editComment } from "@/services/ugc/owner/edits";
+import { checkAttachmentReplacement, editComment } from "@/services/ugc/owner/edits";
 import { storeCommentAttachment } from "@/services/ugc/submission/commentAttachment";
 import { submitComment } from "@/services/ugc/submission/create";
 import type { AppEnv } from "@/types/app";
 
-import { commentWriteBody, readCommentWriteBody } from "./commentWriteBody";
+import { commentWriteBody, limitCommentUpload, readCommentWriteBody } from "./commentWriteBody";
 import { requireActiveUser, requireUploadsEnabled } from "./middleware";
 
 export function createRoutes() {
@@ -32,10 +33,11 @@ export function createRoutes() {
       requireActiveUser,
       requireUploadsEnabled,
       rateLimit("upload"),
+      limitCommentUpload,
       async (c) => {
         const user = c.get("authUser");
 
-        const body = await readCommentWriteBody(c.req, false);
+        const body = await readCommentWriteBody(c.req, false, user.publicUid);
         const parsed = commentSubmissionSchema.safeParse(body.payload);
         if (!parsed.success) {
           throw new ApiError(
@@ -46,18 +48,13 @@ export function createRoutes() {
           );
         }
 
-        const attachment = body.file
-          ? {
-              ...(await storeCommentAttachment(
-                c.env,
-                body.file,
-                c.req.raw.signal,
-                c.get("requestId"),
-              )),
-              spoiler: body.spoiler,
-            }
-          : undefined;
-        const result = await submitComment(c.env, { actor: user, ...parsed.data, attachment });
+        const result = await submitComment(c.env, {
+          actor: user,
+          ...parsed.data,
+          attachment: body.file ? { file: body.file, spoiler: body.spoiler } : undefined,
+          signal: c.req.raw.signal,
+          requestId: c.get("requestId"),
+        });
         return c.json({ ok: true, ...result } satisfies z.output<typeof docs.commentCreatedSchema>);
       },
     )
@@ -157,15 +154,16 @@ export function createRoutes() {
         requestBody: commentWriteBody(true),
         response: docs.commentEditedSchema,
         description:
-          "Requires ownership or administrator permission and the current approved parentSnapshotId. Existing reports are retained. COMMENT_EDIT_CONFLICT (409) means the comment changed or is no longer editable; refresh and reconcile before resubmitting.",
+          "Requires the current approved parentSnapshotId. Only the uploader can change a screenshot or its spoiler flag. Administrators may edit the text. Existing reports are retained. COMMENT_EDIT_CONFLICT (409) means the comment changed or is no longer editable; refresh and reconcile before resubmitting.",
       }),
       requireActiveUser,
       requireUploadsEnabled,
       rateLimit("upload"),
+      limitCommentUpload,
       async (c) => {
         const user = c.get("authUser");
         const submissionId = c.req.param("id");
-        const body = await readCommentWriteBody(c.req, true);
+        const body = await readCommentWriteBody(c.req, true, user.publicUid);
         const parsed = commentEditSchema.safeParse(body.payload);
         if (!parsed.success) {
           throw new ApiError(
@@ -176,17 +174,24 @@ export function createRoutes() {
           );
         }
 
-        const attachment = body.file
-          ? {
-              image: await storeCommentAttachment(
-                c.env,
-                body.file,
-                c.req.raw.signal,
-                c.get("requestId"),
-              ),
-              spoiler: body.spoiler,
-            }
-          : parsed.data.attachment;
+        let attachment: AttachmentChange | undefined = parsed.data.attachment;
+        if (body.file) {
+          await checkAttachmentReplacement(
+            c.env.DB,
+            submissionId,
+            user.uid,
+            parsed.data.parentSnapshotId,
+          );
+          attachment = {
+            image: await storeCommentAttachment(
+              c.env,
+              body.file,
+              c.req.raw.signal,
+              c.get("requestId"),
+            ),
+            spoiler: body.spoiler,
+          };
+        }
         const result = await editComment(
           { bindings: c.env, defer: (task) => c.executionCtx.waitUntil(task) },
           { actor: user, submissionId, ...parsed.data, attachment },

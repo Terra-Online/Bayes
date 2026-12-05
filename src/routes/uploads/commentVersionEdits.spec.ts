@@ -1,3 +1,4 @@
+import { getRandom } from "@cloudflare/containers";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { createApp } from "@/app";
@@ -175,6 +176,82 @@ it("publishes one reply screenshot per approved version and restricts spoiler ed
   expect((await request(asset(pending.snapshotId))).status).toBe(404);
 });
 
+it.each([true, false])(
+  "bounds the multipart body before storing a screenshot (declared length: %s)",
+  async (declared) => {
+    mocks.bindings.MAX_UPLOAD_BYTES = "64";
+    const form = new FormData();
+    form.set("content", "Solution");
+    form.set(
+      "file",
+      new File([new Uint8Array(70 * 1024)], "solution.webp", { type: "image/webp" }),
+    );
+    form.set("markerId", "marker-1");
+    form.set("poiHash", "hash");
+    form.set("poiType", "poi");
+    const response = await request("/comments", {
+      method: "POST",
+      headers: declared ? { ...author, "content-length": "75000" } : author,
+      body: form,
+    });
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({ error: { code: "UPLOAD_SIZE_INVALID" } });
+    expect(mocks.ugcBucket.put).not.toHaveBeenCalled();
+  },
+);
+
+it("checks the uploader and current version before processing a replacement", async () => {
+  const form = new FormData();
+  form.set("file", new File(["image"], "replacement.jpg", { type: "image/jpeg" }));
+  form.set("content", "Updated solution");
+  form.set("parentSnapshotId", "A");
+  const replace = (headers: SessionHeaders) =>
+    request("/comments/comment/edit", { method: "POST", headers, body: form });
+  expect((await replace(admin)).status).toBe(403);
+  form.set("parentSnapshotId", "previous");
+  expect((await replace(author)).status).toBe(409);
+  expect(getRandom).not.toHaveBeenCalled();
+  expect(mocks.ugcBucket.put).not.toHaveBeenCalled();
+});
+
+it("rejects a prepared screenshot if the authenticated account changed", async () => {
+  const form = new FormData();
+  form.set("file", new File(["image"], "solution.webp", { type: "image/webp" }));
+  form.set("content", "Solution");
+  form.set("expectedPublicUid", "another-account");
+  form.set("markerId", "marker-1");
+  form.set("poiHash", "hash");
+  form.set("poiType", "poi");
+  form.set("parentSnapshotId", "A");
+  for (const path of ["/comments", "/comments/comment/edit"]) {
+    const response = await request(path, { method: "POST", headers: author, body: form });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: { code: "COMMENT_ACCOUNT_CHANGED" } });
+  }
+  expect(mocks.ugcBucket.put).not.toHaveBeenCalled();
+  expect(mocks.autoModerationQueue.send).not.toHaveBeenCalled();
+});
+
+it("discards a replacement if the baseline changes while the file is being stored", async () => {
+  mocks.ugcBucket.put.mockImplementation(async (key) => {
+    database.sqlite.prepare("UPDATE ugc_snapshots SET review_status='rejected' WHERE id='A'").run();
+    return createMockR2Object({ key, size: 5 });
+  });
+  mocks.ugcBucket.delete.mockResolvedValue(undefined);
+  const form = new FormData();
+  form.set("file", new File(["image"], "replacement.webp", { type: "image/webp" }));
+  form.set("content", "Updated solution");
+  form.set("parentSnapshotId", "A");
+  const response = await request("/comments/comment/edit", {
+    method: "POST",
+    headers: author,
+    body: form,
+  });
+  expect(response.status).toBe(409);
+  expect(mocks.ugcBucket.delete).toHaveBeenCalledWith(mocks.ugcBucket.put.mock.calls[0][0]);
+  expect(mocks.autoModerationQueue.send).not.toHaveBeenCalled();
+});
+
 it.each([
   { operation: "create", committed: false },
   { operation: "edit", committed: false },
@@ -206,7 +283,7 @@ it.each([
       headers: author,
       body: form,
     });
-    expect(response.status).toBe(500);
+    expect(response.status).toBe(operation === "create" && committed ? 200 : 500);
     expect(mocks.ugcBucket.put).toHaveBeenCalledTimes(1);
     const [key] = mocks.ugcBucket.put.mock.calls[0];
     const snapshot = database.sqlite
@@ -221,6 +298,165 @@ it.each([
     }
   },
 );
+
+function screenshotReply(clientRequestId: string) {
+  const form = new FormData();
+  form.set("clientRequestId", clientRequestId);
+  form.set("content", "Solution");
+  form.set("file", new File(["answer"], "answer.webp", { type: "image/webp" }));
+  form.set("spoiler", "true");
+  form.set("markerId", "marker-1");
+  form.set("poiHash", "hash");
+  form.set("poiType", "poi");
+  form.set("parentId", "comment");
+  return form;
+}
+
+it("replays a committed screenshot receipt and recovers queue delivery without another upload", async () => {
+  const key = crypto.randomUUID();
+  mocks.autoModerationQueue.send.mockRejectedValueOnce(new Error("queue unavailable"));
+  mocks.ugcBucket.put.mockImplementationOnce(async (path) => {
+    vi.spyOn(database.db, "batch").mockImplementationOnce(async (statements) => {
+      await database.batch(statements);
+      throw new Error("D1 response lost after commit");
+    });
+    return createMockR2Object({ key: path, size: 6 });
+  });
+  const post = () =>
+    request("/comments", { method: "POST", headers: author, body: screenshotReply(key) });
+  const first = await post();
+  expect(first.status).toBe(200);
+  const receipt = (await first.json()) as { submission: { id: string; snapshotId: string } };
+  expect(receipt.submission).toMatchObject({
+    parentId: "comment",
+    depth: 1,
+    attachment: { spoiler: true },
+  });
+  const second = await post();
+  expect(await second.json()).toEqual(receipt);
+  expect(mocks.autoModerationQueue.send).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      submissionId: receipt.submission.id,
+      snapshotId: receipt.submission.snapshotId,
+    }),
+  );
+  expect(await (await post()).json()).toEqual(receipt);
+  expect(mocks.autoModerationQueue.send).toHaveBeenCalledTimes(2);
+  expect(mocks.ugcBucket.put).toHaveBeenCalledTimes(1);
+  expect(mocks.ugcBucket.delete).not.toHaveBeenCalled();
+  expect(
+    database.sqlite.prepare("SELECT id FROM ugc_submissions WHERE client_request_id=?").all(key),
+  ).toEqual([{ id: receipt.submission.id }]);
+});
+
+it("reconciles the next retry when D1 cannot confirm a committed upload on the first request", async () => {
+  const key = crypto.randomUUID();
+  mocks.ugcBucket.put.mockImplementationOnce(async (path) => {
+    vi.spyOn(database.db, "batch").mockImplementationOnce(async (statements) => {
+      await database.batch(statements);
+      database.hooks.beforeQuery = (sql) => {
+        if (sql.includes("AS needsModeration")) {
+          database.hooks.beforeQuery = undefined;
+          throw new Error("receipt read unavailable");
+        }
+      };
+      throw new Error("D1 response lost after commit");
+    });
+    return createMockR2Object({ key: path, size: 6 });
+  });
+  const post = () =>
+    request("/comments", { method: "POST", headers: author, body: screenshotReply(key) });
+  expect((await post()).status).toBe(500);
+  expect(mocks.autoModerationQueue.send).not.toHaveBeenCalled();
+  const retry = await post();
+  expect(retry.status).toBe(200);
+  const { submission } = (await retry.json()) as { submission: { id: string; snapshotId: string } };
+  expect(
+    database.sqlite.prepare("SELECT id FROM ugc_submissions WHERE client_request_id=?").all(key),
+  ).toEqual([{ id: submission.id }]);
+  expect(mocks.ugcBucket.put).toHaveBeenCalledTimes(1);
+  expect(mocks.ugcBucket.delete).not.toHaveBeenCalled();
+  expect(mocks.autoModerationQueue.send).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      submissionId: submission.id,
+      snapshotId: submission.snapshotId,
+    }),
+  );
+});
+
+it.each([false, true])(
+  "keeps one screenshot during concurrent retries (parent deleted after first insert: %s)",
+  async (deleteParent) => {
+    const key = crypto.randomUUID();
+    let release!: () => void;
+    const bothStored = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let count = 0;
+    mocks.ugcBucket.put.mockImplementation(async (path) => {
+      if (++count === 2) {
+        if (deleteParent) {
+          vi.spyOn(database.db, "batch").mockImplementationOnce(
+            async <T>(statements: D1PreparedStatement[]) => {
+              const result = await database.batch<T>(statements);
+              database.sqlite.exec(
+                "UPDATE ugc_submissions SET deleted_at='removed',deleted_by=user_id WHERE id='comment'",
+              );
+              return result;
+            },
+          );
+        }
+        release();
+      }
+      await bothStored;
+      return createMockR2Object({ key: path, size: 6 });
+    });
+    mocks.ugcBucket.delete.mockResolvedValue(undefined);
+    const responses = await Promise.all([
+      request("/comments", { method: "POST", headers: author, body: screenshotReply(key) }),
+      request("/comments", { method: "POST", headers: author, body: screenshotReply(key) }),
+    ]);
+    expect(responses.map((response) => response.status)).toEqual([200, 200]);
+    const [one, two] = await Promise.all(responses.map((response) => response.json()));
+    expect(one).toEqual(two);
+    const saved = database.sqlite
+      .prepare("SELECT file_path FROM ugc_snapshots WHERE file_path IS NOT NULL")
+      .all();
+    expect(saved).toHaveLength(1);
+    expect(mocks.ugcBucket.delete).toHaveBeenCalledTimes(1);
+    const [discarded] = mocks.ugcBucket.delete.mock.calls[0];
+    expect(discarded).not.toEqual(saved[0].file_path);
+    expect(mocks.ugcBucket.put.mock.calls.map(([path]) => path).sort()).toEqual(
+      [saved[0].file_path, discarded].sort(),
+    );
+  },
+);
+
+it("scopes JSON comment request IDs to the uploader and returns the original acceptance on replay", async () => {
+  const key = crypto.randomUUID();
+  const post = (headers: SessionHeaders, text: string) =>
+    request("/comments", {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({
+        clientRequestId: key,
+        markerId: "marker-1",
+        poiHash: "hash",
+        poiType: "poi",
+        content: text,
+      }),
+    });
+  const first = (await (await post(author, "First")).json()) as {
+    submission: { id: string; snapshotId: string };
+  };
+  database.sqlite
+    .prepare("UPDATE ugc_snapshots SET review_status='approved' WHERE id=?")
+    .run(first.submission.snapshotId);
+  expect(await (await post(author, "First")).json()).toEqual(first);
+  const second = (await (await post(reviewer, "Other author")).json()) as typeof first;
+  expect(second.submission.id).not.toBe(first.submission.id);
+  expect(mocks.autoModerationQueue.send).toHaveBeenCalledTimes(2);
+});
 
 it("appends normalized content, queues the committed version and preserves author and flags", async () => {
   database.sqlite.exec(

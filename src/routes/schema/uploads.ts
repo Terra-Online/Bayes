@@ -28,6 +28,12 @@ export const imageUploadFieldsSchema = z.object({
 });
 
 export const commentSubmissionSchema = z.object({
+  clientRequestId: z
+    .uuid()
+    .optional()
+    .describe(
+      "One UUID per new draft, scoped to its uploader. Reuse it on retry to receive the original submission receipt. Use a new UUID for a changed draft.",
+    ),
   markerId: z.string().min(1).max(128),
   poiHash: z.string().min(1).max(128),
   poiType: z.string().min(1).max(128),

@@ -1,16 +1,19 @@
 import { nanoid } from "nanoid";
 
 import { ApiError } from "@/lib/errors";
+import { enqueueAutoModeration } from "@/queues/client/autoModeration";
 import { getDuplicateImageMarkerSummary } from "@/repositories/submission-duplicates";
 import {
   createPendingComment,
-  markCommentModerationQueued,
+  findAcceptedComment,
+  type CommentReceipt,
+  type CreateCommentResult,
 } from "@/repositories/submission/createComment";
 import {
   createPendingImage,
   markImageModerationQueued,
 } from "@/repositories/submission/createImage";
-import type { CommentAttachment, StoredImage } from "@/services/ugc/contract/commentAttachment";
+import type { CommentAttachment } from "@/services/ugc/contract/commentAttachment";
 import { UGC_PUBLIC_IMAGE_CACHE_CONTROL } from "@/services/ugc/contract/imageDelivery";
 import type { ImageReadScope } from "@/services/ugc/contract/imageScope";
 import type { AuthUser, Bindings } from "@/types/app";
@@ -18,6 +21,7 @@ import type { AuthUser, Bindings } from "@/types/app";
 import {
   discardCommentAttachment,
   discardUnreferencedCommentAttachment,
+  storeCommentAttachment,
 } from "./commentAttachment";
 import { buildUploadObjectKey } from "./imagePreparation";
 import { prepareImage } from "./prepareImage";
@@ -42,30 +46,70 @@ interface SubmitCommentInput {
   poiType: string;
   content: string;
   parentId?: string;
-  attachment?: CommentAttachment & StoredImage;
+  clientRequestId?: string;
+  attachment?: CommentAttachment & { file: File };
+  signal: AbortSignal;
+  requestId?: string;
 }
 
 export async function submitComment(bindings: Bindings, input: SubmitCommentInput) {
+  const { clientRequestId } = input;
+  if (clientRequestId) {
+    const receipt = await findAcceptedComment(bindings.DB, input.actor.uid, { clientRequestId });
+    if (receipt) {
+      return acknowledgeComment(bindings, receipt, true);
+    }
+  }
+
   const submissionId = nanoid(18);
-  const snapshotId = nanoid(12);
-  const poiType = normalizePoiField(input.poiType);
-  const poiHash = normalizePoiField(input.poiHash);
+  const attachment = input.attachment && {
+    ...(await storeCommentAttachment(
+      bindings,
+      input.attachment.file,
+      input.signal,
+      input.requestId,
+    )),
+    spoiler: input.attachment.spoiler,
+  };
   const created = await createPendingComment(bindings.DB, {
     id: submissionId,
-    snapshotId,
+    snapshotId: nanoid(12),
+    clientRequestId,
     userId: input.actor.uid,
     markerId: input.markerId,
-    poiHash,
-    poiType,
+    poiHash: normalizePoiField(input.poiHash),
+    poiType: normalizePoiField(input.poiType),
     content: input.content.trim(),
     parentId: input.parentId,
-    attachment: input.attachment,
-  }).catch(async (error: unknown) => {
-    await discardUnreferencedCommentAttachment(bindings, input.attachment?.filePath);
-    throw error;
+    attachment,
+  }).catch(async (error: unknown): Promise<CreateCommentResult> => {
+    // A simultaneous retry may have won the unique key, or D1 may have committed
+    // our own transaction before losing the response. Both have a durable receipt.
+    const lookup = clientRequestId ? { clientRequestId } : { submissionId };
+    const receipt = await findAcceptedComment(bindings.DB, input.actor.uid, lookup).catch(
+      () => null,
+    );
+    if (!receipt) {
+      await discardUnreferencedCommentAttachment(bindings, attachment?.filePath);
+      throw error;
+    }
+    if (attachment && receipt.filePath !== attachment.filePath) {
+      await discardCommentAttachment(bindings, attachment.filePath);
+    }
+    return { outcome: "created", receipt };
   });
-  if (created.outcome !== "created" && input.attachment) {
-    await discardCommentAttachment(bindings, input.attachment.filePath);
+  if (created.outcome === "created") {
+    return acknowledgeComment(bindings, created.receipt, Boolean(attachment || clientRequestId));
+  }
+  if (attachment) {
+    await discardCommentAttachment(bindings, attachment.filePath);
+  }
+  // The parent can disappear after a concurrent copy of this reply is accepted.
+  if (clientRequestId) {
+    const receipt = await findAcceptedComment(bindings.DB, input.actor.uid, { clientRequestId });
+    if (receipt) {
+      return acknowledgeComment(bindings, receipt, true);
+    }
   }
   if (created.outcome === "parent_missing") {
     throw new ApiError(404, "PARENT_COMMENT_NOT_FOUND", "Parent comment was not found.");
@@ -77,52 +121,37 @@ export async function submitComment(bindings: Bindings, input: SubmitCommentInpu
       "Parent comment belongs to a different POI.",
     );
   }
-  if (created.outcome !== "created") {
-    throw new ApiError(
-      409,
-      "PARENT_COMMENT_NOT_VISIBLE",
-      "Replies can only target visible comments.",
+  throw new ApiError(
+    409,
+    "PARENT_COMMENT_NOT_VISIBLE",
+    "Replies can only target visible comments.",
+  );
+}
+
+async function acknowledgeComment(
+  bindings: Bindings,
+  receipt: CommentReceipt,
+  allowQueueBackfill: boolean,
+) {
+  if (receipt.needsModeration) {
+    await enqueueAutoModeration(bindings, receipt.id, receipt.snapshotId).catch(
+      (error: unknown) => {
+        if (!allowQueueBackfill) {
+          throw error;
+        }
+        console.warn("comment moderation enqueue deferred to backfill", receipt.id, error);
+      },
     );
   }
-  const queuedAt = new Date().toISOString();
-  const queued = await bindings.OEM_MODERATION_Q.send({
-    type: "moderation",
-    submissionId: created.id,
-    snapshotId: created.snapshotId,
-    source: "upload",
-    queuedAt,
-  })
-    .then(() => true)
-    .catch((error: unknown) => {
-      // The snapshot already exists. Backfill can enqueue it without a duplicate upload.
-      if (!input.attachment) {
-        throw error;
-      }
-      console.warn("comment attachment moderation enqueue failed", created.id, error);
-      return false;
-    });
-  if (queued) {
-    await markCommentModerationQueued(bindings.DB, {
-      submissionId: created.id,
-      snapshotId: created.snapshotId,
-      queuedAt,
-    }).catch((error) => {
-      console.warn("moderation queued marker update failed", {
-        submissionId: created.id,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
-  }
-
   return {
     submission: {
-      id: submissionId,
-      markerId: input.markerId,
-      parentId: created.parentId,
-      depth: created.depth,
+      id: receipt.id,
+      markerId: receipt.markerId,
+      parentId: receipt.parentId,
+      depth: receipt.depth,
       status: "pending_openai" as const,
-      snapshotId,
-      ...(input.attachment ? { attachment: { spoiler: input.attachment.spoiler } } : {}),
+      snapshotId: receipt.snapshotId,
+      ...(receipt.spoiler === null ? {} : { attachment: { spoiler: Boolean(receipt.spoiler) } }),
     },
   };
 }
