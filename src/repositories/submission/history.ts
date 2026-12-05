@@ -84,6 +84,7 @@ export async function listHistoricalSnapshots(
 ) {
   const result = await db
     .prepare(`SELECT id AS snapshotId,revision,content,file_path AS filePath,
+    attachment_spoiler AS attachmentSpoiler,
     mime_type AS mimeType,size_bytes AS sizeBytes,review_status AS reviewStatus,
     review_version AS reviewVersion,creator_user_id AS creatorUserId,creation_source AS creationSource,
     baseline_snapshot_id AS baselineSnapshotId,source_snapshot_id AS sourceSnapshotId,
@@ -91,8 +92,12 @@ export async function listHistoricalSnapshots(
     FROM ugc_snapshots WHERE submission_id=?1 AND (?2 IS NULL OR revision<?2)
     ORDER BY revision DESC LIMIT ?3`)
     .bind(input.submissionId, input.beforeRevision ?? null, input.limit + 1)
-    .all<HistoricalSnapshot>();
-  const items = result.results.slice(0, input.limit);
+    .all<Omit<HistoricalSnapshot, "attachmentSpoiler"> & { attachmentSpoiler: number | null }>();
+  const items = result.results.slice(0, input.limit).map((snapshot) => ({
+    ...snapshot,
+    attachmentSpoiler:
+      snapshot.attachmentSpoiler === null ? null : Boolean(snapshot.attachmentSpoiler),
+  }));
   return {
     items,
     nextBeforeRevision: result.results.length > input.limit ? items.at(-1)!.revision : null,

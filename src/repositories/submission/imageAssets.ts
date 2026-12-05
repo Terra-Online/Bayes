@@ -82,3 +82,14 @@ export async function hasSnapshotForFile(db: D1Database, filePath: string): Prom
     .first();
   return snapshot !== null;
 }
+
+export async function getPendingCommentAttachment(db: D1Database, id: string, snapshotId: string) {
+  return db
+    .prepare(`SELECT r.file_path AS filePath,r.mime_type AS mimeType
+    FROM ugc_submissions s
+    JOIN ugc_snapshots r ON r.submission_id=s.id AND r.revision=s.revision
+    WHERE s.id=?1 AND r.id=?2 AND s.kind='comment' AND s.deleted_at IS NULL
+      AND r.review_status IN ('pending_openai','pending_audit') AND r.attachment_spoiler IS NOT NULL`)
+    .bind(id, snapshotId)
+    .first<{ filePath: string; mimeType: string | null }>();
+}
