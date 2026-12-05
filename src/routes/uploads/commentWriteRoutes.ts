@@ -10,9 +10,11 @@ import { flagSubmission, unflagSubmission } from "@/services/ugc/interact/flags"
 import { voteComment } from "@/services/ugc/interact/votes";
 import { deleteSubmissionByAuthor } from "@/services/ugc/owner/deletion";
 import { editComment } from "@/services/ugc/owner/edits";
+import { storeCommentAttachment } from "@/services/ugc/submission/commentAttachment";
 import { submitComment } from "@/services/ugc/submission/create";
 import type { AppEnv } from "@/types/app";
 
+import { commentWriteBody, readCommentWriteBody } from "./commentWriteBody";
 import { requireActiveUser, requireUploadsEnabled } from "./middleware";
 
 export function createRoutes() {
@@ -22,7 +24,7 @@ export function createRoutes() {
       operation("submitComment", "Comments", "Submit a comment for moderation", {
         errors: [404, 409, 429, 503],
         security: sessionSecurity,
-        body: docs.commentSubmissionSchema,
+        requestBody: commentWriteBody(false),
         response: docs.commentCreatedSchema,
         description:
           "Active user and unlocked uploads required. Acceptance does not imply publication.",
@@ -33,7 +35,8 @@ export function createRoutes() {
       async (c) => {
         const user = c.get("authUser");
 
-        const parsed = commentSubmissionSchema.safeParse(await c.req.json().catch(() => null));
+        const body = await readCommentWriteBody(c.req, false);
+        const parsed = commentSubmissionSchema.safeParse(body.payload);
         if (!parsed.success) {
           throw new ApiError(
             422,
@@ -43,7 +46,18 @@ export function createRoutes() {
           );
         }
 
-        const result = await submitComment(c.env, { actor: user, ...parsed.data });
+        const attachment = body.file
+          ? {
+              ...(await storeCommentAttachment(
+                c.env,
+                body.file,
+                c.req.raw.signal,
+                c.get("requestId"),
+              )),
+              spoiler: body.spoiler,
+            }
+          : undefined;
+        const result = await submitComment(c.env, { actor: user, ...parsed.data, attachment });
         return c.json({ ok: true, ...result } satisfies z.output<typeof docs.commentCreatedSchema>);
       },
     )
@@ -140,7 +154,7 @@ export function createRoutes() {
       operation("editComment", "Comments", "Edit a comment", {
         errors: [404, 409, 429, 503],
         security: sessionSecurity,
-        body: docs.commentEditSchema,
+        requestBody: commentWriteBody(true),
         response: docs.commentEditedSchema,
         description:
           "Requires ownership or administrator permission and the current approved parentSnapshotId. Existing reports are retained. COMMENT_EDIT_CONFLICT (409) means the comment changed or is no longer editable; refresh and reconcile before resubmitting.",
@@ -151,7 +165,8 @@ export function createRoutes() {
       async (c) => {
         const user = c.get("authUser");
         const submissionId = c.req.param("id");
-        const parsed = commentEditSchema.safeParse(await c.req.json().catch(() => null));
+        const body = await readCommentWriteBody(c.req, true);
+        const parsed = commentEditSchema.safeParse(body.payload);
         if (!parsed.success) {
           throw new ApiError(
             422,
@@ -161,9 +176,20 @@ export function createRoutes() {
           );
         }
 
+        const attachment = body.file
+          ? {
+              image: await storeCommentAttachment(
+                c.env,
+                body.file,
+                c.req.raw.signal,
+                c.get("requestId"),
+              ),
+              spoiler: body.spoiler,
+            }
+          : parsed.data.attachment;
         const result = await editComment(
           { bindings: c.env, defer: (task) => c.executionCtx.waitUntil(task) },
-          { actor: user, submissionId, ...parsed.data },
+          { actor: user, submissionId, ...parsed.data, attachment },
         );
         return c.json({ ok: true, ...result } satisfies z.output<typeof docs.commentEditedSchema>);
       },

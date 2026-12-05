@@ -102,7 +102,7 @@ export async function listHistoricalSnapshots(
 export async function getHistoricalImage(db: D1Database, submissionId: string, snapshotId: string) {
   return db
     .prepare(`SELECT file_path AS filePath,mime_type AS mimeType FROM ugc_snapshots
-    WHERE submission_id=?1 AND id=?2 AND kind='image'`)
+    WHERE submission_id=?1 AND id=?2 AND (kind='image' OR attachment_spoiler IS NOT NULL)`)
     .bind(submissionId, snapshotId)
     .first<{ filePath: string; mimeType: string | null }>();
 }

@@ -1,3 +1,5 @@
+import type { CommentAttachment, StoredImage } from "@/services/ugc/contract/commentAttachment";
+
 export interface NewCommentSubmission {
   id: string;
   snapshotId: string;
@@ -7,6 +9,7 @@ export interface NewCommentSubmission {
   poiType: string;
   content: string;
   parentId?: string;
+  attachment?: CommentAttachment & StoredImage;
 }
 
 export type CreateCommentResult =
@@ -48,10 +51,21 @@ export async function createPendingComment(
     identity,
     db
       .prepare(`INSERT INTO ugc_snapshots
-      (id,submission_id,kind,revision,content,review_status,creator_user_id,created_at)
-      SELECT ?1,id,'comment',1,?3,'pending_openai',?4,?5
+      (id,submission_id,kind,revision,content,review_status,creator_user_id,created_at,
+       file_path,mime_type,size_bytes,attachment_spoiler)
+      SELECT ?1,id,'comment',1,?3,'pending_openai',?4,?5,?6,?7,?8,?9
       FROM ugc_submissions WHERE id=?2`)
-      .bind(input.snapshotId, input.id, input.content, input.userId, createdAt),
+      .bind(
+        input.snapshotId,
+        input.id,
+        input.content,
+        input.userId,
+        createdAt,
+        input.attachment?.filePath ?? null,
+        input.attachment?.mimeType ?? null,
+        input.attachment?.sizeBytes ?? null,
+        input.attachment ? Number(input.attachment.spoiler) : null,
+      ),
     ...(input.parentId
       ? [
           db

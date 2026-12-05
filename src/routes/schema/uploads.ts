@@ -35,6 +35,8 @@ export const commentSubmissionSchema = z.object({
   parentId: z.string().min(1).max(64).optional(),
 });
 
+export const commentAttachmentSchema = z.object({ spoiler: z.boolean() });
+
 export const commentEditSchema = z.object({
   parentSnapshotId: z
     .string()
@@ -44,6 +46,12 @@ export const commentEditSchema = z.object({
       "Approved snapshot on which this edit is based. On COMMENT_EDIT_CONFLICT, refresh the comment and reconcile before resubmitting.",
     ),
   content: commentContentSchema,
+  attachment: commentAttachmentSchema
+    .nullable()
+    .optional()
+    .describe(
+      "Omit to keep the attachment, use null to remove it, or supply its spoiler state. Only the uploader may change an attachment.",
+    ),
 });
 
 export const commentTranslationSchema = z.object({
@@ -105,6 +113,7 @@ const commentFields = {
   poiHash: z.string(),
   poiType: z.string(),
   content: z.string(),
+  attachment: commentAttachmentSchema.optional(),
   author: z
     .object({
       nickname: z.string(),
@@ -222,6 +231,7 @@ export const commentCreatedSchema = z.object({
     depth: z.number(),
     status: z.literal("pending_openai"),
     snapshotId: z.string(),
+    attachment: commentAttachmentSchema.optional(),
   }),
 });
 export const commentEditedSchema = commentCreatedSchema.extend({

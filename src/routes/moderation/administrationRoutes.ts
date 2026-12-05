@@ -185,7 +185,8 @@ export function createRoutes() {
       operation("getHistoricalImage", "Moderation", "Read historical image bytes", {
         errors: [404, 409, 422, 429, 503],
         security: sessionSecurity,
-        description: "Administrator-only historical image access; private, no-store.",
+        description:
+          "Administrator-only access to stored images and comment screenshots; private, no-store.",
         responses: {
           200: {
             description: "Private historical image; Content-Type follows the stored MIME type.",

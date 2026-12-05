@@ -1,3 +1,5 @@
+import type { AttachmentChange } from "@/services/ugc/contract/commentAttachment";
+
 import { appendVersion } from "./appendVersion";
 
 export async function appendCommentVersion(
@@ -8,6 +10,7 @@ export async function appendCommentVersion(
     snapshotId: string;
     actorId: string;
     content: string;
+    attachment?: AttachmentChange;
   },
 ) {
   const { content, ...version } = input;

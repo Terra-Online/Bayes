@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { createApp } from "@/app";
 import { runWithAuthRequest } from "@/services/auth/betterAuth";
-import { createMockBindings, type MockBindings } from "@/test/bindings";
+import { createMockBindings, createMockR2Object, type MockBindings } from "@/test/bindings";
 import { createTestDatabase, type TestDatabase } from "@/test/database/createTestDatabase";
 import { insertAuthenticatedUser, type SessionHeaders } from "@/test/fixtures/auth";
 import { insertCommentSnapshot } from "@/test/fixtures/commentSnapshots";
@@ -50,6 +50,7 @@ beforeEach(() => {
   });
   mocks = createMockBindings({ DB: database.db });
   mocks.bindings.LOCK_UPLOAD_ENDPOINTS = "false";
+  mocks.authRateLimit.limit.mockResolvedValue({ success: true });
   mocks.autoModerationQueue.send.mockResolvedValue({
     metadata: { metrics: { backlogCount: 1, backlogBytes: 64 } },
   });
@@ -57,22 +58,169 @@ beforeEach(() => {
 afterEach(() => database.close());
 
 async function edit(body: object, headers = author) {
+  return request("/comments/comment/edit", {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+async function request(path: string, init?: RequestInit) {
   const pending: Promise<unknown>[] = [];
   const response = await runWithAuthRequest(() =>
-    createApp().request(
-      "http://localhost/uploads/v1/comments/comment/edit",
-      {
-        method: "POST",
-        headers: { ...headers, "content-type": "application/json" },
-        body: JSON.stringify(body),
-      },
-      mocks.bindings,
-      { waitUntil: (task: Promise<unknown>) => pending.push(task) } as unknown as ExecutionContext,
-    ),
+    createApp().request("http://localhost/uploads/v1" + path, init, mocks.bindings, {
+      waitUntil: (task: Promise<unknown>) => pending.push(task),
+    } as unknown as ExecutionContext),
   );
   await Promise.all(pending);
   return response;
 }
+
+it("publishes one reply screenshot per approved version and restricts spoiler edits to its uploader", async () => {
+  const file = new File([new Uint8Array([1])], "solution.webp", { type: "image/webp" });
+  const form = new FormData();
+  form.set("markerId", "marker-1");
+  form.set("poiHash", "hash");
+  form.set("poiType", "poi");
+  form.set("content", "Solution here");
+  form.set("parentId", "comment");
+  form.set("spoiler", "true");
+  form.set("file", file);
+  form.append("file", file);
+  expect((await request("/comments", { method: "POST", headers: author, body: form })).status).toBe(
+    422,
+  );
+  expect(mocks.ugcBucket.put).not.toHaveBeenCalled();
+
+  form.set("file", file);
+  mocks.ugcBucket.put.mockImplementation(async (key) => createMockR2Object({ key, size: 1 }));
+  const response = await request("/comments", { method: "POST", headers: author, body: form });
+  expect(response.status).toBe(200);
+  const { submission } = (await response.json()) as {
+    submission: { id: string; snapshotId: string };
+  };
+  expect(submission).toMatchObject({
+    parentId: "comment",
+    attachment: { spoiler: true },
+    status: "pending_openai",
+  });
+  const key = mocks.ugcBucket.put.mock.calls[0][0];
+  mocks.ugcBucket.get.mockImplementation(async () =>
+    Object.assign(
+      new Response("x") as Response & { body: ReadableStream },
+      createMockR2Object({ key, size: 1, httpMetadata: { contentType: "image/webp" } }),
+    ),
+  );
+  const asset = (snapshotId: string) => `/comments/${submission.id}/snapshots/${snapshotId}/file`;
+  const context = `/comments/${submission.id}?markerId=marker-1`;
+  const approve = (snapshotId: string) =>
+    database.sqlite
+      .prepare("UPDATE ugc_snapshots SET review_status='approved' WHERE id=?")
+      .run(snapshotId);
+
+  expect((await request(asset(submission.snapshotId))).status).toBe(404);
+  expect((await request(asset(submission.snapshotId), { headers: author })).status).toBe(200);
+  approve(submission.snapshotId);
+  expect((await request(asset(submission.snapshotId))).headers.get("cache-control")).toBe(
+    "private, no-store",
+  );
+  expect(await (await request(context)).json()).toMatchObject({
+    item: { path: [{ id: "comment" }, { id: submission.id, attachment: { spoiler: true } }] },
+  });
+
+  const unmark = (headers: SessionHeaders) =>
+    request(`/comments/${submission.id}/edit`, {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({
+        content: "Solution here",
+        parentSnapshotId: submission.snapshotId,
+        attachment: { spoiler: false },
+      }),
+    });
+  expect((await unmark(admin)).status).toBe(403);
+  const edited = await unmark(author);
+  expect(edited.status).toBe(200);
+  const { submission: next } = (await edited.json()) as { submission: { snapshotId: string } };
+  expect(next).toMatchObject({ attachment: { spoiler: false }, status: "pending_openai" });
+  expect(next.snapshotId).not.toBe(submission.snapshotId);
+  expect((await request(asset(next.snapshotId))).status).toBe(404);
+  approve(next.snapshotId);
+  expect((await request(asset(submission.snapshotId))).status).toBe(404);
+  expect((await request(asset(next.snapshotId))).status).toBe(200);
+  expect(await (await request(context)).json()).toMatchObject({
+    item: { path: [{ id: "comment" }, { id: submission.id, attachment: { spoiler: false } }] },
+  });
+
+  const adminEdit = await request(`/comments/${submission.id}/edit`, {
+    method: "POST",
+    headers: { ...admin, "content-type": "application/json" },
+    body: JSON.stringify({ content: "Clarified solution", parentSnapshotId: next.snapshotId }),
+  });
+  expect(adminEdit.status).toBe(200);
+  const { submission: pending } = (await adminEdit.json()) as {
+    submission: { snapshotId: string };
+  };
+  expect(pending).toMatchObject({ attachment: { spoiler: false }, status: "pending_openai" });
+  expect((await request(asset(pending.snapshotId), { headers: admin })).status).toBe(200);
+  expect((await request(asset(pending.snapshotId), { headers: reviewer })).status).toBe(404);
+  expect((await request(asset(pending.snapshotId))).status).toBe(404);
+  expect((await request(asset(next.snapshotId))).status).toBe(200);
+  approve(pending.snapshotId);
+  expect((await request(asset(pending.snapshotId))).status).toBe(200);
+
+  expect(
+    (await request(`/comments/${submission.id}`, { method: "DELETE", headers: author })).status,
+  ).toBe(200);
+  expect((await request(asset(pending.snapshotId))).status).toBe(404);
+});
+
+it.each([
+  { operation: "create", committed: false },
+  { operation: "edit", committed: false },
+  { operation: "create", committed: true },
+  { operation: "edit", committed: true },
+])(
+  "cleans up a failed screenshot $operation only when D1 has no reference (committed=$committed)",
+  async ({ operation, committed }) => {
+    const form = new FormData();
+    form.set("content", "Puzzle solution");
+    form.set("file", new File(["image"], "solution.webp", { type: "image/webp" }));
+    form.set("markerId", "marker-1");
+    form.set("poiHash", "hash");
+    form.set("poiType", "poi");
+    form.set("parentSnapshotId", "A");
+    mocks.ugcBucket.put.mockImplementation(async (key) => {
+      vi.spyOn(database.db, "batch").mockImplementationOnce(async (statements) => {
+        if (committed) {
+          await database.batch(statements);
+        }
+        throw new Error("D1 write response unavailable");
+      });
+      return createMockR2Object({ key, size: 5 });
+    });
+    mocks.ugcBucket.delete.mockResolvedValue(undefined);
+
+    const response = await request(operation === "edit" ? "/comments/comment/edit" : "/comments", {
+      method: "POST",
+      headers: author,
+      body: form,
+    });
+    expect(response.status).toBe(500);
+    expect(mocks.ugcBucket.put).toHaveBeenCalledTimes(1);
+    const [key] = mocks.ugcBucket.put.mock.calls[0];
+    const snapshot = database.sqlite
+      .prepare("SELECT content FROM ugc_snapshots WHERE file_path=?")
+      .get(key);
+    if (committed) {
+      expect(snapshot).toEqual({ content: "Puzzle solution" });
+      expect(mocks.ugcBucket.delete).not.toHaveBeenCalled();
+    } else {
+      expect(snapshot).toBeUndefined();
+      expect(mocks.ugcBucket.delete).toHaveBeenCalledExactlyOnceWith(key);
+    }
+  },
+);
 
 it("appends normalized content, queues the committed version and preserves author and flags", async () => {
   database.sqlite.exec(

@@ -1,6 +1,5 @@
 import { nanoid } from "nanoid";
 
-import { getRuntimeConfig } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
 import { getDuplicateImageMarkerSummary } from "@/repositories/submission-duplicates";
 import {
@@ -11,12 +10,17 @@ import {
   createPendingImage,
   markImageModerationQueued,
 } from "@/repositories/submission/createImage";
+import type { CommentAttachment, StoredImage } from "@/services/ugc/contract/commentAttachment";
 import { UGC_PUBLIC_IMAGE_CACHE_CONTROL } from "@/services/ugc/contract/imageDelivery";
 import type { ImageReadScope } from "@/services/ugc/contract/imageScope";
 import type { AuthUser, Bindings } from "@/types/app";
 
-import { buildUploadObjectKey, prepareUploadImageForStorage } from "./imagePreparation";
-import { validateUploadImage } from "./mime";
+import {
+  discardCommentAttachment,
+  discardUnreferencedCommentAttachment,
+} from "./commentAttachment";
+import { buildUploadObjectKey } from "./imagePreparation";
+import { prepareImage } from "./prepareImage";
 
 // Submission input normalization for poiType/poiHash. The normalized values are
 // stored in D1, matched against reply parents, and used in image object keys.
@@ -38,6 +42,7 @@ interface SubmitCommentInput {
   poiType: string;
   content: string;
   parentId?: string;
+  attachment?: CommentAttachment & StoredImage;
 }
 
 export async function submitComment(bindings: Bindings, input: SubmitCommentInput) {
@@ -54,7 +59,14 @@ export async function submitComment(bindings: Bindings, input: SubmitCommentInpu
     poiType,
     content: input.content.trim(),
     parentId: input.parentId,
+    attachment: input.attachment,
+  }).catch(async (error: unknown) => {
+    await discardUnreferencedCommentAttachment(bindings, input.attachment?.filePath);
+    throw error;
   });
+  if (created.outcome !== "created" && input.attachment) {
+    await discardCommentAttachment(bindings, input.attachment.filePath);
+  }
   if (created.outcome === "parent_missing") {
     throw new ApiError(404, "PARENT_COMMENT_NOT_FOUND", "Parent comment was not found.");
   }
@@ -73,23 +85,34 @@ export async function submitComment(bindings: Bindings, input: SubmitCommentInpu
     );
   }
   const queuedAt = new Date().toISOString();
-  await bindings.OEM_MODERATION_Q.send({
+  const queued = await bindings.OEM_MODERATION_Q.send({
     type: "moderation",
     submissionId: created.id,
     snapshotId: created.snapshotId,
     source: "upload",
     queuedAt,
-  });
-  await markCommentModerationQueued(bindings.DB, {
-    submissionId: created.id,
-    snapshotId: created.snapshotId,
-    queuedAt,
-  }).catch((error) => {
-    console.warn("moderation queued marker update failed", {
-      submissionId: created.id,
-      error: error instanceof Error ? error.message : String(error),
+  })
+    .then(() => true)
+    .catch((error: unknown) => {
+      // The snapshot already exists. Backfill can enqueue it without a duplicate upload.
+      if (!input.attachment) {
+        throw error;
+      }
+      console.warn("comment attachment moderation enqueue failed", created.id, error);
+      return false;
     });
-  });
+  if (queued) {
+    await markCommentModerationQueued(bindings.DB, {
+      submissionId: created.id,
+      snapshotId: created.snapshotId,
+      queuedAt,
+    }).catch((error) => {
+      console.warn("moderation queued marker update failed", {
+        submissionId: created.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
 
   return {
     submission: {
@@ -99,6 +122,7 @@ export async function submitComment(bindings: Bindings, input: SubmitCommentInpu
       depth: created.depth,
       status: "pending_openai" as const,
       snapshotId,
+      ...(input.attachment ? { attachment: { spoiler: input.attachment.spoiler } } : {}),
     },
   };
 }
@@ -116,28 +140,7 @@ interface SubmitImageInput {
 }
 
 export async function submitImage(bindings: Bindings, input: SubmitImageInput) {
-  const config = getRuntimeConfig(bindings);
-  const normalizedMime = validateUploadImage(input.file, config);
-  const body = await input.file.arrayBuffer();
-
-  const preparedImage = await prepareUploadImageForStorage({
-    body,
-    mimeType: normalizedMime,
-    transcoder: bindings.OEM_IMG_TRANS,
-    signal: input.signal,
-    requestId: input.requestId,
-  });
-  if (preparedImage.sizeBytes <= 0 || preparedImage.sizeBytes > config.maxUploadBytes) {
-    throw new ApiError(
-      422,
-      "UPLOAD_SIZE_INVALID",
-      "Upload body size is invalid after processing.",
-      {
-        maxBytes: config.maxUploadBytes,
-      },
-    );
-  }
-
+  const preparedImage = await prepareImage(bindings, input.file, input.signal, input.requestId);
   const submissionId = nanoid(18);
   const snapshotId = nanoid(12);
   const poiType = normalizePoiField(input.poiType);
@@ -159,7 +162,7 @@ export async function submitImage(bindings: Bindings, input: SubmitImageInput) {
       cacheControl: UGC_PUBLIC_IMAGE_CACHE_CONTROL,
     },
     customMetadata: {
-      sourceMimeType: normalizedMime,
+      sourceMimeType: preparedImage.sourceMimeType,
       convertedToWebp: preparedImage.converted ? "true" : "false",
     },
   });
