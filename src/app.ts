@@ -11,12 +11,17 @@ import { isLocalBackendUrl } from "./lib/isLocalBackendUrl";
 import { onAppError } from "./middleware/error-handler";
 import { requestIdMiddleware } from "./middleware/request-id";
 import { mountRoutes } from "./routes/route";
+import { restrictNativeRedirectHeaders } from "./services/auth/native/responses";
 import type { AppEnv } from "./types/app";
 
 const DEFAULT_CORS_ORIGINS = [...DEFAULT_FRONTEND_ORIGINS, "https://admin.opendfieldmap.org"];
 
 export function createApp() {
   const app = new Hono<AppEnv>()
+    .use("/auth/v1/*", async (c, next) => {
+      await next();
+      restrictNativeRedirectHeaders(c.req.path, c.res);
+    })
     .use("*", requestIdMiddleware)
     .use(
       "*",

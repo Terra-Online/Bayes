@@ -265,9 +265,17 @@ async function resolveIdentity(
 }
 
 async function loadAuthUser(identity: AuthIdentity, lookup: AuthLookup): Promise<AuthUser> {
-  const profile = await readSessionUser(lookup.env.DB, identity.uid);
+  const authUser = await readSessionAuthUser(lookup.env.DB, identity.uid);
+  storeCompleted(lookup, lookup.cache.users, authUser);
+  return authUser;
+}
 
-  const authUser: AuthUser = {
+export async function readSessionAuthUser(
+  db: D1Database,
+  internalUserId: string,
+): Promise<AuthUser> {
+  const profile = await readSessionUser(db, internalUserId);
+  return {
     uid: profile.uid,
     publicUid: formatPublicUid(profile.uidNumber, profile.uidSuffix),
     role: profile.role,
@@ -278,8 +286,4 @@ async function loadAuthUser(identity: AuthIdentity, lookup: AuthLookup): Promise
     registeredAt: profile.createdAt,
     needsProfileSetup: !profile.nicknameConfirmed,
   };
-
-  storeCompleted(lookup, lookup.cache.users, authUser);
-
-  return authUser;
 }

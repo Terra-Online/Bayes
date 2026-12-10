@@ -12,15 +12,36 @@ import * as schemaCache from "./schemaCache";
 import { wrapDatabaseWithSchemaCache, type SchemaQueryResults } from "./schemaCacheWrapper";
 import { installUserCreation } from "./userCreation";
 
-type AuthInvocation = { onError?: (error: unknown) => void };
+type AuthInvocation = {
+  onError?: (error: unknown) => void;
+  redactLogs?: boolean;
+  waitUntil?: (promise: Promise<unknown>) => void;
+};
 const authInvocation = new AsyncLocalStorage<AuthInvocation>();
+
+export function getAuthWaitUntil() {
+  return authInvocation.getStore()?.waitUntil;
+}
 
 function buildAuth(env: Bindings, schemaQueryResults?: SchemaQueryResults) {
   const options = {
     ...createAuthConfiguration(env),
+    logger: {
+      log: (level, message, ...args) => {
+        if (authInvocation.getStore()?.redactLogs) {
+          return;
+        }
+        const log = level === "error" ? console.error : console.warn;
+        log(`[Better Auth]: ${message}`, ...args);
+      },
+    },
     onAPIError: {
       onError: (error, ctx) => {
-        authInvocation.getStore()?.onError?.(error);
+        const invocation = authInvocation.getStore();
+        invocation?.onError?.(error);
+        if (invocation?.redactLogs) {
+          return;
+        }
         console.error("[better-auth][api-error]", {
           oauthStateStrategy: ctx.oauthConfig.storeStateStrategy,
           hasSession: Boolean(ctx.session),
@@ -38,15 +59,16 @@ function buildAuth(env: Bindings, schemaQueryResults?: SchemaQueryResults) {
 }
 
 type Auth = ReturnType<typeof buildAuth>["auth"];
+type AuthFacade = Auth & { getReadyContext(): Auth["$context"] };
 
-type AuthRuntime = { env: Bindings; auth: Auth; ready: Promise<void>; defaultFacade?: Auth };
+type AuthRuntime = { env: Bindings; auth: Auth; ready: Promise<void>; defaultFacade?: AuthFacade };
 const requestAuthContext = new AsyncLocalStorage<WeakMap<D1Database, AuthRuntime>>();
 
 export function runWithAuthRequest<T>(handler: () => T): T {
   return requestAuthContext.run(new WeakMap(), handler);
 }
 
-export function createAuth(env: Bindings, options?: AuthInvocation): Auth {
+export function createAuth(env: Bindings, options?: AuthInvocation): AuthFacade {
   const runtimesByDB = requestAuthContext.getStore();
   let runtime = runtimesByDB?.get(env.DB);
   if (!runtime || !sameAuthEnvironment(runtime.env, env)) {
@@ -91,7 +113,15 @@ export function createAuth(env: Bindings, options?: AuthInvocation): Auth {
       });
     },
   });
-  const facade = { ...auth, handler, fetch: handler, api };
+  const facade = {
+    ...auth,
+    handler,
+    fetch: handler,
+    api,
+    getReadyContext() {
+      return ready.then(() => auth.$context);
+    },
+  };
   if (!options) {
     runtime.defaultFacade = facade;
   }

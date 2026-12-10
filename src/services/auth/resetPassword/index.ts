@@ -32,6 +32,7 @@ export function requestPasswordReset(
     jsonBody: { email: owned_input.email, redirectTo: owned_input.redirectTo },
     // The payload locale overrides the incoming email-locale header.
     headerOverrides: owned_input.locale ? { "x-oem-locale": owned_input.locale } : undefined,
+    waitUntil: owned_input.waitUntil,
   });
 }
 

@@ -2,6 +2,7 @@ import { getCookies } from "better-auth/cookies";
 
 import { createAuth, invokeBetterAuthHandler } from "@/services/auth/betterAuth";
 import { AUTH_EXCHANGE_CHALLENGE_PARAM } from "@/services/auth/browserSession";
+import { completeNativeOAuth } from "@/services/auth/native/web";
 import {
   isTrustedCallbackUrlForResponse,
   toSafeTrustedUrlLog,
@@ -30,7 +31,15 @@ export async function completeOAuthCallback(
   });
   const response = await invokeBetterAuthHandler(env, input.raw_request, {
     requestId: input.requestId,
+    redactLogs: true,
   });
+  // Native validation errors reach the app error handler before any upstream headers are applied.
+  const native = await completeNativeOAuth(env, url, provider, response, () =>
+    readSessionTokenFromResponse(env, response),
+  );
+  if (native) {
+    return native;
+  }
   const location = response.headers.get("location");
   console.warn("[auth][oauth-callback] response", {
     provider,

@@ -11,6 +11,7 @@ export type RequestPasswordResetInput = PasswordResetContext & {
   email: string;
   redirectTo: string;
   locale?: string;
+  waitUntil?: (promise: Promise<unknown>) => void;
 };
 
 export type ResetPasswordInput = PasswordResetContext & {

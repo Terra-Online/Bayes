@@ -45,6 +45,29 @@ describe("OpenAPI delivery and client contract", () => {
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     const spec = (await response.json()) as Awaited<ReturnType<typeof generateSpecs>>;
     await SwaggerParser.validate(structuredClone(spec));
+    for (const endpoint of [
+      "start",
+      "exchange",
+      "apple/challenge",
+      "apple/exchange",
+      "forget-password",
+    ]) {
+      expect(spec.paths?.[`/auth/v1/native/${endpoint}`]?.post).toMatchObject({
+        tags: ["Accounts"],
+        security: [],
+        responses: { 200: expect.any(Object), 422: expect.any(Object) },
+      });
+    }
+    expect(spec.paths?.["/auth/v1/native/authorize"]?.get).toMatchObject({
+      security: [],
+      responses: { 302: { headers: { Location: { schema: { type: "string" } } } } },
+    });
+    for (const endpoint of ["complete", "error"]) {
+      expect(spec.paths?.[`/auth/v1/native/${endpoint}`]?.get).toMatchObject({
+        security: [],
+        responses: { 400: expect.any(Object) },
+      });
+    }
     expect(spec.paths?.["/locator/heatmap"]?.get?.security).toEqual([]);
     expect(spec.paths).not.toHaveProperty("/locator/heatmap/days");
     expect(spec.paths?.["/locator/heatmap/v1/{epoch}/{scene}/{path}"]?.get).toMatchObject({

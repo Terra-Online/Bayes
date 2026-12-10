@@ -9,7 +9,13 @@ SERVICE_ID_HMAC_SECRET=""
 
 BETTER_AUTH_SECRET=""
 # Override only if you serve Bayes at a different local URL.
+# Social sign-in on a physical device requires a device-reachable BETTER_AUTH_URL
+# registered with the OAuth provider, such as an HTTPS tunnel.
 # BETTER_AUTH_URL="http://127.0.0.1:8787"
+# APPLE_BUNDLE_ID="com.terraonline.oemios"
+# NATIVE_RESET_PASSWORD_URL="https://opendfieldmap.org/reset-password"
+# Native API aliases must use the same HTTP or HTTPS scheme as BETTER_AUTH_URL.
+# NATIVE_API_ORIGINS="http://Canvas-MacBook-Pro.local:8787"
 # Defaults to enabled for a localhost BETTER_AUTH_URL, disabled otherwise.
 # API_DOCS_ENABLED="true"
 

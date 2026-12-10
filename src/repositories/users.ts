@@ -40,6 +40,7 @@ export interface CreateUserInput {
   image: string | null;
   createdAt: Date;
   updatedAt: Date;
+  appleSubject?: string;
   profileCandidates: readonly { nickname: string; uidSuffix: string }[];
 }
 
@@ -192,6 +193,15 @@ export async function getUserByPublicUid(
 
 /** The sequence allocation and complete user row commit or roll back together. */
 export async function createUser(db: D1Database, input: CreateUserInput): Promise<void> {
+  const appleAccount =
+    input.appleSubject === undefined
+      ? []
+      : [
+          db
+            .prepare(`INSERT INTO auth_accounts (id, accountId, providerId, userId, createdAt, updatedAt)
+      VALUES (?1, ?2, 'apple', ?3, ?4, ?4)`)
+            .bind(crypto.randomUUID(), input.appleSubject, input.id, input.createdAt.toISOString()),
+        ];
   for (const profile of input.profileCandidates) {
     try {
       await db.batch([
@@ -214,6 +224,7 @@ export async function createUser(db: D1Database, input: CreateUserInput): Promis
             profile.uidSuffix,
             profile.nickname,
           ),
+        ...appleAccount,
       ]);
       return;
     } catch (error) {

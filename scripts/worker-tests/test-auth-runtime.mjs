@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 
 import { executeNativeSql as sql, migrateNativeDatabase } from "./native-test-database.mjs";
 import { bundleFixture, deferred, Miniflare, root, within } from "./worker-test-runtime.mjs";
@@ -11,6 +14,8 @@ import { bundleFixture, deferred, Miniflare, root, within } from "./worker-test-
 const temporary = await mkdtemp(join(tmpdir(), "bayes-auth-regression-"));
 const secret = "local-runtime-only-secret-at-least-32-characters";
 const authOrigin = "https://api.opendfieldmap.org";
+const apple = await generateKeyPair("RS256", { extractable: true });
+const publicAppleKey = { ...(await exportJWK(apple.publicKey)), alg: "RS256", kid: "local-apple" };
 const migration = await readFile(
   join(root, "migrations/0036_file_path_and_vote_indexes.sql"),
   "utf8",
@@ -50,7 +55,10 @@ async function runtime() {
         return new Response("released");
       },
     },
-    outboundService: () => {
+    outboundService: (request) => {
+      if (request.url === "https://appleid.apple.com/auth/keys") {
+        return Response.json({ keys: [publicAppleKey] });
+      }
       throw new Error("External network is forbidden in this local regression");
     },
   });
@@ -485,8 +493,71 @@ try {
           );
         },
       );
+      await t.test(
+        "native Apple challenge, D1 claim and cookie-only session round-trip",
+        async () => {
+          const post = (path, body) =>
+            worker.dispatchFetch(authOrigin + path, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(body),
+            });
+          const challenge = await post("/auth/v1/native/apple/challenge", {});
+          assert.equal(challenge.status, 200);
+          const { attemptId, nonce, expiresAt } = await challenge.json();
+          assert.match(attemptId, /^[0-9a-f-]{36}$/);
+          assert.match(nonce, /^[A-Za-z0-9_-]{43}$/);
+          assert.ok(Date.parse(expiresAt) > Date.now());
+          const identityToken = await new SignJWT({
+            sub: "local-apple-subject",
+            email: "native-apple@example.test",
+            email_verified: "true",
+            nonce: createHash("sha256").update(nonce).digest("hex"),
+          })
+            .setProtectedHeader({ alg: "RS256", kid: "local-apple" })
+            .setIssuer("https://appleid.apple.com")
+            .setAudience("com.terraonline.oemios")
+            .setIssuedAt()
+            .setExpirationTime("2m")
+            .sign(apple.privateKey);
+          const body = {
+            attemptId,
+            identityToken,
+            authorizationCode: "local-code",
+            fullName: { givenName: "NativeApple" },
+          };
+          const results = await Promise.all([
+            post("/auth/v1/native/apple/exchange", body),
+            post("/auth/v1/native/apple/exchange", body),
+          ]);
+          assert.deepEqual(results.map((result) => result.status).sort(), [200, 400]);
+          const issued = results.find((result) => result.ok);
+          const { user } = await issued.json();
+          assert.equal(user.email, "native-apple@example.test");
+          assert.equal(user.needsProfileSetup, true);
+          assert.equal(issued.headers.get("cache-control"), "private, no-store");
+          assert.equal(issued.headers.getSetCookie().length, 1);
+          const cookie = issued.headers.getSetCookie()[0].split(";", 1)[0];
+          const session = await worker.dispatchFetch(authOrigin + "/auth/v1/session", {
+            headers: { cookie },
+          });
+          assert.equal(session.status, 200);
+          assert.deepEqual(await session.json(), { user });
+          const db = await worker.getD1Database("DB");
+          assert.equal(
+            await db
+              .prepare("SELECT COUNT(*) AS total FROM auth_accounts WHERE providerId = 'apple'")
+              .first("total"),
+            1,
+          );
+        },
+      );
+
       await t.test("user creation rolls back its UID allocation on native D1", async () => {
         const db = await worker.getD1Database("DB");
+        const sequenceBefore = await db
+          .prepare("SELECT MAX(id) FROM user_uid_sequence")
+          .first("MAX(id)");
         await sql(
           db,
           `CREATE TRIGGER reject_new_user BEFORE INSERT ON users
@@ -500,7 +571,10 @@ try {
             .first("COUNT(*)"),
           0,
         );
-        assert.equal(await db.prepare("SELECT MAX(id) FROM user_uid_sequence").first("MAX(id)"), 1);
+        assert.equal(
+          await db.prepare("SELECT MAX(id) FROM user_uid_sequence").first("MAX(id)"),
+          sequenceBefore,
+        );
         await sql(db, "DROP TRIGGER reject_new_user");
         const created = await request("/create-user?email=rollback@example.test");
         assert.equal(created.status, 200, await created.clone().text());
@@ -509,7 +583,7 @@ try {
             "SELECT uid_number, nickname_confirmed FROM users WHERE email = 'rollback@example.test'",
           )
           .first();
-        assert.deepEqual(user, { uid_number: 100002, nickname_confirmed: 0 });
+        assert.deepEqual(user, { uid_number: 100001 + sequenceBefore, nickname_confirmed: 0 });
       });
     } finally {
       current.release();

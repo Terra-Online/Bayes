@@ -6,6 +6,7 @@ import { envOrThrow } from "@/lib/utils";
 import { sendAuthOtpEmail, sendPasswordResetEmail } from "@/services/email";
 import type { Bindings } from "@/types/app";
 
+import { getAuthWaitUntil } from "./createAuth";
 import { pickRequestFromCtx, resolvePreferredEmailLocale } from "./emailLocale";
 import { authCookieOptions, parseAuthTrustedOrigins } from "./origins";
 import { createAuthSocialProviders } from "./providers";
@@ -37,7 +38,17 @@ export function createAuthConfiguration(env: Bindings) {
       resetPasswordTokenExpiresIn: 15 * 60,
       sendResetPassword: async ({ user, url }, request) => {
         const locale = resolvePreferredEmailLocale(env, user, request);
-        await sendPasswordResetEmail(env, { to: user.email, locale, url });
+        const waitUntil = getAuthWaitUntil();
+        const delivery = sendPasswordResetEmail(env, { to: user.email, locale, url });
+        if (waitUntil) {
+          waitUntil(
+            delivery.catch((error) =>
+              console.error("[auth][reset-password] background delivery failed", error),
+            ),
+          );
+          return;
+        }
+        await delivery;
       },
     },
     emailVerification: {

@@ -1,3 +1,4 @@
+import { ApiError, transientDependencyError } from "@/lib/errors";
 import { resolveBrowserSessionHeaders } from "@/services/auth/browserSession";
 import type { Bindings } from "@/types/app";
 
@@ -21,6 +22,8 @@ type BetterAuthRequestOptions = {
   // Routes may have consumed raw_request's JSON body. Use this replacement body instead.
   jsonBody?: object;
   headerOverrides?: Record<string, string>;
+  redactLogs?: boolean;
+  waitUntil?: (promise: Promise<unknown>) => void;
 };
 
 // raw_request is borrowed from the HTTP entrypoint. Do not modify its headers.
@@ -33,7 +36,11 @@ export async function invokeBetterAuthHandler(
   options: BetterAuthRequestOptions,
 ): Promise<Response> {
   const errors: unknown[] = [];
-  const auth = createAuth(env, { onError: (error) => errors.push(error) });
+  const auth = createAuth(env, {
+    onError: (error) => errors.push(error),
+    redactLogs: options.redactLogs,
+    waitUntil: options.waitUntil,
+  });
   const target = new URL(raw_request.url);
   const context: BetterAuthInvocationContext = {
     publicPath: target.pathname,
@@ -76,6 +83,12 @@ export async function invokeBetterAuthHandler(
       if (conflict) {
         return conflict;
       }
+    }
+    if (options.redactLogs) {
+      throw (
+        transientDependencyError(error) ??
+        new ApiError(500, "INTERNAL_ERROR", "Authentication failed.")
+      );
     }
     throw error;
   }

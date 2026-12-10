@@ -38,6 +38,9 @@ export interface Bindings {
   BETTER_AUTH_SECRET?: string;
   SERVICE_ID_HMAC_SECRET?: string;
   BETTER_AUTH_URL?: string;
+  APPLE_BUNDLE_ID?: string;
+  NATIVE_RESET_PASSWORD_URL?: string;
+  NATIVE_API_ORIGINS?: string;
   API_DOCS_ENABLED?: string;
   CORS_ORIGINS?: string;
   TRUSTED_ORIGINS?: string;

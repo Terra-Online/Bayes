@@ -10,7 +10,7 @@ export const linkAccountSchema = z.object({
 });
 
 export const unlinkAccountSchema = z.object({
-  provider: z.enum(["email", "google", "discord", "github"]),
+  provider: z.enum(["email", "google", "discord", "github", "apple"]),
 });
 
 export const sendTemplateOtpSchema = z.object({
@@ -93,6 +93,50 @@ export const sessionResponseSchema = z.object({
     .describe(
       "A replacement session cookie was issued. Request the session again with browser credentials to confirm that the cookie is accepted; confirmation succeeds when this field is absent.",
     ),
+});
+
+export const nativeStartSchema = z.strictObject({
+  provider: socialProviderSchema,
+  challenge: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  state: z.string().regex(/^[A-Za-z0-9_-]{32,128}$/),
+});
+export const nativeStartResponseSchema = z.object({ url: z.url() });
+export const nativeAuthorizeSchema = z.strictObject({ attempt: z.uuid() });
+export const nativeExchangeSchema = z.strictObject({
+  code: z.uuid(),
+  verifier: z.string().regex(/^[A-Za-z0-9._~-]{43,128}$/),
+});
+export const nativeSessionResponseSchema = z.object({ user: userResponseSchema });
+export const nativeAppleChallengeSchema = z.strictObject({});
+export const nativeAppleChallengeResponseSchema = z.object({
+  attemptId: z.uuid(),
+  nonce: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  expiresAt: z.iso.datetime(),
+});
+
+const namePart = z.string().max(256).nullish();
+export const nativeAppleExchangeSchema = z.strictObject({
+  attemptId: z.uuid(),
+  identityToken: z.string().min(1).max(16384),
+  authorizationCode: z.string().min(1).max(4096),
+  fullName: z
+    .object({
+      namePrefix: namePart,
+      givenName: namePart,
+      middleName: namePart,
+      familyName: namePart,
+      nameSuffix: namePart,
+      nickname: namePart,
+    })
+    .nullish(),
+});
+
+export const nativePasswordResetSchema = requestPasswordResetSchema
+  .omit({ redirectTo: true })
+  .strict();
+export const nativePasswordResetResponseSchema = z.object({
+  status: z.boolean(),
+  message: z.string().optional(),
 });
 
 // Better Auth owns these forwarded payloads. Keep their model distinct from

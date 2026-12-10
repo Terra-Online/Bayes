@@ -39,7 +39,7 @@ describe("provider-based unlink compatibility", () => {
       ),
     );
   }
-  it.each(["github", "google", "discord", "email"])(
+  it.each(["github", "google", "discord", "email", "apple"])(
     "resolves %s to the owner's local account ID",
     async (provider) => {
       const storedProvider = provider === "email" ? "credential" : provider;

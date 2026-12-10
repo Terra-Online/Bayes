@@ -4,13 +4,13 @@
 import { z } from "zod";
 
 import { ApiError } from "@/lib/errors";
-import { readSessionUser, formatPublicUid } from "@/repositories/users";
 import { createAuth } from "@/services/auth/betterAuth";
 import {
   expireOAuthExchangeProof,
   inspectOAuthExchangeProof,
   serializeBrowserSessionCookie,
 } from "@/services/auth/browserSession";
+import { readSessionAuthUser } from "@/services/auth/session";
 import type { Bindings } from "@/types/app";
 
 import { consumeExchange, findExchange, storeExchange } from "./exchangeRepository";
@@ -138,23 +138,10 @@ export async function exchangeSession(
     throw new ApiError(400, "INVALID_AUTH_CODE", "Auth code is invalid or expired.");
   }
 
-  const profile = await readSessionUser(env.DB, session.user.id);
+  const user = await readSessionAuthUser(env.DB, session.user.id);
   const cookies = [
     await serializeBrowserSessionCookie(auth, session.session),
     expireOAuthExchangeProof(auth),
   ];
-  return {
-    user: {
-      uid: profile.uid,
-      publicUid: formatPublicUid(profile.uidNumber, profile.uidSuffix),
-      role: profile.role,
-      karma: profile.karma,
-      avatar: profile.avt,
-      email: profile.email,
-      nickname: profile.nickname,
-      registeredAt: profile.createdAt,
-      needsProfileSetup: !profile.nicknameConfirmed,
-    },
-    cookies,
-  };
+  return { user, cookies };
 }

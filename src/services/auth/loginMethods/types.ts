@@ -19,7 +19,7 @@ export type BeginLinkLoginMethodInput = LoginMethodContext & {
 
 export type UnlinkLoginMethodInput = LoginMethodContext &
   CurrentLoginMethodUser & {
-    provider: "email" | "google" | "discord" | "github";
+    provider: "email" | "google" | "discord" | "github" | "apple";
   };
 
 export type LoginMethod = {

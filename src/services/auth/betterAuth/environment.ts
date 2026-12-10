@@ -6,6 +6,7 @@ import type { Bindings } from "@/types/app";
 // away completed authentication values for no behavioral reason.
 const AUTH_CACHE_ENVIRONMENT_KEYS = [
   "BETTER_AUTH_URL",
+  "NATIVE_RESET_PASSWORD_URL",
   "BETTER_AUTH_SECRET",
   "TRUSTED_ORIGINS",
   "CORS_ORIGINS",

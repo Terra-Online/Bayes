@@ -43,6 +43,10 @@ try {
           const spec = await specResponse.json();
           assert.equal(spec.openapi, "3.1.0");
           assert.ok(spec.paths["/uploads/v1/comments"].post.requestBody);
+          assert.deepEqual(spec.paths["/auth/v1/native/authorize"].get.responses[302].headers, {
+            Location: { schema: { type: "string" } },
+          });
+          assert.deepEqual(spec.paths["/auth/v1/native/apple/exchange"].post.security, []);
           assert.ok(spec.paths["/moderation/v1/{id}/status"].patch.security.length);
           assert.equal(
             Object.keys(spec.paths).some((path) => path.startsWith("/__demo")),

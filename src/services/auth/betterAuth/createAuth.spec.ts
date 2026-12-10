@@ -102,6 +102,7 @@ describe("completed authentication context reuse", () => {
     databases[0]!.sqlite.exec("DROP TABLE auth_verifications");
     const auth = createAuth(env);
     await expect(auth.$context).resolves.toBeDefined();
+    await expect(auth.getReadyContext()).rejects.toMatchObject({ code: "SCHEMA_MISMATCH" });
     await expect(auth.api.getSession({ headers: new Headers() })).rejects.toThrow();
     await expect(
       auth.handler(new Request("https://api.opendfieldmap.org/auth/v1/get-session")),
