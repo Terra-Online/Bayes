@@ -74,9 +74,11 @@ export function operation(
     tags: [tag],
     summary,
     security: [],
-    ...(query ? { parameters: queryParameters(query) } : {}),
     ...(body ? { requestBody: jsonBody(body) } : {}),
     ...description,
+    ...(query
+      ? { parameters: [...queryParameters(query), ...(description.parameters ?? [])] }
+      : {}),
     responses: {
       ...(response ? { 200: jsonResponse(response) } : {}),
       ...Object.fromEntries(

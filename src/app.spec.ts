@@ -139,11 +139,23 @@ describe("browser cross-origin access", () => {
         const expected = allowed.includes(origin);
         const response = await app.request(
           `${env.BETTER_AUTH_URL}/locator/position`,
-          { method: "OPTIONS", headers: { origin, "access-control-request-method": "GET" } },
+          {
+            method: "OPTIONS",
+            headers: {
+              origin,
+              "access-control-request-method": "GET",
+              "access-control-request-headers": "x-oem-expected-uid",
+            },
+          },
           env,
         );
         expect(response.status).toBe(204);
         expect(response.headers.get("access-control-allow-origin")).toBe(expected ? origin : null);
+        if (expected) {
+          expect(response.headers.get("access-control-allow-headers")?.toLowerCase()).toContain(
+            "x-oem-expected-uid",
+          );
+        }
         expect(resolveTrustedRequestOrigin(env, { origin })).toBe(expected ? origin : null);
         expect(isTrustedCallbackUrlForResponse(env, `${origin}/`)).toBe(expected);
         expect(auth.isTrustedOrigin(`${origin}/`)).toBe(expected);

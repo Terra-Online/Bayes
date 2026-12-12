@@ -25,16 +25,12 @@ import {
 } from "@/services/official/auth/roleCatalog";
 import type { AppEnv } from "@/types/app";
 
+import { expectedUidHeader, requireBindingOwner } from "./owner";
+
 const privateResponse = createMiddleware<AppEnv>(async (c, next) => {
   c.header("cache-control", "private, no-store");
   await next();
 });
-
-function requireBindingOwner(publicUid: string, expectedUid?: string) {
-  if (expectedUid !== undefined && expectedUid !== publicUid) {
-    throw new ApiError(409, "ENDFIELD_BINDING_ACCOUNT_MISMATCH", "The signed-in account changed.");
-  }
-}
 
 export function createRoutes() {
   return new Hono<AppEnv<{ requestId: string }>>()
@@ -42,12 +38,14 @@ export function createRoutes() {
     .get(
       "/endfield/status",
       operation("getBindingStatus", "Binding", "Read official account binding", {
-        errors: [429, 503],
+        errors: [409, 429, 503],
         security: sessionSecurity,
+        parameters: [expectedUidHeader],
         response: docs.bindingResponseSchema,
       }),
       async (c): Promise<Response> => {
         const user = c.get("authUser");
+        requireBindingOwner(user.publicUid, c.req.header(expectedUidHeader.name));
         const binding = await getBinding(c.env.DB, user.uid);
         return c.json({ binding: publicBinding(binding) } satisfies z.output<
           typeof docs.bindingResponseSchema

@@ -10,6 +10,7 @@ import { addFrontendOrigins } from "./lib/frontendOriginAdditions";
 import { isLocalBackendUrl } from "./lib/isLocalBackendUrl";
 import { onAppError } from "./middleware/error-handler";
 import { requestIdMiddleware } from "./middleware/request-id";
+import { expectedUidHeader } from "./routes/binding/owner";
 import { mountRoutes } from "./routes/route";
 import { restrictNativeRedirectHeaders } from "./services/auth/native/responses";
 import type { AppEnv } from "./types/app";
@@ -45,6 +46,7 @@ export function createApp() {
           "Authorization",
           "x-request-id",
           "x-oem-locale",
+          expectedUidHeader.name,
           "If-None-Match",
         ],
         exposeHeaders: ["x-request-id", "ETag"],
