@@ -6,6 +6,7 @@ import { ApiError } from "@/lib/errors";
 import { onAppError } from "@/middleware/error-handler";
 import { requestIdMiddleware } from "@/middleware/request-id";
 import { saveBinding, saveRoleDeviceProfile } from "@/repositories/binding/repository";
+import { formatPublicUid } from "@/repositories/users";
 import { runWithAuthRequest } from "@/services/auth/betterAuth";
 import { clearHttpHeatmapSampler } from "@/services/heatmap/sampler";
 import { createEndfieldDeviceProfile } from "@/services/official/client/deviceProfile";
@@ -106,7 +107,7 @@ afterEach(async () => {
 
 function heatmapPreference(
   method: "GET" | "PUT",
-  body?: { enabled: boolean; revision: number; noticeVersion?: string },
+  body?: { enabled: boolean; revision: number; noticeVersion?: string; expectedUid?: string },
 ) {
   return runWithAuthRequest(() =>
     app.request(
@@ -168,6 +169,40 @@ it("defaults heatmap consent, isolates it to the account, and serializes conflic
       .all()
       .map((column) => column.name),
   ).toEqual(["uid", "enabled", "revision", "changed_at", "notice_version"]);
+});
+
+it("checks the displayed account before using its heatmap revision", async () => {
+  const neighbor = insertAuthenticatedUser(database.sqlite, { uid: "neighbor" });
+  const neighborUid = formatPublicUid(neighbor.user.uid_number!, neighbor.user.uid_suffix);
+  const read = await runWithAuthRequest(() =>
+    app.request(
+      "http://localhost/locator/heatmap-preference?includeUid=1",
+      { headers: neighbor.headers },
+      env,
+    ),
+  );
+  expect(read.headers.get("Cache-Control")).toBe("private, no-store");
+  expect(await read.json()).toMatchObject({ uid: neighborUid, enabled: true, revision: 0 });
+
+  // Both accounts have revision zero, but the session changed since the read.
+  const stale = await heatmapPreference("PUT", {
+    expectedUid: neighborUid,
+    enabled: false,
+    revision: 0,
+  });
+  expect(stale.status).toBe(409);
+  const error = await stale.json();
+  expect(error).toMatchObject({ code: "HEATMAP_ACCOUNT_MISMATCH" });
+  expect(error).not.toHaveProperty("details");
+  expect(error).not.toHaveProperty("error.details");
+  expect(database.sqlite.prepare("SELECT * FROM heatmap_preference").all()).toEqual([]);
+
+  const saved = await heatmapPreference("PUT", {
+    expectedUid: formatPublicUid(owner.user.uid_number!, owner.user.uid_suffix),
+    enabled: false,
+    revision: 0,
+  });
+  expect(await saved.json()).toMatchObject({ enabled: false, revision: 1 });
 });
 
 it("keeps a newer contribution opt-out when a stale policy form is submitted", async () => {
