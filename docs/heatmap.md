@@ -1,21 +1,37 @@
 # Community Footprint Heatmap v1
 
+Ingestion and publication are off by default. Once Bayes accepts a contribution,
+it keeps the heatmap records indefinitely. Public time windows only limit what
+the API serves.
+
 ## Account preference
 
 Use an authenticated session for `GET /locator/heatmap-preference` and
 `PUT /locator/heatmap-preference`. An account with no saved preference receives
 `{ "enabled": true, "revision": 0, "noticeVersion": "heatmap-v1" }` by default.
-Send `{ enabled, revision, noticeVersion? }` to update it. The returned object
-includes `changedAt` in UTC and the incremented revision. A stale revision
-returns `409 HEATMAP_PREFERENCE_CONFLICT` with the current object in `details`.
+The account default (`HEATMAP_DEFAULT_ENABLED`) is independent of the Worker's
+ingestion switch. An enabled preference alone cannot start collection.
 Preferences apply to the account across role selections and locator tabs.
+
+Add `?includeUid=1` to the GET request to receive the signed-in account's
+public `uid`. Check it against the account shown in the client, then send it as
+`expectedUid` with `enabled`, the latest `revision` and optional `noticeVersion`
+in the PUT body. A successful write returns the incremented revision and
+`changedAt` in UTC. Older clients can omit `expectedUid`. They lose protection
+against account changes because different accounts can have the same revision.
+
+- A mismatched `expectedUid` returns `409 HEATMAP_ACCOUNT_MISMATCH` without
+  preference details. Refresh the session and preference before accepting
+  another choice.
+- A stale revision returns `409 HEATMAP_PREFERENCE_CONFLICT` with the current
+  preference in `details`.
 
 `POST /locator/agree-policy` also accepts `heatmapEnabled`, `heatmapRevision`, and
 `noticeVersion`. To save a choice after upstream agreement, send both
 `heatmapEnabled` and the preference revision last read. A stale revision returns
-`409 HEATMAP_PREFERENCE_CONFLICT`.
-Omitting it preserves the saved preference, including when a notice version
-is supplied by itself.
+`409 HEATMAP_PREFERENCE_CONFLICT`. Omitting `heatmapEnabled` preserves the saved
+preference, even with a notice version. Use the separate PUT for an
+`expectedUid` check on the preference write.
 
 Use `heatmap=0` on `/locator/position` or `/locator/position-stream` to veto
 collection for that request. A socket ticket minted by a vetoed position request
@@ -24,14 +40,46 @@ connected socket checks the account preference and the active binding on each
 candidate admission. Observation timestamps earlier than an updated preference
 are ineligible. The preference check is on primary D1, immediately before
 writing to the other database. An admission already authorized when a preference
-changes can finish in flight.
+changes can finish in flight. Opting out stops future contributions and leaves
+previous contributions and their effects on aggregates intact.
+
+## Storage and privacy
+
+Primary D1 (`DB`) stores the current `heatmap_preference` by internal account ID.
+Saving a choice updates that row. Deleting the account cascades to its preference.
+The dedicated `HEATMAP_DB` has no account foreign key and stores neither plaintext
+account IDs nor raw live coordinates.
+
+Bayes never automatically removes rows from any of the seven heatmap tables,
+including those from previous policy epochs. Counters and publication state
+continue to update in place.
+
+| Table | Data kept indefinitely |
+| --- | --- |
+| `hm_seen` | Private deduplication receipts. Each row contains only a UTC hour and the first 16 bytes of an HMAC-SHA-256 tag over the epoch, hour, scene, cell and internal account ID. |
+| `hm_cell` | Private hourly counts by scene and 2 m grid cell, including counts below the publication threshold. An account counts once per cell per hour. |
+| `hm_hour_state` | Hour, seal flag and sealing time. Sealing prevents further admissions. |
+| `hm_epoch` | Policy epoch, start hour, contributor threshold and receipt key fingerprint. Ingestion fills in a missing fingerprint. |
+| `hm_release` | Checkpoints for each epoch, scene and hour. The publisher updates the cursor, digest and state through `writing`, `ready` and `published`. |
+| `hm_head` | The publication watermark and generation for each epoch and scene. Both advance as releases complete. |
+| `hm_object` | Encoded tile bodies, keys, ETags and encodings for internal time blocks and all preset snapshots, including superseded ones. |
+
+`hm_admit` is a view. Its insert trigger checks the seal and receipt, records a
+new tag and increments the cell counter atomically.
+
+Treat receipts as sensitive. Anyone with access to the tags, receipt secret
+and a candidate internal account ID can test for a visit to a particular cell
+and hour. Restrict access to the database and secret, and disclose indefinite
+retention when explaining the contribution switch. Plan for continued growth
+in receipts, hourly cells, checkpoints and tile versions. Monitor database
+size and object storage against capacity and cost limits.
 
 ## Anonymous reads
 
 | Operation | Contract |
 | --- | --- |
 | `GET /locator/heatmap` | Send `scene` and optionally `window=90d\|all`. The default is `90d`. Both windows end at the latest published UTC hour. An unsupported scene or window returns `422 HEATMAP_RANGE_INVALID`. |
-| `GET /locator/heatmap/v1/:epoch/:scene/*` | Substitute `{lod}`, `{tx}`, and `{tz}` in the manifest's `tileUrl`. A nonempty tile returns `200`. A published empty tile returns `204`. Invalid, expired, or unpublished tiles return `404`. A matching `If-None-Match` returns `304`. |
+| `GET /locator/heatmap/v1/:epoch/:scene/*` | Substitute `{lod}`, `{tx}`, and `{tz}` in the manifest's `tileUrl`. A nonempty tile returns `200`. A published empty tile returns `204`. Invalid, unpublished or no longer accessible tiles return `404`. A matching `If-None-Match` returns `304`. |
 
 The manifest includes the scene and grid metadata, requested `from` and `to`,
 `publishedThrough`, `detailFrom`, and up to one entry in `blocks`.
@@ -39,13 +87,19 @@ That entry describes a precomputed set of tiles. The first manifest for a
 scene has null time fields and an empty `blocks` array until publication.
 
 A tile key ends in `p/{window}/{publishedThroughHour}/0/{tx}/{tz}.hm`.
-Each cell counts released account-presences in the selected window. Bayes
-applies the contributor threshold to each hourly cell before either rollup.
-The 90-day window contains up to 2,160 published hours. The all-time window
-starts at the beginning of the policy epoch. Manifests use
-`Cache-Control: public, max-age=60, s-maxage=300`. Superseded tile snapshots
-are addressable for 48 hours from their watermark. CORS exposes `ETag`
-and accepts `If-None-Match`.
+Bayes applies the contributor threshold to each hourly cell before summing
+counts. The same account can count in multiple hours. Both windows end at
+`publishedThrough` (exclusive). The `90d` window starts at `detailFrom` and
+covers up to 2,160 published hours. The `all` window starts at the beginning
+of the current policy epoch. Internal block tiles are private.
+
+The latest snapshot for each scene in the current epoch stays accessible even
+if publication pauses. A superseded snapshot or a snapshot from a previous
+epoch is accessible only until **48 hours after its own `publishedThrough`**.
+Replacing a snapshot does not restart that clock. After the cutoff, the API
+returns `404` and keeps the stored objects intact. Manifests use
+`Cache-Control: public, max-age=60, s-maxage=300`. CORS exposes `ETag` and
+accepts `If-None-Match`.
 
 ## Tile grid and encoding
 
@@ -110,26 +164,35 @@ The manifest's canonical map ID is `map01`, `map02`, `base01`, or `dung01`
 for those level families. The three independent scenes use their full level
 IDs as map IDs.
 
-## Runtime configuration
+## Runtime configuration and rollout
 
-The primary D1 migration adds account preferences. The dedicated
-`HEATMAP_DB` migration adds receipts, hourly counters, release checkpoints,
-watermarks, and tile objects. The normal deployment script
-applies both production migrations. To prepare local databases, run
-`pnpm run db:migrate:local` and `pnpm run db:heatmap:migrate:local`.
-Local publication and cleanup require `LOCK_SCHEDULED_JOBS=false`.
-Before enabling production ingestion, verify that the account contribution switch
-is available in Atlos. Phase 1 stores tiles in D1. The optional R2 adapter
-requires object expiry and a copy of the existing object set before cutover.
+1. Check the effective flags before deployment because the deployment script
+   uses `--keep-vars`. Keep `HEATMAP_INGEST_ENABLED` and `HEATMAP_PUBLISH_ENABLED`
+   at their default of `false` during setup. When upgrading, stop older Workers
+   from running heatmap maintenance. They can delete records even with
+   publication disabled.
+2. Apply the primary `DB` migrations, including `0044_heatmap_preference.sql`,
+   then the separate `HEATMAP_DB` migrations starting with `0001_heatmap_init.sql`.
+   The normal deployment script does both before deploying the Worker. Locally,
+   run `pnpm run db:migrate:local` then `pnpm run db:heatmap:migrate:local`.
+3. Deploy Bayes before clients rely on its account checks. Then deploy and
+   verify the Atlos contribution switch and retention notice before enabling
+   ingestion. Ingestion also requires `HEATMAP_RECEIPT_SECRET`.
 
-Ingestion and publication each default to disabled. Enabling ingestion needs
-`HEATMAP_RECEIPT_SECRET`. `HEATMAP_POLICY_EPOCH` defaults to `v2`.
-The per-epoch threshold defaults to five. Keep the epoch and receipt key
-fixed during Phase 1. A configured epoch change starts collecting at the next
-UTC hour. It leaves a gap until that boundary and serves empty manifests for
-the new epoch until publication catches up. Closed hours seal after a
-five-minute grace period.
-The default receipt lifetime is two hours, raw counters are eligible for
-cleanup after 48 hours and publication, and public detailed ranges retain
-90 days. The current preset snapshot stays available while its watermark is
-current. The publisher retains stored dependencies while catching up.
+The current Worker ignores the former `HEATMAP_RECEIPT_TTL_HOURS` and
+`HEATMAP_COUNTER_TTL_HOURS` settings. Existing `hm_object.expires_at` values and
+legacy R2 `expiresAt` metadata have no effect on storage or access. New D1 objects
+leave the column null. Upgrading cannot restore records already deleted.
+
+Set `LOCK_SCHEDULED_JOBS=false` for local scheduled work. The scheduler seals
+closed hours after a five-minute grace period by default, even when publication
+is disabled. Enabling publication also builds tiles and advances checkpoints.
+`HEATMAP_POLICY_EPOCH` defaults to `v2`. The per-epoch threshold defaults to
+five. Keep the receipt key fixed within an epoch. Switching to a new epoch
+restarts collection at the next UTC hour, leaving a gap until that boundary.
+The new epoch's manifests stay empty until publication catches up.
+
+Tiles use D1 by default. Before binding `R2_HEATMAP`, copy and verify the full
+object set, including internal blocks and older snapshots, with keys, bodies,
+`etag` and `encoding` preserved. Keep automatic expiration rules off for these
+objects. The R2 adapter reads directly from the bucket without a D1 fallback.

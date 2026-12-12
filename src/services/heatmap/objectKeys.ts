@@ -4,7 +4,6 @@ import { getHeatmapScene, heatmapLod, tileInScene, windows } from "./contract";
 import type { HeatmapWindow, HourBlock, TileCoordinate } from "./contract";
 
 export const tileRoutePrefix = "/locator/heatmap/v1/";
-export const presetRetentionHours = 48;
 
 export type TileFamily =
   | ({ kind: "block" } & HourBlock)

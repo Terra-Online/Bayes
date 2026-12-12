@@ -15,8 +15,6 @@ export interface Bindings {
   HEATMAP_PUBLISH_ENABLED?: string;
   HEATMAP_MIN_CONTRIBUTORS?: string;
   HEATMAP_SEAL_GRACE_MINUTES?: string;
-  HEATMAP_RECEIPT_TTL_HOURS?: string;
-  HEATMAP_COUNTER_TTL_HOURS?: string;
   UGC_BUCKET: R2Bucket;
   OEM_KV?: KVNamespace;
   OEM_USER_DO: DurableObjectNamespace;

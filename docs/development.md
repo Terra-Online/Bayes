@@ -62,7 +62,12 @@ time; cache repair only writes KV and does not add or update D1 report records.
 
 ```sh
 pnpm run db:migrate:local
+pnpm run db:heatmap:migrate:local
 ```
+
+The first command migrates the primary database, including account preferences.
+The second prepares the separate `HEATMAP_DB`. Heatmap ingestion and publication
+remain disabled by default.
 
 Fresh databases can apply the entire migration chain directly. Migration `0004`
 creates an empty historical compatibility column that `0017` removes; the final
@@ -123,7 +128,7 @@ jobs. Set the relevant flag to `false` in your local vars file to exercise it:
 | `LOCK_PROGRESS_ENDPOINTS` | All `/progress/v1/*` routes, including statistics |
 | `LOCK_UPLOAD_ENDPOINTS` | Upload and content mutation handlers using the upload lock; public reads remain accessible |
 | `LOCK_MODERATION_ENDPOINTS` | All `/moderation/v1/*` routes |
-| `LOCK_SCHEDULED_JOBS` | Scheduled karma evaluation and moderation backfill; progress recovery still runs |
+| `LOCK_SCHEDULED_JOBS` | Heatmap hour sealing and publication, karma evaluation and moderation backfill. Progress recovery still runs. |
 
 The first three default to locked when absent. Scheduled jobs default to unlocked
 in code, while the example explicitly locks them. Queue consumers are separate

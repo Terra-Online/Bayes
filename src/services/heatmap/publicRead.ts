@@ -15,9 +15,14 @@ import {
   type HeatmapWindow,
 } from "./contract";
 import { heatmapUnavailable } from "./errors";
-import { presetRetentionHours, tileUrlTemplate, type parseTilePath } from "./objectKeys";
+import { tileUrlTemplate, type parseTilePath } from "./objectKeys";
 
 export const manifestCacheControl = "public, max-age=60, s-maxage=300";
+const snapshotAccessHours = 48;
+
+export function snapshotAccessUntil(through: number): number {
+  return (through + snapshotAccessHours) * hourMs;
+}
 
 function isoHour(hour: number): string {
   return new Date(hour * hourMs).toISOString();
@@ -61,7 +66,7 @@ export async function readManifest(env: Bindings, id: string, window: HeatmapWin
 export async function readPublicTile(
   env: Bindings,
   path: NonNullable<ReturnType<typeof parseTilePath>>,
-  now: number,
+  now?: number,
 ) {
   const db = env.HEATMAP_DB ?? heatmapUnavailable();
   const { policyEpoch } = getHeatmapConfig(env);
@@ -70,23 +75,20 @@ export async function readPublicTile(
   if (!head || target.through <= head.starts_at || target.through > head.published_through) {
     return undefined;
   }
-  const expiresAt = (target.through + presetRetentionHours) * hourMs;
-  if (
-    expiresAt <= now &&
-    (path.epoch !== policyEpoch || target.through !== head.published_through)
-  ) {
+  // Superseded snapshots stay in storage. Their public lifetime starts at the published hour.
+  const publicUntil = snapshotAccessUntil(target.through);
+  const current = path.epoch === policyEpoch && target.through === head.published_through;
+  if (!current && publicUntil <= (now ?? Date.now())) {
     return undefined;
   }
   const objects = await heatmapObjectStore(db, env).getMany([path.key]).catch(heatmapUnavailable);
-  const object = objects.get(path.key);
+  // Storage latency must not extend access or the downstream cache lifetime.
+  const checkedAt = now ?? Date.now();
+  if (!current && publicUntil <= checkedAt) {
+    return undefined;
+  }
   return {
-    object,
-    maxAge: Math.max(
-      0,
-      Math.min(
-        86_400,
-        Math.floor((Math.min(expiresAt, object?.expiresAt ?? expiresAt) - now) / 1000),
-      ),
-    ),
+    object: objects.get(path.key),
+    maxAge: Math.max(0, Math.min(86_400, Math.floor((publicUntil - checkedAt) / 1000))),
   };
 }

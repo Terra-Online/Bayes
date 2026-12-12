@@ -6,8 +6,9 @@ your own resources before deploying a fork.
 
 ## Resources and configuration
 
-[`wrangler.toml`](../wrangler.toml) declares backend D1 (`DB`), R2 (`UGC_BUCKET`),
-KV (`OEM_KV`), Durable Objects, the image transcoder, rate-limit bindings, mail,
+[`wrangler.toml`](../wrangler.toml) declares primary D1 (`DB`), dedicated heatmap
+D1 (`HEATMAP_DB`), R2 (`UGC_BUCKET`), KV (`OEM_KV`), Durable Objects,
+the image transcoder, rate-limit bindings, mail,
 three queue producers/consumers and their dead-letter queues, and a one-minute
 cron. Logpush archives requests and errors to private R2. The legacy Tail Worker
 and its `OEM_ERR` D1 are retained separately, with no backend Tail subscription.
@@ -27,7 +28,7 @@ The normal command performs these steps:
 2. Run `pnpm run check`.
 3. Refuse a `BETTER_AUTH_URL` containing localhost or `127.0.0.1`.
 4. Optionally apply WAF rules.
-5. Apply remote backend D1 migrations.
+5. Apply remote D1 migrations to `DB` and then `HEATMAP_DB`.
 6. Deploy `oem-backend` with the secrets file and `--keep-vars`.
 
 ```sh
@@ -35,7 +36,7 @@ DEPLOY_VARS_FILE=.production.vars pnpm run deploy
 ```
 
 The secrets file defaults to `.dev.vars` if `DEPLOY_VARS_FILE` is absent. A full
-deployment updates only the backend Worker and its database; it is not an atomic release.
+deployment updates the backend Worker and both databases in separate steps.
 Review migration compatibility and recovery before running it.
 
 `.production.vars` is an illustrative filename, not an automatically ignored
@@ -47,6 +48,8 @@ one. Keep it outside the checkout, or add your chosen filename to `.git/info/exc
 | --- | --- |
 | `pnpm run db:migrate:local` | Apply backend migrations to local D1 |
 | `pnpm run db:migrate:remote` | Apply backend migrations to remote D1 |
+| `pnpm run db:heatmap:migrate:local` | Apply heatmap migrations to local `HEATMAP_DB` |
+| `pnpm run db:heatmap:migrate:remote` | Apply heatmap migrations to remote `HEATMAP_DB` |
 | `pnpm run deploy:raw` | Deploy backend directly, skipping wrapper checks and migrations |
 
 ### Legacy logger maintenance

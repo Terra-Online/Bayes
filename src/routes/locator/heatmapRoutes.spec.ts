@@ -69,7 +69,6 @@ beforeEach(async () => {
     {
       ...body,
       key: tile.replace("/locator/heatmap/v1/", ""),
-      expiresAt: (hour + 49) * hourMs,
     },
   ]);
 });
@@ -150,7 +149,7 @@ it("normalizes cache lookups across origins and credentials and keeps empty, unp
   expect(first.headers.get("Access-Control-Expose-Headers")).toContain("ETag");
   const tag = first.headers.get("ETag")!;
   await Promise.all(waits.splice(0));
-  heatmapDb.sqlite.exec("DELETE FROM hm_object");
+  const queriesBeforeCacheHit = heatmapDb.queries.length;
 
   const repeat = await request(`${tile}?ignored=2`, {
     headers: {
@@ -165,6 +164,7 @@ it("normalizes cache lookups across origins and credentials and keeps empty, unp
   expect(repeat.headers.get("Access-Control-Allow-Origin")).toBe("https://opendfieldmap.cn");
   expect(repeat.headers.get("x-request-id")).toBe("two");
   expect(pending.size).toBe(1);
+  expect(heatmapDb.queries).toHaveLength(queriesBeforeCacheHit);
 
   const empty = await request(`${path}/0/0.hm`);
   expect(empty.status).toBe(204);
@@ -183,7 +183,7 @@ it("normalizes cache lookups across origins and credentials and keeps empty, unp
   }
 });
 
-it("caps cache lifetimes at a superseded snapshot expiry", async () => {
+it("caps cache lifetimes and denies superseded snapshots after 48 hours even when stored", async () => {
   heatmapDb.sqlite.prepare("UPDATE hm_head SET published_through = ?").run(hour + 2);
   vi.setSystemTime((hour + 49) * hourMs - 25_000);
   const cached = await request(tile);
@@ -204,7 +204,33 @@ it("caps cache lifetimes at a superseded snapshot expiry", async () => {
   expect(validated.headers.get("Date")).toBe(date);
   expect(validated.headers.get("Age")).toBe("24");
 
-  vi.unstubAllGlobals();
   vi.setSystemTime((hour + 49) * hourMs);
   expect((await request(tile)).status).toBe(404);
+  expect((await request(tile, { method: "HEAD" })).status).toBe(404);
+  expect((await request(tile, { headers: { "If-None-Match": "*" } })).status).toBe(404);
+  expect((await request(`${path}/0/0.hm`)).status).toBe(404);
+  expect(heatmapDb.sqlite.prepare("SELECT key, expires_at FROM hm_object").get()).toEqual({
+    key: tile.replace("/locator/heatmap/v1/", ""),
+    expires_at: null,
+  });
+});
+
+it("rechecks access if the read crosses the public deadline", async () => {
+  heatmapDb.sqlite.prepare("UPDATE hm_head SET published_through = ?").run(hour + 2);
+  const deadline = (hour + 49) * hourMs;
+  vi.setSystemTime(deadline - 100);
+  const read = D1HeatmapObjectStore.prototype.getMany;
+  const slow = vi
+    .spyOn(D1HeatmapObjectStore.prototype, "getMany")
+    .mockImplementationOnce(async function (this: D1HeatmapObjectStore, keys) {
+      const result = await read.call(this, keys);
+      vi.setSystemTime(deadline + 150);
+      return result;
+    });
+  try {
+    expect((await request(tile)).status).toBe(404);
+    expect(slow).toHaveBeenCalledOnce();
+  } finally {
+    slow.mockRestore();
+  }
 });

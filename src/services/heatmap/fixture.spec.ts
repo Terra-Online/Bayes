@@ -231,7 +231,6 @@ describe("migration-backed heatmap publication fixtures", () => {
       {
         ...old,
         key: `${epoch}/${scene}/p/all/${hour}/0/-1/-1.hm`,
-        expiresAt: (hour + 48) * hourMs,
       },
     ]);
     await contribute(heatmapDb.db, hour, 5);
@@ -336,34 +335,60 @@ describe("migration-backed heatmap publication fixtures", () => {
     const r2 = new R2HeatmapObjectStore(bucket);
     const key = `${epoch}/${scene}/p/90d/${first + 1}/0/-1/-1.hm`;
     const encoded = await encodeTile(new Map([[7, 5n]]));
-    const object: HeatmapObject = { ...encoded!, key, expiresAt: at(first + 2160) };
+    const object: HeatmapObject = { ...encoded!, key };
     await Promise.all([d1.putMany([object]), r2.putMany([object])]);
-    expect(await d1.getMany([key])).toEqual(await r2.getMany([key]));
+    const stored = await d1.getMany([key]);
+    expect(stored.get(key)).toEqual(object);
+    expect(memory.get(key)?.customMetadata).toEqual({
+      etag: object.etag,
+      encoding: object.encoding,
+    });
+    expect(await r2.getMany([key])).toEqual(stored);
     expect(await r2.list(`${epoch}/base01_lv001/`)).toEqual([key]);
+    memory.get(key)!.customMetadata!.expiresAt = "1000";
+    expect(await r2.getMany([key])).toEqual(stored);
   });
 
-  it("expires receipts and objects while holding unpublished counters for recovery", async () => {
+  it("retains receipts, cells, releases and objects through a 91-day publishing pause and recovery", async () => {
     const { env, heatmapDb } = fixture();
-    const db = heatmapDb.db;
+    const { db, sqlite } = heatmapDb;
     await contribute(db, first, 5);
+    await contribute(db, first, 5); // Retry the same receipts before sealing.
     await runHeatmapMaintenance(env, at(first + 1));
-    await contribute(db, first + 1, 4);
-    heatmapDb.sqlite.exec(
-      `INSERT INTO hm_object VALUES ('retired-object', '"retired"', 'identity', X'00', 1000)`,
-    );
-    env.HEATMAP_PUBLISH_ENABLED = "0";
-    await runHeatmapMaintenance(env, at(first + 50));
-    expect(heatmapDb.sqlite.prepare("SELECT COUNT(*) AS n FROM hm_seen").get()).toEqual({ n: 0 });
-    expect(heatmapDb.sqlite.prepare("SELECT hour, n FROM hm_cell").all()).toEqual([
-      { hour: first + 1, n: 4 },
+    await contribute(db, first + 1, 5);
+    const previous = `${epoch}/${scene}/p/all/${first + 1}/0/-1/-1.hm`;
+    const path = `/locator/heatmap/v1/${previous}`;
+    // Simulate a legacy object whose deletion deadline has already passed.
+    sqlite.prepare("UPDATE hm_object SET expires_at = 1000 WHERE key = ?").run(previous);
+
+    const now = at(first + 91 * 24);
+    await runHeatmapMaintenance({ ...env, HEATMAP_PUBLISH_ENABLED: "0" }, now);
+    await contribute(db, first + 1, 6); // Even a new receipt cannot reopen the sealed hour.
+    expect(sqlite.prepare("SELECT key, expires_at FROM hm_object ORDER BY key").all()).toEqual([
+      { key: `${epoch}/${scene}/b/${first}/1/0/-1/-1.hm`, expires_at: null },
+      { key: `${epoch}/${scene}/p/90d/${first + 1}/0/-1/-1.hm`, expires_at: null },
+      { key: previous, expires_at: 1000 },
     ]);
-    expect(
-      heatmapDb.sqlite.prepare("SELECT key FROM hm_object WHERE key = 'retired-object'").get(),
-    ).toBeUndefined();
-    expect(heatmapDb.sqlite.prepare("SELECT key FROM hm_object ORDER BY key").all()).toEqual([
-      { key: `${epoch}/${scene}/b/${first}/1/0/-1/-1.hm` },
-      { key: `${epoch}/${scene}/p/90d/${first + 1}/0/-1/-1.hm` },
-      { key: `${epoch}/${scene}/p/all/${first + 1}/0/-1/-1.hm` },
+    expect(await tileAt(env, path, now)).toMatchObject({ object: { key: previous }, maxAge: 0 });
+
+    await runHeatmapMaintenance(env, now);
+    expect(sqlite.prepare("SELECT COUNT(*) AS n FROM hm_seen").get()).toEqual({ n: 10 });
+    expect(sqlite.prepare("SELECT hour, n FROM hm_cell ORDER BY hour").all()).toEqual([
+      { hour: first, n: 5 },
+      { hour: first + 1, n: 5 },
     ]);
+    expect(sqlite.prepare("SELECT hour, state FROM hm_release ORDER BY hour").all()).toEqual([
+      { hour: first, state: "published" },
+      { hour: first + 1, state: "published" },
+    ]);
+    expect(await tileAt(env, path, now)).toBeUndefined();
+    expect(sqlite.prepare("SELECT expires_at FROM hm_object WHERE key = ?").get(previous)).toEqual({
+      expires_at: 1000,
+    });
+    const current = await readManifest(env, scene, "all");
+    const currentPath = current.blocks[0].tileUrl.replace("{lod}/{tx}/{tz}", "0/-1/-1");
+    const recovered = await tileAt(env, currentPath, now);
+    const counts = gunzipSync(Buffer.from(recovered!.object!.body));
+    expect(counts.readUInt32LE(8 + positionIndex * 4)).toBe(10);
   });
 });

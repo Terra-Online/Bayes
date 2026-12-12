@@ -12,6 +12,7 @@ Start with the task you want to do:
 | Understand runtime data flow | [Architecture](architecture.md) |
 | Understand the testing direction | [Testing for refactoring](testing.md) |
 | Use the generated API reference and client workflows | [Client integration](client-integration.md) |
+| Understand heatmap preferences, storage, publication and rollout | [Community footprint heatmap](heatmap.md) |
 | Operate or deploy your own installation | [Operations](operations.md) |
 | Set up local data files | [Data templates](../templates/README.md) |
 | Work on HTTP modules | [Route conventions](../src/routes/README.md) |

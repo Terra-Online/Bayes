@@ -8,8 +8,8 @@ to users. Use the reference from the backend deployment your client connects to.
 
 `/doc` redirects to `/docs` and follows the same documentation access setting.
 
-The [community footprint heatmap](heatmap.md) specifies the locator preference,
-public time windows, scene keys, and binary tile format.
+The [community footprint heatmap](heatmap.md) covers account preferences,
+indefinite storage, public time windows, scene keys and the binary tile format.
 
 ## Open the reference
 

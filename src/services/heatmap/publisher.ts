@@ -8,11 +8,9 @@ import {
 } from "@/repositories/heatmap/objectStore";
 import {
   checkpointRelease,
-  cleanHeatmap,
   completeRelease,
   initializeHeads,
   leafCells,
-  oldestUnfinishedHour,
   pendingHeads,
   prepareRelease,
   sealIngestedHours,
@@ -23,7 +21,6 @@ import type { Bindings } from "@/types/app";
 import {
   coverHours,
   heatmapSceneIds,
-  hourMs,
   maxDetailHours,
   sealableThrough,
   tileOf,
@@ -31,7 +28,7 @@ import {
   utcHour,
   type HourBlock,
 } from "./contract";
-import { presetRetentionHours, tileFamilyPrefix, tileSuffix, type TileFamily } from "./objectKeys";
+import { tileFamilyPrefix, tileSuffix, type TileFamily } from "./objectKeys";
 import { decodeTile, encodeTile, sumTiles, type TileCounts } from "./tile";
 
 const headsPerRun = 8;
@@ -50,8 +47,6 @@ function blocksEndingAt(through: number, epochStart: number): HourBlock[] {
   return blocks;
 }
 
-type TileSource = { prefix: string; inputs: string[]; expiresAt: number };
-
 function publicationPlan(head: HeatmapHead) {
   const hour = head.published_through;
   const through = hour + 1;
@@ -59,8 +54,7 @@ function publicationPlan(head: HeatmapHead) {
   const block = (interval: HourBlock) => prefix({ kind: "block", ...interval });
   const previousAll = prefix({ kind: "preset", window: "all", through: hour });
   const leaf = block({ start: hour, hours: 1 });
-  const expiresAt = (through + presetRetentionHours) * hourMs;
-  const blocks = blocksEndingAt(through, head.starts_at).map((interval): TileSource => {
+  const blocks = blocksEndingAt(through, head.starts_at).map((interval) => {
     const { start, hours } = interval;
     const half = hours / 2;
     return {
@@ -69,18 +63,15 @@ function publicationPlan(head: HeatmapHead) {
         hours === 1
           ? []
           : [block({ start, hours: half }), block({ start: start + half, hours: half })],
-      expiresAt: (start + maxDetailHours + 1) * hourMs,
     };
   });
   const rolling = {
     prefix: prefix({ kind: "preset", window: "90d", through }),
     inputs: coverHours(Math.max(head.starts_at, through - maxDetailHours), through).map(block),
-    expiresAt,
   };
   const all = {
     prefix: prefix({ kind: "preset", window: "all", through }),
     inputs: head.generation > 0 ? [previousAll, leaf] : [leaf],
-    expiresAt,
   };
   const outputs = [...blocks, rolling, all];
   const local = new Set(outputs.map(({ prefix }) => prefix));
@@ -139,7 +130,7 @@ async function writePage(
       const body = await encodeTile(tile);
       if (body) {
         const key = output.prefix + suffix;
-        objects.push({ key, ...body, expiresAt: output.expiresAt });
+        objects.push({ key, ...body });
         entries.push([key, body.etag]);
       }
     }
@@ -201,42 +192,25 @@ export async function runHeatmapMaintenance(env: Bindings, timestamp = Date.now(
     return;
   }
   const config = getHeatmapConfig(env);
-  const currentHour = utcHour(timestamp);
   const through = sealableThrough(timestamp, config.sealGraceMinutes);
   const now = new Date(timestamp).toISOString();
-  const initialize = sealIngestedHours(db, through, now);
-  try {
-    if (config.publishEnabled) {
-      await db.batch([
-        initialize,
-        startHeatmapEpoch(db, config.policyEpoch, currentHour, currentHour, config.minContributors),
-        initializeHeads(db, heatmapSceneIds, now),
-      ]);
-      const store = heatmapObjectStore(db, env);
-      let remaining = tilesPerRun;
-      for (const head of await pendingHeads(db, through, headsPerRun)) {
-        remaining -= await publishHead(
-          db,
-          store,
-          head,
-          now,
-          Math.min(remaining, tilesPerCheckpoint),
-        );
-        if (remaining === 0) {
-          break;
-        }
-      }
-    } else {
-      await initialize.run();
+  const seal = sealIngestedHours(db, through, now);
+  if (!config.publishEnabled) {
+    await seal.run();
+    return;
+  }
+  const currentHour = utcHour(timestamp);
+  await db.batch([
+    seal,
+    startHeatmapEpoch(db, config.policyEpoch, currentHour, currentHour, config.minContributors),
+    initializeHeads(db, heatmapSceneIds, now),
+  ]);
+  const store = heatmapObjectStore(db, env);
+  let remaining = tilesPerRun;
+  for (const head of await pendingHeads(db, through, headsPerRun)) {
+    remaining -= await publishHead(db, store, head, now, Math.min(remaining, tilesPerCheckpoint));
+    if (remaining === 0) {
+      break;
     }
-  } finally {
-    // Keep publication inputs until the oldest watermark that can reference them moves on.
-    const oldestPending = await oldestUnfinishedHour(db, through);
-    await cleanHeatmap(db, {
-      receipts: currentHour - config.receiptTtlHours,
-      counters: currentHour - config.counterTtlHours,
-      objects: oldestPending * hourMs,
-      releasedHours: currentHour - maxDetailHours,
-    });
   }
 }

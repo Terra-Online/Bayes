@@ -36,8 +36,6 @@ export type HeatmapConfig = {
   receiptSecret?: string;
   minContributors: number;
   sealGraceMinutes: number;
-  receiptTtlHours: number;
-  counterTtlHours: number;
 };
 
 export const heatmapEpochPattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -181,8 +179,6 @@ export function getHeatmapConfig(env: Bindings): HeatmapConfig {
     receiptSecret: env.HEATMAP_RECEIPT_SECRET?.trim() || undefined,
     minContributors: Math.max(5, parsePositiveInt(env.HEATMAP_MIN_CONTRIBUTORS, 5)),
     sealGraceMinutes,
-    receiptTtlHours: Math.max(2, parsePositiveInt(env.HEATMAP_RECEIPT_TTL_HOURS, 2)),
-    counterTtlHours: parsePositiveInt(env.HEATMAP_COUNTER_TTL_HOURS, 48),
   };
 }
 

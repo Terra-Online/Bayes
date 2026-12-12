@@ -1,7 +1,7 @@
 import type { TileBody } from "@/services/heatmap/tile";
 import type { Bindings } from "@/types/app";
 
-export type HeatmapObject = TileBody & { key: string; expiresAt: number };
+export type HeatmapObject = TileBody & { key: string };
 
 export interface HeatmapObjectStore {
   getMany(keys: readonly string[]): Promise<Map<string, HeatmapObject>>;
@@ -18,7 +18,7 @@ export class D1HeatmapObjectStore implements HeatmapObjectStore {
     }
     const { results } = await this.db
       .prepare(
-        "SELECT key, etag, encoding, body, expires_at FROM hm_object WHERE key IN (SELECT value FROM json_each(?))",
+        "SELECT key, etag, encoding, body FROM hm_object WHERE key IN (SELECT value FROM json_each(?))",
       )
       .bind(JSON.stringify(keys))
       .all<{
@@ -26,12 +26,11 @@ export class D1HeatmapObjectStore implements HeatmapObjectStore {
         etag: string;
         encoding: TileBody["encoding"];
         body: number[] | Uint8Array;
-        expires_at: number;
       }>();
     return new Map(
-      results.map(({ key, encoding, body, etag, expires_at }) => [
+      results.map(({ key, encoding, body, etag }) => [
         key,
-        { key, etag, encoding, body: Uint8Array.from(body).buffer, expiresAt: expires_at },
+        { key, etag, encoding, body: Uint8Array.from(body).buffer },
       ]),
     );
   }
@@ -46,25 +45,17 @@ export class D1HeatmapObjectStore implements HeatmapObjectStore {
 
   async putMany(objects: readonly HeatmapObject[]): Promise<void> {
     const statements = [];
-    const rowsPerStatement = 20; // Five parameters per object.
+    const rowsPerStatement = 25; // Four parameters per object, up to D1's limit of 100.
     for (let offset = 0; offset < objects.length; offset += rowsPerStatement) {
       const chunk = objects.slice(offset, offset + rowsPerStatement);
-      const values = chunk.map(() => "(?, ?, ?, ?, ?)").join(", ");
+      const values = chunk.map(() => "(?, ?, ?, ?)").join(", ");
       statements.push(
         this.db
           .prepare(
-            `INSERT INTO hm_object (key, etag, encoding, body, expires_at) VALUES ${values}
+            `INSERT INTO hm_object (key, etag, encoding, body) VALUES ${values}
          ON CONFLICT (key) DO NOTHING`,
           )
-          .bind(
-            ...chunk.flatMap(({ key, etag, encoding, body, expiresAt }) => [
-              key,
-              etag,
-              encoding,
-              body,
-              expiresAt,
-            ]),
-          ),
+          .bind(...chunk.flatMap(({ key, etag, encoding, body }) => [key, etag, encoding, body])),
       );
     }
     if (statements.length > 0) {
@@ -85,19 +76,14 @@ export class R2HeatmapObjectStore implements HeatmapObjectStore {
           if (!object) {
             return;
           }
-          const { etag, encoding, expiresAt } = object.customMetadata ?? {};
-          if (
-            !etag ||
-            (encoding !== "gzip" && encoding !== "identity") ||
-            !Number.isSafeInteger(Number(expiresAt))
-          ) {
+          const { etag, encoding } = object.customMetadata ?? {};
+          if (!etag || (encoding !== "gzip" && encoding !== "identity")) {
             throw new Error("Invalid heatmap object metadata.");
           }
           entries.set(key, {
             key,
             etag,
             encoding,
-            expiresAt: Number(expiresAt),
             body: await object.arrayBuffer(),
           });
         }),
@@ -120,10 +106,10 @@ export class R2HeatmapObjectStore implements HeatmapObjectStore {
   async putMany(objects: readonly HeatmapObject[]): Promise<void> {
     for (let offset = 0; offset < objects.length; offset += 6) {
       await Promise.all(
-        objects.slice(offset, offset + 6).map(({ key, etag, encoding, body, expiresAt }) =>
+        objects.slice(offset, offset + 6).map(({ key, etag, encoding, body }) =>
           this.bucket.put(key, body, {
             onlyIf: { etagDoesNotMatch: "*" },
-            customMetadata: { etag, encoding, expiresAt: String(expiresAt) },
+            customMetadata: { etag, encoding },
           }),
         ),
       );

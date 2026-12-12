@@ -8,7 +8,12 @@ import { ApiError } from "@/lib/errors";
 import { operation } from "@/routes/openapi/operation";
 import * as docs from "@/routes/schema/heatmap";
 import { parseTilePath } from "@/services/heatmap/objectKeys";
-import { manifestCacheControl, readManifest, readPublicTile } from "@/services/heatmap/publicRead";
+import {
+  manifestCacheControl,
+  readManifest,
+  readPublicTile,
+  snapshotAccessUntil,
+} from "@/services/heatmap/publicRead";
 import type { AppEnv } from "@/types/app";
 
 type HeatmapContext = Pick<Context, "executionCtx"> & { req: { url: string } };
@@ -42,15 +47,17 @@ async function publicResponse(
   c: HeatmapContext,
   path: string,
   load: () => Promise<Response>,
+  cacheUntil = Infinity,
 ): Promise<Response> {
   const cache = (globalThis.caches as (CacheStorage & { default?: Cache }) | undefined)?.default;
-  if (!cache) {
+  // At the deadline only the authoritative reader can decide if the snapshot is still current.
+  if (!cache || Date.now() >= cacheUntil) {
     return load();
   }
   // Cache only the shared representation. The app adds CORS and the request ID afterward.
   const key = new Request(new URL(path, c.req.url));
   const cached = await cache.match(key).catch(() => undefined);
-  if (cached) {
+  if (cached && Date.now() < cacheUntil) {
     return wireRepresentation(cached);
   }
   const response = await load();
@@ -167,21 +174,26 @@ export function createRoutes() {
       }),
       async (c) => {
         const path = c.get("heatmapPath");
-        const response = await publicResponse(c, new URL(c.req.url).pathname, async () => {
-          const { object, maxAge } = (await readPublicTile(c.env, path, Date.now())) ?? notFound();
-          const headers = new Headers({
-            "Cache-Control": `public, max-age=${maxAge}, s-maxage=${maxAge}, no-transform`,
-          });
-          if (!object) {
-            return new Response(null, { status: 204, headers });
-          }
-          headers.set("ETag", object.etag);
-          headers.set("Content-Type", "application/octet-stream");
-          if (object.encoding === "gzip") {
-            headers.set("Content-Encoding", "gzip");
-          }
-          return new Response(object.body, { headers, encodeBody: "manual" });
-        });
+        const response = await publicResponse(
+          c,
+          new URL(c.req.url).pathname,
+          async () => {
+            const { object, maxAge } = (await readPublicTile(c.env, path)) ?? notFound();
+            const headers = new Headers({
+              "Cache-Control": `public, max-age=${maxAge}, s-maxage=${maxAge}, no-transform`,
+            });
+            if (!object) {
+              return new Response(null, { status: 204, headers });
+            }
+            headers.set("ETag", object.etag);
+            headers.set("Content-Type", "application/octet-stream");
+            if (object.encoding === "gzip") {
+              headers.set("Content-Encoding", "gzip");
+            }
+            return new Response(object.body, { headers, encodeBody: "manual" });
+          },
+          snapshotAccessUntil(path.target.through),
+        );
         return conditionalResponse(response, c.req.header("If-None-Match"));
       },
     );
