@@ -37,7 +37,7 @@ export class D1HeatmapObjectStore implements HeatmapObjectStore {
 
   async list(prefix: string): Promise<string[]> {
     const { results } = await this.db
-      .prepare("SELECT key FROM hm_object WHERE key >= ? AND key < ? ORDER BY key")
+      .prepare("SELECT key FROM hm_tile WHERE key >= ? AND key < ? ORDER BY key")
       .bind(prefix, prefix + "\x7f")
       .all<{ key: string }>();
     return results.map(({ key }) => key);
@@ -51,10 +51,7 @@ export class D1HeatmapObjectStore implements HeatmapObjectStore {
       const values = chunk.map(() => "(?, ?, ?, ?)").join(", ");
       statements.push(
         this.db
-          .prepare(
-            `INSERT INTO hm_object (key, etag, encoding, body) VALUES ${values}
-         ON CONFLICT (key) DO NOTHING`,
-          )
+          .prepare(`INSERT INTO hm_object (key, etag, encoding, body) VALUES ${values}`)
           .bind(...chunk.flatMap(({ key, etag, encoding, body }) => [key, etag, encoding, body])),
       );
     }

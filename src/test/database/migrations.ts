@@ -39,8 +39,11 @@ export function applyMigrations(sqlite: DatabaseSync, files: string[] = migratio
   }
 }
 
-export function applyHeatmapMigrations(sqlite: DatabaseSync): void {
-  for (const file of listMigrations(heatmapDirectory)) {
+export function applyHeatmapMigrations(
+  sqlite: DatabaseSync,
+  files = listMigrations(heatmapDirectory),
+): void {
+  for (const file of files) {
     sqlite.exec(readFileSync(new URL(file, heatmapDirectory), "utf8"));
   }
 }

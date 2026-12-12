@@ -50,11 +50,11 @@ Saving a choice updates that row. Deleting the account cascades to its preferenc
 The dedicated `HEATMAP_DB` has no account foreign key and stores neither plaintext
 account IDs nor raw live coordinates.
 
-Bayes never automatically removes rows from any of the seven heatmap tables,
+Bayes keeps all seven kinds of heatmap records indefinitely,
 including those from previous policy epochs. Counters and publication state
 continue to update in place.
 
-| Table | Data kept indefinitely |
+| Table or view | Data kept indefinitely |
 | --- | --- |
 | `hm_seen` | Private deduplication receipts. Each row contains only a UTC hour and the first 16 bytes of an HMAC-SHA-256 tag over the epoch, hour, scene, cell and internal account ID. |
 | `hm_cell` | Private hourly counts by scene and 2 m grid cell, including counts below the publication threshold. An account counts once per cell per hour. |
@@ -66,6 +66,13 @@ continue to update in place.
 
 `hm_admit` is a view. Its insert trigger checks the seal and receipt, records a
 new tag and increments the cell counter atomically.
+
+Migration `0002_compact_heatmap.sql` shares each hour and scene in `hm_slice`.
+The `hm_cell` view joins those identifiers to the signed coordinates and exact
+counts in `hm_count`. The `hm_object` view joins independent `hm_tile` keys to
+immutable bytes in `hm_payload`. Equal ETags must also have identical bytes.
+Each key keeps its own encoding and legacy deadline. Public reads still fetch
+the complete pre-encoded body in one query. R2 stores each object independently.
 
 Treat receipts as sensitive. Anyone with access to the tags, receipt secret
 and a candidate internal account ID can test for a visit to a particular cell
@@ -173,6 +180,10 @@ IDs as map IDs.
    publication disabled.
 2. Apply the primary `DB` migrations, including `0044_heatmap_preference.sql`,
    then the separate `HEATMAP_DB` migrations starting with `0001_heatmap_init.sql`.
+   Apply `0002_compact_heatmap.sql` with publication stopped. On populated
+   databases, verify a backup and allow space for both representations during
+   the transaction. Old publishers cannot upsert into the new object view.
+   Keep publication paused on rollback until a compatible writer is active.
    The normal deployment script does both before deploying the Worker. Locally,
    run `pnpm run db:migrate:local` then `pnpm run db:heatmap:migrate:local`.
 3. Deploy Bayes before clients rely on its account checks. Then deploy and

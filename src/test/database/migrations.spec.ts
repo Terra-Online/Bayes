@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { applyMigrations, migrations } from "./migrations";
+import { applyHeatmapMigrations, applyMigrations, migrations } from "./migrations";
 
 describe("D1 migration chain", () => {
   let database: DatabaseSync;
@@ -34,6 +34,32 @@ describe("D1 migration chain", () => {
     expect(database.prepare("SELECT role FROM users WHERE id = 'fresh-user'").get()?.role).toBe(
       "n",
     );
+  });
+
+  it("preserves private counts and deduplicates only identical heatmap tile bytes", () => {
+    applyHeatmapMigrations(database, ["0001_heatmap_init.sql"]);
+    database.exec(`
+      INSERT INTO hm_admit VALUES (42, zeroblob(16), 'a', -2, 3);
+      INSERT INTO hm_cell VALUES (42, 'b', -2, 3, 9007199254740993), (43, 'a', -2, 3, 2);
+      INSERT INTO hm_object VALUES ('old', 'e1', 'gzip', x'0001', 1000),
+        ('current', 'e1', 'gzip', x'0001', NULL), ('other', 'e2', 'identity', x'0002', NULL);`);
+    const counts =
+      "SELECT hour, scene, cx, cz, CAST(n AS TEXT) AS n FROM hm_cell ORDER BY hour, scene";
+    const tiles = "SELECT * FROM hm_object ORDER BY key";
+    const originalCounts = database.prepare(counts).all();
+    const originalTiles = database.prepare(tiles).all();
+    applyHeatmapMigrations(database, ["0002_compact_heatmap.sql"]);
+    database.exec(`
+      INSERT INTO hm_admit VALUES (42, zeroblob(16), 'a', -2, 3);
+      INSERT INTO hm_object VALUES ('current', 'e1', 'gzip', x'0001', NULL);`);
+    expect(database.prepare(counts).all()).toEqual(originalCounts);
+    expect(database.prepare(tiles).all()).toEqual(originalTiles);
+    expect(database.prepare("SELECT COUNT(*) AS n FROM hm_payload").get()).toEqual({ n: 2 });
+    expect(() =>
+      database.exec("INSERT INTO hm_object VALUES ('new', 'e1', 'gzip', x'ffff', NULL)"),
+    ).toThrow(/ETag/);
+    expect(database.prepare(tiles).all()).toEqual(originalTiles);
+    expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 
   it("adds only the account-level heatmap preference to the primary chain after multi-binding", () => {

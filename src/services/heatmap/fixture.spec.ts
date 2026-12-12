@@ -21,7 +21,7 @@ import {
 import { parseTilePath } from "./objectKeys";
 import { readManifest, readPublicTile } from "./publicRead";
 import { runHeatmapMaintenance } from "./publisher";
-import { encodeTile } from "./tile";
+import { decodeTile, encodeTile } from "./tile";
 
 describe("frozen heatmap grid", () => {
   it("uses the live Dijiang axes and preserves negative grid and tile indices", () => {
@@ -101,8 +101,13 @@ describe("frozen heatmap grid", () => {
   });
 
   it("writes the HM01 header, unsigned 64-bit counts, and a strong validator over the stored bytes", async () => {
-    const tile = await encodeTile(new Map([[63, 0x1_0203_0405n]]));
+    const wide = new Map([
+      [63, 0x1_0203_0405n],
+      [65535, 1n << 32n],
+    ]);
+    const tile = await encodeTile(wide);
     expect(tile?.encoding).toBe("gzip");
+    expect(decodeTile(tile!)).toEqual(wide);
     const wire = Buffer.from(tile!.body);
     const decoded = gunzipSync(wire);
     expect(decoded.subarray(0, 8).toString("hex")).toBe("484d303102080000");
@@ -115,7 +120,9 @@ describe("frozen heatmap grid", () => {
     const dense = new Map(
       Array.from({ length: tileSize * tileSize }, (_, i) => [i, BigInt(raw.readUInt32LE(i * 4))]),
     );
-    expect((await encodeTile(dense))?.encoding).toBe("identity");
+    const identity = await encodeTile(dense);
+    expect(identity?.encoding).toBe("identity");
+    expect(decodeTile(identity!)).toEqual(new Map([...dense].filter(([, n]) => n !== 0n)));
   });
 });
 
@@ -359,7 +366,7 @@ describe("migration-backed heatmap publication fixtures", () => {
     const previous = `${epoch}/${scene}/p/all/${first + 1}/0/-1/-1.hm`;
     const path = `/locator/heatmap/v1/${previous}`;
     // Simulate a legacy object whose deletion deadline has already passed.
-    sqlite.prepare("UPDATE hm_object SET expires_at = 1000 WHERE key = ?").run(previous);
+    sqlite.prepare("UPDATE hm_tile SET expires_at = 1000 WHERE key = ?").run(previous);
 
     const now = at(first + 91 * 24);
     await runHeatmapMaintenance({ ...env, HEATMAP_PUBLISH_ENABLED: "0" }, now);
