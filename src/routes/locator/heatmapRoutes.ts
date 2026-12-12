@@ -89,10 +89,18 @@ function conditionalResponse(response: Response, validators: string | undefined)
     return response;
   }
   void response.body?.cancel().catch(() => undefined);
-  return new Response(null, {
-    status: 304,
-    headers: { ETag: tag, "Cache-Control": response.headers.get("Cache-Control")! },
+  const headers = new Headers({
+    ETag: tag,
+    "Cache-Control": response.headers.get("Cache-Control")!,
   });
+  // Revalidation must not restart a cached snapshot's remaining lifetime.
+  for (const name of ["Date", "Age"]) {
+    const value = response.headers.get(name);
+    if (value) {
+      headers.set(name, value);
+    }
+  }
+  return new Response(null, { status: 304, headers });
 }
 
 export function createRoutes() {

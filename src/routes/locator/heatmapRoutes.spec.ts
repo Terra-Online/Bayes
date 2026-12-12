@@ -186,12 +186,25 @@ it("normalizes cache lookups across origins and credentials and keeps empty, unp
 it("caps cache lifetimes at a superseded snapshot expiry", async () => {
   heatmapDb.sqlite.prepare("UPDATE hm_head SET published_through = ?").run(hour + 2);
   vi.setSystemTime((hour + 49) * hourMs - 25_000);
-  expect((await request(tile)).headers.get("Cache-Control")).toBe(
-    "public, max-age=25, s-maxage=25, no-transform",
-  );
-  expect((await request(`${path}/0/0.hm`)).headers.get("Cache-Control")).toBe(
-    "public, max-age=25, s-maxage=25, no-transform",
-  );
+  const cached = await request(tile);
+  const cacheControl = "public, max-age=25, s-maxage=25, no-transform";
+  expect(cached.headers.get("Cache-Control")).toBe(cacheControl);
+  expect((await request(`${path}/0/0.hm`)).headers.get("Cache-Control")).toBe(cacheControl);
+
+  const date = new Date().toUTCString();
+  vi.setSystemTime(Date.now() + 24_000);
+  cached.headers.set("Date", date);
+  cached.headers.set("Age", "24");
+  vi.stubGlobal("caches", { default: { match: async () => cached } });
+  const validated = await request(tile, {
+    headers: { "If-None-Match": cached.headers.get("ETag")! },
+  });
+  expect(validated.status).toBe(304);
+  expect(validated.headers.get("Cache-Control")).toBe(cacheControl);
+  expect(validated.headers.get("Date")).toBe(date);
+  expect(validated.headers.get("Age")).toBe("24");
+
+  vi.unstubAllGlobals();
   vi.setSystemTime((hour + 49) * hourMs);
   expect((await request(tile)).status).toBe(404);
 });
