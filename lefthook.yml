@@ -1,9 +1,27 @@
 pre-commit:
+  parallel: true
   commands:
-    checks:
-      run: pnpm run format:check && pnpm run lint
+    format:
+      glob: "*.{js,mjs,cjs,ts,tsx,json,yml,yaml,md}"
+      run: pnpm exec oxfmt --check --no-error-on-unmatched-pattern {staged_files}
+    lint:
+      glob: "*.{js,mjs,cjs,ts,tsx}"
+      run: pnpm exec eslint {staged_files}
 
 pre-push:
+  parallel: true
   commands:
-    checks:
-      run: pnpm run check
+    format:
+      run: pnpm run format:check
+    waf:
+      run: pnpm run waf:check
+    typecheck:
+      run: pnpm run typecheck
+    lint:
+      run: pnpm run lint
+    vitest:
+      run: pnpm test
+    worker-runtime:
+      run: >-
+        pnpm run test:auth-runtime && pnpm run test:worker-lifecycle &&
+        pnpm run test:openapi-runtime && pnpm run test:feedback-runtime
