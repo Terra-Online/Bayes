@@ -72,6 +72,19 @@ class HeatmapSampler {
     private readonly selection: BindingSelection,
   ) {}
 
+  matchesIngestionSettings(env: Bindings): boolean {
+    const current = getHeatmapConfig(env);
+    return (
+      current.ingestEnabled &&
+      env.HEATMAP_DB === this.heatmapDb &&
+      current.receiptSecret === this.config.receiptSecret &&
+      current.defaultEnabled === this.config.defaultEnabled &&
+      current.policyEpoch === this.config.policyEpoch &&
+      current.minContributors === this.config.minContributors &&
+      current.sealGraceMinutes === this.config.sealGraceMinutes
+    );
+  }
+
   stop(): void {
     this.stopped = true;
     this.queued = undefined;
@@ -211,8 +224,13 @@ export function getHttpHeatmapSampler(
   const now = Date.now();
   let cache = httpSamplers.get(env.DB);
   const previous = cache?.get(key);
+  cache?.delete(key);
   let sampler: HeatmapSampler | undefined;
-  if (previous && now - previous.usedAt <= httpIdleMs) {
+  if (
+    previous &&
+    now - previous.usedAt <= httpIdleMs &&
+    previous.sampler.matchesIngestionSettings(env)
+  ) {
     sampler = previous.sampler;
   } else {
     previous?.sampler.stop();
@@ -225,7 +243,6 @@ export function getHttpHeatmapSampler(
     cache = new Map();
     httpSamplers.set(env.DB, cache);
   }
-  cache.delete(key);
   cache.set(key, { uid, sampler, usedAt: now });
   if (cache.size > maxHttpSamplers) {
     const oldest = cache.entries().next().value;

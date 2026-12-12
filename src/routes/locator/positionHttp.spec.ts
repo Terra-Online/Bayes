@@ -316,6 +316,37 @@ it("samples a fresh background refresh, skips cached and stationary positions, a
   expect(admissions()).toHaveLength(1);
 });
 
+it.each([
+  { HEATMAP_INGEST_ENABLED: undefined },
+  { HEATMAP_RECEIPT_SECRET: undefined },
+  { HEATMAP_DB: undefined },
+  { HEATMAP_DEFAULT_ENABLED: "0" },
+])("stops a warm HTTP sampler when collection becomes ineligible with %o", async (settings) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  heatmapDb = createTestHeatmapDatabase();
+  env.HEATMAP_DB = heatmapDb.db;
+  env.HEATMAP_INGEST_ENABLED = "1";
+  env.HEATMAP_RECEIPT_SECRET = "test-heatmap-receipt-secret";
+  const move = async (x: number) => {
+    const data = {
+      pos: { x, y: 2.41, z: -7 },
+      levelId: "base01_lv001",
+      isOnline: true,
+      mapId: "base01",
+    };
+    gameFetch.mockResolvedValueOnce(Response.json({ code: 0, data }));
+    expect(await (await request()).json()).toMatchObject({ data });
+    await Promise.all(background);
+  };
+  await move(-49);
+  const cells = heatmapDb.sqlite.prepare("SELECT cx, n FROM hm_cell");
+  expect(cells.all()).toEqual([{ cx: -25, n: 1 }]);
+  vi.setSystemTime(Date.now() + 11_000);
+  Object.assign(env, settings);
+  await move(-47);
+  expect(cells.all()).toEqual([{ cx: -25, n: 1 }]);
+});
+
 it("serves a fresh locator response when heatmap storage fails, and logs only an aggregate count", async () => {
   heatmapDb = createTestHeatmapDatabase();
   Object.assign(env, {
