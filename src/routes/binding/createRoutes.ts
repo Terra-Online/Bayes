@@ -25,6 +25,8 @@ import {
 } from "@/services/official/auth/roleCatalog";
 import type { AppEnv } from "@/types/app";
 
+import { expectedUidHeader, requireBindingOwner } from "./owner";
+
 const privateResponse = createMiddleware<AppEnv>(async (c, next) => {
   c.header("cache-control", "private, no-store");
   await next();
@@ -36,12 +38,14 @@ export function createRoutes() {
     .get(
       "/endfield/status",
       operation("getBindingStatus", "Binding", "Read official account binding", {
-        errors: [429, 503],
+        errors: [409, 429, 503],
         security: sessionSecurity,
+        parameters: [expectedUidHeader],
         response: docs.bindingResponseSchema,
       }),
       async (c): Promise<Response> => {
         const user = c.get("authUser");
+        requireBindingOwner(user.publicUid, c.req.header(expectedUidHeader.name));
         const binding = await getBinding(c.env.DB, user.uid);
         return c.json({ binding: publicBinding(binding) } satisfies z.output<
           typeof docs.bindingResponseSchema
@@ -130,9 +134,11 @@ export function createRoutes() {
           );
         }
 
+        const { expectedUid, ...exchange } = parsed.data;
+        requireBindingOwner(user.publicUid, expectedUid);
         try {
           const result = await exchangeBindingToken(
-            { uid: user.uid, ...parsed.data, userAgent: c.req.header("user-agent") },
+            { uid: user.uid, ...exchange, userAgent: c.req.header("user-agent") },
             c.env,
           );
           return c.json(result satisfies z.output<typeof docs.bindingExchangeResponseSchema>);
@@ -153,7 +159,7 @@ export function createRoutes() {
     .post(
       "/endfield/exchange-code",
       operation("exchangeBindingCode", "Binding", "Begin binding with an authorization code", {
-        errors: [404, 429, 502, 503],
+        errors: [404, 409, 429, 502, 503],
         security: sessionSecurity,
         body: docs.exchangeCodeSchema,
         response: docs.bindingExchangeResponseSchema,
@@ -170,8 +176,10 @@ export function createRoutes() {
           );
         }
 
+        const { expectedUid, ...exchange } = parsed.data;
+        requireBindingOwner(user.publicUid, expectedUid);
         const result = await exchangeBindingCode(
-          { uid: user.uid, ...parsed.data, userAgent: c.req.header("user-agent") },
+          { uid: user.uid, ...exchange, userAgent: c.req.header("user-agent") },
           c.env,
         );
         return c.json(result satisfies z.output<typeof docs.bindingExchangeResponseSchema>);
@@ -197,7 +205,9 @@ export function createRoutes() {
           );
         }
 
-        const binding = await bindRole({ uid: user.uid, ...parsed.data }, c.env);
+        const { expectedUid, ...selection } = parsed.data;
+        requireBindingOwner(user.publicUid, expectedUid);
+        const binding = await bindRole({ uid: user.uid, ...selection }, c.env);
         return c.json({ ok: true, binding: publicBinding(binding) } satisfies z.output<
           typeof docs.bindingMutationResponseSchema
         >);

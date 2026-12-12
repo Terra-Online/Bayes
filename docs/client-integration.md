@@ -261,10 +261,20 @@ delivery is an update signal, not a durable replay stream.
 
 ## Live position protocol
 
-Complete official account binding and policy agreement first. Obtain a
-short-lived socket ticket from the position HTTP endpoint when the WebSocket
-client cannot supply session credentials. Tickets are credentials: keep them
-short-lived and out of application logs.
+Keep the public UID from the session that started the binding flow. Send it as
+`expectedUid` in the JSON bodies for `exchange-token` or `exchange-code` and
+then `bind-role` under `/binding/v1/endfield/`. Use the same value in the
+`x-oem-expected-uid` header on `GET /binding/v1/endfield/status` and
+`GET /locator/position`, including when requesting a socket ticket.
+These checks are optional for older clients. If Bayes returns
+`409 ENDFIELD_BINDING_ACCOUNT_MISMATCH`, discard the pending flow and reload
+the session before continuing. Binding versions alone cannot detect every
+account switch.
+
+Complete official account binding and policy agreement before connecting.
+Obtain a short-lived socket ticket from the position HTTP endpoint when the
+WebSocket client cannot supply session credentials. Keep tickets out of
+application logs.
 
 Position frames are JSON with a `type` discriminator:
 

@@ -2,9 +2,19 @@ import { z } from "zod";
 
 import { providerSchema } from "@/services/official/contract/provider";
 
+const expectedUid = z
+  .string()
+  .min(1)
+  .max(32)
+  .optional()
+  .describe(
+    "Public UID confirmed before binding. Send the same UID at exchange and role selection. An account change returns 409 ENDFIELD_BINDING_ACCOUNT_MISMATCH.",
+  );
+
 export const exchangeTokenSchema = z.object({
   provider: providerSchema,
   token: z.string().trim().min(8).max(4096),
+  expectedUid,
   deviceId: z
     .string()
     .trim()
@@ -15,6 +25,7 @@ export const exchangeTokenSchema = z.object({
 export const exchangeCodeSchema = z.object({
   provider: providerSchema,
   code: z.string().trim().min(4).max(4096),
+  expectedUid,
   deviceId: z
     .string()
     .trim()
@@ -26,6 +37,7 @@ export const bindRoleSchema = z.object({
   flowId: z.string().trim().min(16).max(128),
   serverId: z.number().int().positive(),
   roleId: z.string().trim().min(1).max(128),
+  expectedUid,
 });
 
 export const boundPublicBindingSchema = z.object({

@@ -6,7 +6,9 @@ import { ApiError } from "@/lib/errors";
 import { onAppError } from "@/middleware/error-handler";
 import { requestIdMiddleware } from "@/middleware/request-id";
 import { saveBinding, saveRoleDeviceProfile } from "@/repositories/binding/repository";
-import { runWithAuthRequest } from "@/services/auth/betterAuth";
+import { formatPublicUid } from "@/repositories/users";
+import { createAuth, runWithAuthRequest } from "@/services/auth/betterAuth";
+import { serializeBrowserSessionCookie } from "@/services/auth/browserSession";
 import { clearHttpHeatmapSampler } from "@/services/heatmap/sampler";
 import { createEndfieldDeviceProfile } from "@/services/official/client/deviceProfile";
 import {
@@ -310,7 +312,12 @@ it("serves a fresh locator response when heatmap storage fails, and logs only an
 
 async function request(
   query = "",
-  options: { authenticated?: boolean; colo?: string; signal?: AbortSignal } = {},
+  options: {
+    authenticated?: boolean;
+    headers?: HeadersInit;
+    colo?: string;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<Response> {
   const ctx: ExecutionContext = {
     waitUntil: (promise) => {
@@ -320,7 +327,7 @@ async function request(
     props: {},
   };
   const raw = new Request(`http://localhost/locator/position${query}`, {
-    headers: options.authenticated === false ? undefined : owner.headers,
+    headers: options.authenticated === false ? undefined : (options.headers ?? owner.headers),
     signal: options.signal,
   });
   Object.defineProperty(raw, "cf", { value: { colo: options.colo, city: "private city" } });
@@ -433,6 +440,62 @@ it("keeps the last position and binding after background failure and refreshes o
   expect(recovered.headers.get("x-locator-cache")).toBe("fresh");
   expect(await recovered.json()).toEqual({ data: nextPosition });
   expect(database.sqlite.prepare("SELECT * FROM endfield_bindings").get()).toEqual(before);
+});
+
+it("checks the tab's account before fetching, sampling, or issuing a ticket from a warm cache", async () => {
+  heatmapDb = createTestHeatmapDatabase();
+  Object.assign(env, {
+    HEATMAP_DB: heatmapDb.db,
+    HEATMAP_INGEST_ENABLED: "1",
+    HEATMAP_RECEIPT_SECRET: "test-heatmap-receipt-secret",
+  });
+  const neighbor = insertAuthenticatedUser(database.sqlite, { uid: "neighbor" });
+  const staleUid = formatPublicUid(neighbor.user.uid_number!, neighbor.user.uid_suffix);
+  const currentUid = formatPublicUid(owner.user.uid_number!, owner.user.uid_suffix);
+  const cookie = await serializeBrowserSessionCookie(createAuth(env), {
+    token: owner.headers.authorization.slice(7),
+    expiresAt: new Date(Date.now() + 60_000),
+  });
+  const read = (uid: string, query = "") =>
+    request(`?binding=1&socket_ticket=1${query}`, {
+      headers: { cookie: cookie.split(";")[0], "x-oem-expected-uid": uid },
+    });
+  const mismatch = async (response: Response) => {
+    expect(response.status).toBe(409);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    const code = "ENDFIELD_BINDING_ACCOUNT_MISMATCH";
+    const error = await response.json();
+    expect(error).toMatchObject({ code });
+    for (const key of ["data", "binding", "socketTicket", "details", "error.details"]) {
+      expect(error).not.toHaveProperty(key);
+    }
+    expect(JSON.stringify(error)).not.toContain(staleUid);
+    expect(JSON.stringify(error)).not.toContain(currentUid);
+    expect(telemetry.at(-1)).toEqual({ ...baseTelemetry, outcome: "error", errorCode: code });
+  };
+
+  await mismatch(await read(staleUid));
+  expect(gameFetch).not.toHaveBeenCalled();
+  expect(background).toHaveLength(0);
+  expect(heatmapDb.queries).toHaveLength(0);
+
+  const deck = {
+    ...position,
+    pos: { x: -50, y: 2.41, z: -8 },
+    levelId: "base01_lv001",
+    mapId: "base01",
+  };
+  gameFetch.mockResolvedValueOnce(Response.json({ code: 0, data: deck }));
+  const allowed = await read(currentUid);
+  expect(allowed.status).toBe(200);
+  const result = await allowed.json<{ socketTicket: string }>();
+  expect(result).toMatchObject({ data: deck, binding: { bindingVersion: 1 } });
+  expect(await verifyLocatorSocketTicket(env, result.socketTicket)).toMatchObject({ uid: "owner" });
+  await Promise.all(background);
+  expect(heatmapDb.sqlite.prepare("SELECT n FROM hm_cell").all()).toEqual([{ n: 1 }]);
+
+  await mismatch(await read(staleUid, "&expectedBindingVersion=1"));
+  expect(gameFetch).toHaveBeenCalledOnce();
 });
 
 it("requires the declared version before cache access and issues a pinned ticket from a fresh hit", async () => {

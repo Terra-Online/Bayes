@@ -59,6 +59,16 @@ describe("OpenAPI delivery and client contract", () => {
       { sessionCookie: [] },
       { bearerAuth: [] },
     ]);
+    for (const path of ["/binding/v1/endfield/status", "/locator/position"]) {
+      const read = spec.paths?.[path]?.get;
+      expect(read?.parameters).toContainEqual(
+        expect.objectContaining({ name: "x-oem-expected-uid", in: "header", required: false }),
+      );
+      expect(read?.responses).toHaveProperty("409");
+    }
+    expect(spec.paths?.["/locator/position"]?.get?.parameters).toContainEqual(
+      expect.objectContaining({ name: "expectedBindingVersion", in: "query" }),
+    );
     const generatedTypes = astToString(await openapiTS(JSON.stringify(spec)));
     const directory = mkdtempSync(join(tmpdir(), "bayes-openapi-"));
     try {
