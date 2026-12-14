@@ -64,6 +64,29 @@ afterEach(async () => {
 });
 
 describe("binding ownership and lifecycle through HTTP", () => {
+  it("rejects status reconciliation under a different account with the same binding version", async () => {
+    await fixture.bind();
+    await fixture.bind("neighbor", wulingRole);
+    const confirmed = await fixture.request("/locator/heatmap-preference?includeUid=1");
+    const { uid } = await confirmed.json<{ uid: string }>();
+    const status = (account: string) =>
+      fixture.request("/binding/v1/endfield/status", undefined, account, {
+        "x-oem-expected-uid": uid,
+      });
+    const changed = await status("neighbor");
+    expect(changed.status).toBe(409);
+    expect(changed.headers.get("cache-control")).toBe("private, no-store");
+    const error = await changed.json();
+    expect(error).toMatchObject({ code: "ENDFIELD_BINDING_ACCOUNT_MISMATCH" });
+    expect(error).not.toHaveProperty("binding");
+    expect(error).not.toHaveProperty("details");
+    expect(error).not.toHaveProperty("error.details");
+    expect(await (await status("owner")).json()).toMatchObject({
+      binding: { roleId: talosRole.roleId, bindingVersion: 1 },
+    });
+    await fixture.expectError(await status(""), 401, "SESSION_REQUIRED");
+  });
+
   it("switches warmed locator and sync reads to a newly selected role", async () => {
     await fixture.bind();
     expect((await fixture.request("/locator/position")).status).toBe(200);

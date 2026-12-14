@@ -60,10 +60,15 @@ export const positionResponseSchema = z.object({
 });
 export const policyResponseSchema = z.object({ ok: z.literal(true), binding: publicBindingSchema });
 
+export const heatmapPreferenceQuerySchema = z.object({
+  includeUid: z.literal("1").optional().describe("Include the signed-in account's public UID."),
+});
+
 export const heatmapPreferenceUpdateSchema = z.object({
   enabled: z.boolean(),
   revision: heatmapRevision,
   noticeVersion: noticeVersion.optional(),
+  expectedUid: z.string().min(1).max(32).optional().describe("Public UID from the client session."),
 });
 
 export const heatmapPreferenceSchema = z.object({
@@ -71,4 +76,8 @@ export const heatmapPreferenceSchema = z.object({
   revision: z.number().int().nonnegative().describe("Zero means no preference has been saved."),
   noticeVersion,
   changedAt: z.iso.datetime().optional(),
+});
+
+export const heatmapPreferenceReadSchema = heatmapPreferenceSchema.extend({
+  uid: z.string().optional().describe("Returned only with includeUid=1."),
 });

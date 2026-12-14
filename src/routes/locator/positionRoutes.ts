@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import type { z } from "zod";
 
 import { ApiError, toApiError } from "@/lib/errors";
+import { expectedUidHeader } from "@/routes/binding/owner";
 import {
   operation,
   sessionSecurity,
@@ -31,6 +32,7 @@ const positionErrorCodes = [
   "ENDFIELD_ACCOUNT_NOT_FOUND",
   "ENDFIELD_AUTH_REJECTED",
   "ENDFIELD_BAD_RESPONSE",
+  "ENDFIELD_BINDING_ACCOUNT_MISMATCH",
   "ENDFIELD_BINDING_DISABLED",
   "ENDFIELD_BINDING_MISMATCH",
   "ENDFIELD_BINDING_NOT_FOUND",
@@ -116,6 +118,7 @@ export function createRoutes() {
         errors: [404, 409, 502, 503, 504],
         security: sessionSecurity,
         query: docs.positionQuerySchema,
+        parameters: [expectedUidHeader],
         response: docs.positionResponseSchema,
         description:
           "Requires binding and policy agreement. expectedBindingVersion checks the active selection. socket_ticket=1 issues a short-lived ticket for that selection. Cache state and age are in x-locator-cache and x-locator-age-ms.",
@@ -138,7 +141,7 @@ export function createRoutes() {
           errorCode: null,
         };
         try {
-          const identity = await resolveLocatorIdentity(c);
+          const identity = await resolveLocatorIdentity(c, c.req.header(expectedUidHeader.name));
           // Preserve legacy flag handling while validating the version argument.
           const parsed = docs.positionQuerySchema.safeParse({
             expectedBindingVersion: c.req.query("expectedBindingVersion"),

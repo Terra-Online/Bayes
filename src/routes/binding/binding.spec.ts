@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { decryptSecret } from "@/lib/crypto";
 import { onAppError } from "@/middleware/error-handler";
 import type { PendingSessionRedis } from "@/repositories/binding/pendingSession";
+import { formatPublicUid } from "@/repositories/users";
 import { runWithAuthRequest } from "@/services/auth/betterAuth";
 import type { EndfieldRoleOption } from "@/services/official/client/types";
 import type { EndfieldProvider } from "@/services/official/contract/provider";
@@ -229,6 +230,53 @@ it("requires a site identity before exchanging external credentials", async () =
     (await request("exchange-token", { provider: "skland", token: "external-value" }, null)).status,
   ).toBe(401);
   expect(endfieldFetch).not.toHaveBeenCalled();
+});
+
+it.each(["token", "code"] as const)(
+  "rejects a stale account before exchanging a %s or starting a binding flow",
+  async (kind) => {
+    const { user } = sessions.get("user")!;
+    const response = await request(
+      `exchange-${kind}`,
+      {
+        provider: "skport",
+        [kind]: "external-value",
+        expectedUid: formatPublicUid(user.uid_number!, user.uid_suffix),
+      },
+      "other",
+    );
+    expect(response.status).toBe(409);
+    const error = await response.json();
+    expect(error).toMatchObject({ code: "ENDFIELD_BINDING_ACCOUNT_MISMATCH" });
+    expect(error).not.toHaveProperty("details");
+    expect(error).not.toHaveProperty("error.details");
+    expect(endfieldFetch).not.toHaveBeenCalled();
+    expect(redis.records.size).toBe(0);
+  },
+);
+
+it("checks the confirmed account before looking up or consuming a pending role selection", async () => {
+  const { user } = sessions.get("user")!;
+  const other = sessions.get("other")!.user;
+  const expectedUid = formatPublicUid(user.uid_number!, user.uid_suffix);
+  const flowId = await startTokenFlow({ expectedUid });
+  const selection = { flowId, serverId: 1, roleId: "role", expectedUid };
+  const switched = await request("bind-role", selection, "other");
+  expect(switched.status).toBe(409);
+  expect(await switched.json()).toMatchObject({ code: "ENDFIELD_BINDING_ACCOUNT_MISMATCH" });
+
+  // Even a valid flow under the current cookie must not be consumed for a different intent.
+  const wrongOwner = await request("bind-role", {
+    ...selection,
+    expectedUid: formatPublicUid(other.uid_number!, other.uid_suffix),
+  });
+  expect(wrongOwner.status).toBe(409);
+  expect(database.sqlite.prepare("SELECT * FROM endfield_bindings").all()).toEqual([]);
+  const retry = await request("bind-role", selection);
+  expect(retry.status).toBe(200);
+  expect(database.sqlite.prepare("SELECT uid, role_id FROM endfield_bindings").all()).toEqual([
+    { uid: "user", role_id: "role" },
+  ]);
 });
 
 it("leaves the flow retryable when credential encryption is misconfigured", async () => {
@@ -512,6 +560,7 @@ interface TokenFlowFixture {
   accountToken?: string;
   cred?: string;
   token?: string;
+  expectedUid?: string;
 }
 
 async function startTokenFlow({
@@ -519,10 +568,16 @@ async function startTokenFlow({
   accountToken = "account-token",
   cred = "external-cred",
   token = "external-token",
+  expectedUid,
 }: TokenFlowFixture = {}): Promise<string> {
   endfieldFetch.mockResolvedValueOnce(Response.json({ status: 0, data: { code: "oauth-code" } }));
   upstreamRoles({ cred, token });
-  const response = await request("exchange-token", { provider, token: accountToken, deviceId });
+  const response = await request("exchange-token", {
+    provider,
+    token: accountToken,
+    deviceId,
+    expectedUid,
+  });
   expect(response.status).toBe(200);
   const flow = (await response.json()) as { flowId: string };
   return flow.flowId;
