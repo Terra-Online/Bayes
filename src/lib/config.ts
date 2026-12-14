@@ -29,6 +29,7 @@ export interface RuntimeConfig {
 
 export type HeatmapConfig = {
   policyEpoch: string;
+  versionStartHour?: number;
   noticeVersion: string;
   defaultEnabled: boolean;
   ingestEnabled: boolean;
@@ -39,6 +40,20 @@ export type HeatmapConfig = {
 };
 
 export const heatmapEpochPattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const utcTimestampPattern =
+  /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/;
+
+function parseUtcHour(value: string | undefined): number | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed || !utcTimestampPattern.test(trimmed)) {
+    return undefined;
+  }
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms) || ms < 0) {
+    return undefined;
+  }
+  return Math.floor(ms / 3_600_000);
+}
 
 const DEFAULT_SESSION_TTL_SECONDS = 180 * 24 * 60 * 60;
 const DEFAULT_PROGRESS_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -172,6 +187,7 @@ export function getHeatmapConfig(env: Bindings): HeatmapConfig {
   const sealGraceMinutes = Math.min(59, parsePositiveInt(env.HEATMAP_SEAL_GRACE_MINUTES, 5));
   return {
     policyEpoch: heatmapEpochPattern.test(epoch) ? epoch : "v2",
+    versionStartHour: parseUtcHour(env.HEATMAP_VERSION_START),
     noticeVersion: env.HEATMAP_NOTICE_VERSION?.trim().slice(0, 64) || "heatmap-v1",
     defaultEnabled: parseBoolean(env.HEATMAP_DEFAULT_ENABLED, true),
     ingestEnabled: parseBoolean(env.HEATMAP_INGEST_ENABLED, false),

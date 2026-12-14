@@ -34,7 +34,7 @@ export async function readManifest(env: Bindings, id: string, window: HeatmapWin
     throw new ApiError(422, "HEATMAP_RANGE_INVALID", "Select a supported heatmap scene.");
   }
   const db = env.HEATMAP_DB ?? heatmapUnavailable();
-  const { policyEpoch } = getHeatmapConfig(env);
+  const { policyEpoch, versionStartHour } = getHeatmapConfig(env);
   const head = await readHead(db, policyEpoch, scene.scene).catch(heatmapUnavailable);
   const base = {
     v: 1 as const,
@@ -53,8 +53,17 @@ export async function readManifest(env: Bindings, id: string, window: HeatmapWin
   }
 
   const detailFrom = isoHour(Math.max(head.starts_at, head.published_through - maxDetailHours));
-  const from = window === "all" ? isoHour(head.starts_at) : detailFrom;
   const to = isoHour(head.published_through);
+  const versionFromHour =
+    versionStartHour === undefined ? head.starts_at : Math.max(head.starts_at, versionStartHour);
+  if (window === "current" && versionFromHour >= head.published_through) {
+    return { ...base, publishedThrough: to, detailFrom, from: null, to: null, blocks: [] };
+  }
+  const from = {
+    all: isoHour(head.starts_at),
+    current: isoHour(versionFromHour),
+    "120d": detailFrom,
+  }[window];
   const tileUrl = tileUrlTemplate(policyEpoch, scene.scene, {
     kind: "preset",
     window,
@@ -69,8 +78,15 @@ export async function readPublicTile(
   now?: number,
 ) {
   const db = env.HEATMAP_DB ?? heatmapUnavailable();
-  const { policyEpoch } = getHeatmapConfig(env);
+  const { policyEpoch, versionStartHour } = getHeatmapConfig(env);
   const { target } = path;
+  if (
+    target.window === "current" &&
+    versionStartHour !== undefined &&
+    target.through <= versionStartHour
+  ) {
+    return undefined;
+  }
   const head = await readHead(db, path.epoch, path.scene).catch(heatmapUnavailable);
   if (!head || target.through <= head.starts_at || target.through > head.published_through) {
     return undefined;

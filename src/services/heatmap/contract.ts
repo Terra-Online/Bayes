@@ -9,8 +9,9 @@ export const tileSize = 256;
 const cellInteriorMargin = cellSize * (3 / 16);
 export const heatmapLod = 0;
 export const hourMs = 3_600_000;
-export const maxDetailHours = 90 * 24;
-export const windows = ["90d", "all"] as const;
+export const maxDetailHours = 120 * 24;
+export const maxBlockHours = 2048;
+export const windows = ["current", "120d", "all"] as const;
 export type HeatmapWindow = (typeof windows)[number];
 
 type Vector = [number, number, number];
@@ -272,11 +273,11 @@ export function sealableThrough(timestamp: number, graceMinutes: number): number
 }
 
 /** Minimal cover by epoch-aligned dyadic intervals inside a half-open hour range. */
-export function coverHours(from: number, to: number): HourBlock[] {
+export function coverHours(from: number, to: number, maxHours = maxBlockHours): HourBlock[] {
   const blocks: HourBlock[] = [];
   for (let start = from; start < to;) {
     let hours = 1;
-    while (start % (hours * 2) === 0 && start + hours * 2 <= to) {
+    while (hours * 2 <= maxHours && start % (hours * 2) === 0 && start + hours * 2 <= to) {
       hours *= 2;
     }
     blocks.push({ start, hours });

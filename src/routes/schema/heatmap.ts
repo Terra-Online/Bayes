@@ -9,7 +9,7 @@ const scene = z
   .describe("Frozen scene ID, with a .f<tier> suffix for nonzero floors.");
 export const manifestQuery = z.strictObject({
   scene,
-  window: z.enum(windows).default("90d"),
+  window: z.enum(windows).default("current"),
 });
 
 export const heatmapManifest = z.object({

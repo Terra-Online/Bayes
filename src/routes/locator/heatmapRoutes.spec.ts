@@ -30,7 +30,7 @@ const scene = "base01_lv001";
 const from = "2026-12-02T08:00:00.000Z";
 const to = "2026-12-02T09:00:00.000Z";
 const hour = utcHour(Date.parse(from));
-const path = `/locator/heatmap/v1/${epoch}/${scene}/p/90d/${hour + 1}/0`;
+const path = `/locator/heatmap/v1/${epoch}/${scene}/p/current/${hour + 1}/0`;
 const tile = `${path}/-1/-1.hm`;
 const manifest = `/locator/heatmap?scene=${scene}`;
 
@@ -81,7 +81,7 @@ afterEach(async () => {
   heatmapDb.close();
 });
 
-it("defaults to the recent window and exposes only the two supported windows", async () => {
+it("defaults to the current window and exposes only the three supported windows", async () => {
   const reply = await request(manifest);
   expect(reply.status).toBe(200);
   expect(reply.headers.get("Cache-Control")).toBe("public, max-age=60, s-maxage=300");
@@ -102,6 +102,11 @@ it("defaults to the recent window and exposes only the two supported windows", a
     lods: [0],
     blocks: [{ from, to, tileUrl: `${path.slice(0, -1)}{lod}/{tx}/{tz}.hm` }],
   });
+  expect(await (await request(`${manifest}&window=120d`)).json()).toMatchObject({
+    blocks: [
+      { tileUrl: `/locator/heatmap/v1/${epoch}/${scene}/p/120d/${hour + 1}/{lod}/{tx}/{tz}.hm` },
+    ],
+  });
   expect(await (await request(`${manifest}&window=all`)).json()).toMatchObject({
     blocks: [
       { tileUrl: `/locator/heatmap/v1/${epoch}/${scene}/p/all/${hour + 1}/{lod}/{tx}/{tz}.hm` },
@@ -111,13 +116,54 @@ it("defaults to the recent window and exposes only the two supported windows", a
     "window=24h",
     "window=7d",
     "window=30d",
-    "window=90d&window=all",
+    "window=90d",
+    "window=current&window=all",
     `from=${from}&to=${to}`,
   ]) {
     const error = await request(`${manifest}&${input}`);
     expect(error.status).toBe(422);
     expect(await error.json()).toMatchObject({ code: "HEATMAP_RANGE_INVALID" });
   }
+});
+
+it("scopes the current window to HEATMAP_VERSION_START and returns empty blocks before it starts", async () => {
+  const previousStart = "2026-12-01T00:00:00Z";
+  env.HEATMAP_VERSION_START = previousStart;
+  expect(await (await request(manifest)).json()).toMatchObject({
+    from,
+    to,
+    publishedThrough: to,
+    blocks: [{ from, to }],
+  });
+
+  heatmapDb.sqlite
+    .prepare("UPDATE hm_head SET published_through = ? WHERE scene = ?")
+    .run(hour + 3, scene);
+  const midStart = new Date((hour + 1) * hourMs).toISOString();
+  const midTo = new Date((hour + 3) * hourMs).toISOString();
+  env.HEATMAP_VERSION_START = midStart;
+  expect(await (await request(manifest)).json()).toMatchObject({
+    from: midStart,
+    to: midTo,
+    publishedThrough: midTo,
+    detailFrom: from,
+    blocks: [
+      {
+        from: midStart,
+        to: midTo,
+        tileUrl: `/locator/heatmap/v1/${epoch}/${scene}/p/current/${hour + 3}/{lod}/{tx}/{tz}.hm`,
+      },
+    ],
+  });
+
+  env.HEATMAP_VERSION_START = midTo;
+  expect(await (await request(manifest)).json()).toMatchObject({
+    from: null,
+    to: null,
+    publishedThrough: midTo,
+    detailFrom: from,
+    blocks: [],
+  });
 });
 
 it("normalizes cache lookups across origins and credentials and keeps empty, unpublished, and cached tiles distinct", async () => {
@@ -165,6 +211,9 @@ it("normalizes cache lookups across origins and credentials and keeps empty, unp
   expect(repeat.headers.get("x-request-id")).toBe("two");
   expect(pending.size).toBe(1);
   expect(heatmapDb.queries).toHaveLength(queriesBeforeCacheHit);
+  env.HEATMAP_VERSION_START = to;
+  expect((await request(tile)).status).toBe(404);
+  delete env.HEATMAP_VERSION_START;
 
   const empty = await request(`${path}/0/0.hm`);
   expect(empty.status).toBe(204);

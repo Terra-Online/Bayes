@@ -85,20 +85,25 @@ size and object storage against capacity and cost limits.
 
 | Operation | Contract |
 | --- | --- |
-| `GET /locator/heatmap` | Send `scene` and optionally `window=90d\|all`. The default is `90d`. Both windows end at the latest published UTC hour. An unsupported scene or window returns `422 HEATMAP_RANGE_INVALID`. |
+| `GET /locator/heatmap` | Send `scene` and optionally `window=current\|120d\|all`. The default is `current`. All three windows end at the latest published UTC hour. An unsupported scene or window returns `422 HEATMAP_RANGE_INVALID`. |
 | `GET /locator/heatmap/v1/:epoch/:scene/*` | Substitute `{lod}`, `{tx}`, and `{tz}` in the manifest's `tileUrl`. A nonempty tile returns `200`. A published empty tile returns `204`. Invalid, unpublished or no longer accessible tiles return `404`. A matching `If-None-Match` returns `304`. |
 
 The manifest includes the scene and grid metadata, requested `from` and `to`,
 `publishedThrough`, `detailFrom`, and up to one entry in `blocks`.
 That entry describes a precomputed set of tiles. The first manifest for a
-scene has null time fields and an empty `blocks` array until publication.
+scene has null time fields and an empty `blocks` array until publication. When
+`HEATMAP_VERSION_START` is at or after `publishedThrough`, the `current`
+manifest keeps `publishedThrough` and `detailFrom` populated while returning
+`from: null`, `to: null`, and an empty `blocks` array.
 
 A tile key ends in `p/{window}/{publishedThroughHour}/0/{tx}/{tz}.hm`.
 Bayes applies the contributor threshold to each hourly cell before summing
-counts. The same account can count in multiple hours. Both windows end at
-`publishedThrough` (exclusive). The `90d` window starts at `detailFrom` and
-covers up to 2,160 published hours. The `all` window starts at the beginning
-of the current policy epoch. Internal block tiles are private.
+counts. The same account can count in multiple hours. All windows end at
+`publishedThrough` (exclusive). The `120d` window starts at `detailFrom` and
+covers up to 2,880 published hours. The `current` window starts at
+`HEATMAP_VERSION_START` (floored to a UTC hour and clamped to the policy epoch
+start, falling back to the epoch start when unset). The `all` window starts at
+the beginning of the current policy epoch. Internal block tiles are private.
 
 The latest snapshot for each scene in the current epoch stays accessible even
 if publication pauses. A superseded snapshot or a snapshot from a previous
@@ -198,10 +203,15 @@ leave the column null. Upgrading cannot restore records already deleted.
 Set `LOCK_SCHEDULED_JOBS=false` for local scheduled work. The scheduler seals
 closed hours after a five-minute grace period by default, even when publication
 is disabled. Enabling publication also builds tiles and advances checkpoints.
-`HEATMAP_POLICY_EPOCH` defaults to `v2`. The per-epoch threshold defaults to
-five. Keep the receipt key fixed within an epoch. Switching to a new epoch
-restarts collection at the next UTC hour, leaving a gap until that boundary.
-The new epoch's manifests stay empty until publication catches up.
+`HEATMAP_POLICY_EPOCH` defaults to `v2`. `HEATMAP_VERSION_START` accepts an
+ISO-8601 UTC timestamp or date (e.g. `2026-12-15T04:00:00Z`), floored to a UTC
+hour, as the start of the `current` window; when unset, `current` starts at
+the policy epoch start. Changing `HEATMAP_VERSION_START` retroactively takes
+effect on the next published hour, and setting it at or after
+`publishedThrough` causes `current` manifests to return `blocks: []`. The
+per-epoch threshold defaults to five. Keep the receipt key fixed within an epoch.
+Switching to a new epoch restarts collection at the next UTC hour, leaving a gap
+until that boundary. The new epoch's manifests stay empty until publication catches up.
 
 Tiles use D1 by default. Before binding `R2_HEATMAP`, copy and verify the full
 object set, including internal blocks and older snapshots, with keys, bodies,

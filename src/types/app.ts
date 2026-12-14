@@ -9,6 +9,7 @@ export interface Bindings {
   R2_HEATMAP?: R2Bucket;
   HEATMAP_RECEIPT_SECRET?: string;
   HEATMAP_POLICY_EPOCH?: string;
+  HEATMAP_VERSION_START?: string;
   HEATMAP_NOTICE_VERSION?: string;
   HEATMAP_DEFAULT_ENABLED?: string;
   HEATMAP_INGEST_ENABLED?: string;

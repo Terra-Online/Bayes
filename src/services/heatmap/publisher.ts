@@ -21,6 +21,7 @@ import type { Bindings } from "@/types/app";
 import {
   coverHours,
   heatmapSceneIds,
+  maxBlockHours,
   maxDetailHours,
   sealableThrough,
   tileOf,
@@ -39,7 +40,7 @@ function blocksEndingAt(through: number, epochStart: number): HourBlock[] {
   const blocks: HourBlock[] = [];
   for (
     let hours = 1;
-    hours <= maxDetailHours && through % hours === 0 && through - hours >= epochStart;
+    hours <= maxBlockHours && through % hours === 0 && through - hours >= epochStart;
     hours *= 2
   ) {
     blocks.push({ start: through - hours, hours });
@@ -47,12 +48,15 @@ function blocksEndingAt(through: number, epochStart: number): HourBlock[] {
   return blocks;
 }
 
-function publicationPlan(head: HeatmapHead) {
+function publicationPlan(head: HeatmapHead, versionStartHour?: number) {
   const hour = head.published_through;
   const through = hour + 1;
+  const versionStart =
+    versionStartHour === undefined ? head.starts_at : Math.max(head.starts_at, versionStartHour);
   const prefix = (family: TileFamily) => tileFamilyPrefix(head.epoch, head.scene, family);
   const block = (interval: HourBlock) => prefix({ kind: "block", ...interval });
   const previousAll = prefix({ kind: "preset", window: "all", through: hour });
+  const allPrefix = prefix({ kind: "preset", window: "all", through });
   const leaf = block({ start: hour, hours: 1 });
   const blocks = blocksEndingAt(through, head.starts_at).map((interval) => {
     const { start, hours } = interval;
@@ -66,14 +70,27 @@ function publicationPlan(head: HeatmapHead) {
     };
   });
   const rolling = {
-    prefix: prefix({ kind: "preset", window: "90d", through }),
-    inputs: coverHours(Math.max(head.starts_at, through - maxDetailHours), through).map(block),
+    prefix: prefix({ kind: "preset", window: "120d", through }),
+    inputs: coverHours(
+      Math.max(head.starts_at, through - maxDetailHours),
+      through,
+      maxBlockHours,
+    ).map(block),
   };
   const all = {
-    prefix: prefix({ kind: "preset", window: "all", through }),
+    prefix: allPrefix,
     inputs: head.generation > 0 ? [previousAll, leaf] : [leaf],
   };
   const outputs = [...blocks, rolling, all];
+  if (versionStart < through) {
+    outputs.push({
+      prefix: prefix({ kind: "preset", window: "current", through }),
+      inputs:
+        versionStart === head.starts_at
+          ? [allPrefix]
+          : coverHours(versionStart, through, maxBlockHours).map(block),
+    });
+  }
   const local = new Set(outputs.map(({ prefix }) => prefix));
   const dependencies = new Set(
     outputs.flatMap(({ inputs }) => inputs).filter((input) => !local.has(input)),
@@ -146,6 +163,7 @@ async function publishHead(
   head: HeatmapHead,
   now: string,
   limit: number,
+  versionStartHour?: number,
 ): Promise<number> {
   const key = { epoch: head.epoch, scene: head.scene, hour: head.published_through };
   const progress = await prepareRelease(db, key, now);
@@ -157,7 +175,7 @@ async function publishHead(
     return 0;
   }
   const tiles = toLeafTiles(await leafCells(db, key, head.min_contributors));
-  const plan = publicationPlan(head);
+  const plan = publicationPlan(head, versionStartHour);
   const previous = head.generation > 0 ? await store.list(plan.previousAll) : [];
   const suffixes = [
     ...new Set([...tiles.keys(), ...previous.map((name) => name.slice(plan.previousAll.length))]),
@@ -208,7 +226,14 @@ export async function runHeatmapMaintenance(env: Bindings, timestamp = Date.now(
   const store = heatmapObjectStore(db, env);
   let remaining = tilesPerRun;
   for (const head of await pendingHeads(db, through, headsPerRun)) {
-    remaining -= await publishHead(db, store, head, now, Math.min(remaining, tilesPerCheckpoint));
+    remaining -= await publishHead(
+      db,
+      store,
+      head,
+      now,
+      Math.min(remaining, tilesPerCheckpoint),
+      config.versionStartHour,
+    );
     if (remaining === 0) {
       break;
     }

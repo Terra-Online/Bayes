@@ -119,7 +119,7 @@ export function createRoutes() {
         errors: [503],
         response: docs.heatmapManifest,
         description:
-          "Choose the past 90 days or all published activity. The default is 90d. The tileUrl is a template with lod, tx and tz.",
+          "Choose the current version, the past 120 days, or all published activity. The default is current. The tileUrl is a template with lod, tx and tz.",
       }),
       async (c) => {
         const query = new URL(c.req.url).searchParams;
@@ -136,8 +136,11 @@ export function createRoutes() {
           );
         }
         const { scene, window } = parsed.data;
-        const { policyEpoch } = getHeatmapConfig(c.env);
+        const { policyEpoch, versionStartHour } = getHeatmapConfig(c.env);
         const canonical = new URLSearchParams({ scene, epoch: policyEpoch, window });
+        if (window === "current" && versionStartHour !== undefined) {
+          canonical.set("versionStart", String(versionStartHour));
+        }
         return publicResponse(c, `/locator/heatmap?${canonical}`, async () =>
           json(
             (await readManifest(c.env, scene, window)) satisfies z.output<
@@ -174,9 +177,17 @@ export function createRoutes() {
       }),
       async (c) => {
         const path = c.get("heatmapPath");
+        const key = new URL(c.req.url);
+        key.search = "";
+        if (path.target.window === "current") {
+          const { versionStartHour } = getHeatmapConfig(c.env);
+          if (versionStartHour !== undefined) {
+            key.searchParams.set("versionStart", String(versionStartHour));
+          }
+        }
         const response = await publicResponse(
           c,
-          new URL(c.req.url).pathname,
+          key.pathname + key.search,
           async () => {
             const { object, maxAge } = (await readPublicTile(c.env, path)) ?? notFound();
             const headers = new Headers({

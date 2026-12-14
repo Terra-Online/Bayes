@@ -103,7 +103,7 @@ export async function testHeatmap(t, { worker, heatmapDb, read, connect, authHea
     async () => {
       const { hour } = await heatmapDb.prepare("SELECT MIN(hour) AS hour FROM hm_cell").first();
       const base = await worker.ready;
-      const prefix = `/locator/heatmap/v1/v2/${scene}/p/90d/${hour + 1}/0`;
+      const prefix = `/locator/heatmap/v1/v2/${scene}/p/120d/${hour + 1}/0`;
       const tileUrl = new URL(`${prefix}/-1/-1.hm`, base);
       const before = await within(rawGet(tileUrl));
       assert.equal(before.status, 404);
@@ -177,6 +177,11 @@ export async function testHeatmap(t, { worker, heatmapDb, read, connect, authHea
       });
       assert.equal(preflight.status, 204);
       assert.match(preflight.headers.get("access-control-allow-headers"), /if-none-match/i);
+      const currentManifest = await read(`locator/heatmap?scene=${scene}`);
+      assert.equal(
+        currentManifest.blocks[0].tileUrl.replace("{lod}/{tx}/{tz}", "0/-1/-1"),
+        `/locator/heatmap/v1/v2/${scene}/p/current/${hour + 1}/0/-1/-1.hm`,
+      );
       const manifest = await read(`locator/heatmap?scene=${scene}&window=all`);
       assert.equal(manifest.publishedThrough, new Date((hour + 1) * hourMs).toISOString());
       assert.equal(
