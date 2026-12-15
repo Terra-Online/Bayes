@@ -256,6 +256,41 @@ describe("managed upstream position socket lifecycle", () => {
     expect(socket.close).toHaveBeenCalledWith(1000, "request canceled");
   });
 
+  it("times the one-shot token, upgrade, auth ack and first valid position without changing the result", async () => {
+    const timing = {
+      onSocketToken: vi.fn(),
+      onSocketUpgrade: vi.fn(),
+      onSocketAuthAck: vi.fn(() => {
+        throw new Error("observer unavailable");
+      }),
+      onSocketFirstPosition: vi.fn(),
+    };
+    fetch
+      .mockImplementationOnce(
+        () => new Promise((resolve) => setTimeout(() => resolve(socketTokenResponse()), 20)),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) =>
+            setTimeout(() => resolve({ status: 101, webSocket: socket }), 30),
+          ),
+      );
+    const pending = getEndfieldPositionFromSocket({ ...args, timing });
+    await vi.advanceTimersByTimeAsync(50);
+    await vi.advanceTimersByTimeAsync(11);
+    socket.message({ type: 2 });
+    await vi.advanceTimersByTimeAsync(17);
+    socket.message({ type: 1012, data: { code: 0, data: position } });
+
+    await expect(pending).resolves.toEqual(position);
+    expect(timing.onSocketToken.mock.calls).toEqual([[20]]);
+    expect(timing.onSocketUpgrade.mock.calls).toEqual([[30]]);
+    expect(timing.onSocketAuthAck.mock.calls).toEqual([[11]]);
+    expect(timing.onSocketFirstPosition.mock.calls).toEqual([[28]]);
+    expect(socket.close).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("bounds a stalled token response body and skips the upgrade", async () => {
     const json = vi.fn(stalled);
     fetch.mockResolvedValueOnce({ ok: true, status: 200, json });

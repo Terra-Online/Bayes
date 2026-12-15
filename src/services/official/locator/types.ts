@@ -19,4 +19,15 @@ export type PositionReadTelemetry = {
   upstreamHttpMs: number | null;
   upstreamSocketMs: number | null;
   recoveryMs: number | null;
+  stages: {
+    activeSelectionChecks: number;
+    activeSelectionMs: number | null;
+    httpAttempts: number;
+    socketAttempts: number;
+    socketTokenMs: number | null;
+    socketUpgradeMs: number | null;
+    // Auth and the first valid position are elapsed from socket upgrade, on success only.
+    socketAuthAckAfterUpgradeMs: number | null;
+    socketFirstPositionAfterUpgradeMs: number | null;
+  };
 };
