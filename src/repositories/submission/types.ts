@@ -1,3 +1,5 @@
+import type { CommentAttachment } from "@/services/ugc/contract/commentAttachment";
+
 export type SnapshotReviewStatus =
   | "pending_openai"
   | "pending_audit"
@@ -82,6 +84,7 @@ export interface PublicSubmissionComment extends CommentStructure {
   poiHash: string;
   poiType: string;
   content: string;
+  attachment?: CommentAttachment;
   author: {
     nickname: string;
     publicUid: string;

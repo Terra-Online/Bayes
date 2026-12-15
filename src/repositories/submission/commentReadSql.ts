@@ -2,7 +2,7 @@
 // Context traversal needs hidden structural rows too; only public_snapshot_id
 // grants display access. Mapping a hidden structural row produces a content-free placeholder.
 export const publicCommentRows = `comment_rows AS NOT MATERIALIZED (
-  SELECT s.*, r.id AS snapshot_id, r.content,
+  SELECT s.*, r.id AS snapshot_id, r.content, r.attachment_spoiler,
     r.review_status, r.created_at AS snapshot_created_at
   FROM ugc_submissions s
   LEFT JOIN ugc_snapshots r ON r.id = (
@@ -11,7 +11,7 @@ export const publicCommentRows = `comment_rows AS NOT MATERIALIZED (
 )`;
 
 export const ownerCommentRows = `comment_rows AS NOT MATERIALIZED (
-  SELECT s.*, r.id AS snapshot_id, r.content,
+  SELECT s.*, r.id AS snapshot_id, r.content, r.attachment_spoiler,
     r.review_status, r.created_at AS snapshot_created_at
   FROM ugc_submissions s
   JOIN v_ugc_submission_visibility v ON v.submission_id = s.id
@@ -21,7 +21,7 @@ export const ownerCommentRows = `comment_rows AS NOT MATERIALIZED (
 // Start with the pending-only index so a small owner overlay never walks the
 // author's full approved history before applying its limit.
 export const pendingCommentRows = `comment_rows AS NOT MATERIALIZED (
-  SELECT s.*, r.id AS snapshot_id, r.content,
+  SELECT s.*, r.id AS snapshot_id, r.content, r.attachment_spoiler,
     r.review_status, r.created_at AS snapshot_created_at
   FROM ugc_snapshots r INDEXED BY idx_ugc_snapshots_one_pending
   JOIN ugc_submissions s ON s.id = r.submission_id AND s.revision = r.revision

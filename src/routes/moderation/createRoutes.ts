@@ -12,6 +12,7 @@ import {
   listDuplicateMarkerImages,
 } from "@/repositories/submission-duplicates";
 import { archiveTestImageSubmissions } from "@/repositories/submission-review";
+import { getPendingCommentAttachment } from "@/repositories/submission/imageAssets";
 import { listManagementSubmissions } from "@/repositories/submission/managementReads";
 import { ALL_STATUSES, type SubmissionStatus } from "@/repositories/submission/types";
 import {
@@ -39,6 +40,7 @@ import { sendModerationWarning } from "@/services/moderation/warnings";
 import type { AppEnv } from "@/types/app";
 
 import { requireModerationUnlocked } from "./lock";
+import { snapshotFileResponse } from "./snapshotFile";
 
 function parseStatuses(raw: string | undefined): SubmissionStatus[] | undefined {
   if (!raw?.trim()) {
@@ -186,6 +188,31 @@ export function createRoutes() {
             limit: parsed.data.limit,
           })) satisfies z.output<typeof docs.managementPageSchema>,
         );
+      },
+    )
+    .get(
+      "/pending/:id/snapshots/:snapshotId/file",
+      operation("getPendingCommentScreenshot", "Moderation", "Read a pending comment screenshot", {
+        errors: [404, 429, 503],
+        security: sessionSecurity,
+        description: "Reviewer or administrator access to the current pending comment snapshot.",
+        responses: {
+          200: {
+            description: "Screenshot bytes; private, no-store.",
+            content: { "image/*": { schema: { type: "string", format: "binary" } } },
+          },
+        },
+      }),
+      requireAuth,
+      requireRole(["p", "a"]),
+      rateLimit("auth"),
+      async (c) => {
+        const image = await getPendingCommentAttachment(
+          c.env.DB,
+          c.req.param("id"),
+          c.req.param("snapshotId"),
+        );
+        return snapshotFileResponse(c.env.UGC_BUCKET, image);
       },
     )
     .get(

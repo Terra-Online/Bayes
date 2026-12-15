@@ -6,6 +6,7 @@ import { ApiError } from "@/lib/errors";
 import { rateLimit } from "@/middleware/rate-limit";
 import { readPublicCommentsFromWorkersCache } from "@/publicRead/client/client";
 import { resolvePublicCommentCacheNamespace } from "@/publicRead/client/scope";
+import { getCommentAttachment } from "@/repositories/submission/imageAssets";
 import { listUserCommentsByMarker } from "@/repositories/submission/listComments";
 import { operation, sessionSecurity, optionalSessionSecurity } from "@/routes/openapi/operation";
 import * as docs from "@/routes/schema/uploads";
@@ -135,6 +136,48 @@ export function createRoutes() {
           });
 
           return viewerReadResponse(publicResponse, items);
+        },
+      )
+      .get(
+        "/comments/:id/snapshots/:snapshotId/file",
+        operation("getCommentAttachment", "Comments", "Read a comment screenshot", {
+          errors: [404, 429, 503],
+          security: optionalSessionSecurity,
+          description:
+            "Serves public versions, the uploader's pending version, or the unchanged public screenshot on an administrator's own pending edit.",
+          responses: {
+            200: {
+              description: "Screenshot bytes",
+              content: { "image/*": { schema: { type: "string", format: "binary" } } },
+            },
+          },
+        }),
+        rateLimit("public"),
+        async (c) => {
+          const identity = await getOptionalAuthIdentity(c.env, {
+            cookie: c.req.header("cookie"),
+            authorization: c.req.header("authorization"),
+          });
+          const attachment = await getCommentAttachment(
+            c.env.DB,
+            c.req.param("id"),
+            c.req.param("snapshotId"),
+            identity?.uid,
+          );
+          const object = attachment && (await c.env.UGC_BUCKET.get(attachment.filePath));
+          if (!object) {
+            throw new ApiError(404, "IMAGE_NOT_FOUND", "Comment screenshot was not found.");
+          }
+          return new Response(object.body, {
+            headers: {
+              "Content-Type":
+                object.httpMetadata?.contentType ??
+                attachment.mimeType ??
+                "application/octet-stream",
+              "Cache-Control": "private, no-store",
+              "X-Content-Type-Options": "nosniff",
+            },
+          });
         },
       )
       // Keep after /comments/mine so "mine" is not treated as a comment ID.

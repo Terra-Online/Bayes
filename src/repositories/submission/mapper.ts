@@ -181,6 +181,9 @@ export function publicCommentFromRow(
     parentId: submission.parentId,
     depth: submission.commentDepth,
     content: submission.content ?? "",
+    ...(row.attachment_spoiler == null
+      ? {}
+      : { attachment: { spoiler: Boolean(row.attachment_spoiler) } }),
     author:
       submission.submitter?.publicUid && submission.submitter.nickname
         ? {

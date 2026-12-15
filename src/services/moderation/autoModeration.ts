@@ -145,14 +145,13 @@ async function moderateSubmission(
   let approved: boolean;
   let categorySummary: string;
   try {
-    const imageUrl =
-      submission.kind === "image" && submission.filePath
-        ? await resolveModerationImageUrl(bindings.UGC_BUCKET, {
-            filePath: submission.filePath,
-            mimeType: submission.mimeType,
-            fallbackUrl: `${config.ugcAssetBaseUrl.replace(/\/$/, "")}/${submission.filePath}`,
-          })
-        : undefined;
+    const imageUrl = submission.filePath
+      ? await resolveModerationImageUrl(bindings.UGC_BUCKET, {
+          filePath: submission.filePath,
+          mimeType: submission.mimeType,
+          fallbackUrl: `${config.ugcAssetBaseUrl.replace(/\/$/, "")}/${submission.filePath}`,
+        })
+      : undefined;
     const result = await requestOpenAiModeration(bindings.OPENAI_API_KEY, {
       text: submission.content ?? "",
       imageUrl,

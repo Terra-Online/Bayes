@@ -61,7 +61,8 @@ export async function getReviewTarget(
     s.id, s.kind, s.poi_id AS markerId, s.poi_hash AS poiHash, s.poi_type AS poiType,
     s.user_id AS userId, s.parent_id AS parentId, s.comment_depth AS commentDepth,
     s.created_at AS createdAt, s.updated_at AS updatedAt,
-    f.id AS snapshotId, f.content, f.file_path AS filePath, f.mime_type AS mimeType,
+    f.id AS snapshotId, f.content, f.mime_type AS mimeType,
+    CASE WHEN s.kind='image' OR f.attachment_spoiler IS NOT NULL THEN f.file_path END AS filePath,
     f.size_bytes AS sizeBytes, f.review_status AS reviewStatus,
     f.creation_source AS creationSource,f.review_version AS reviewVersion,
     EXISTS (SELECT 1 FROM ugc_snapshots earlier WHERE earlier.submission_id=s.id

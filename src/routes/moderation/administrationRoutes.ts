@@ -33,6 +33,7 @@ import {
 import type { AppEnv } from "@/types/app";
 
 import { requireModerationUnlocked } from "./lock";
+import { snapshotFileResponse } from "./snapshotFile";
 
 function parseCursor(raw: string | undefined): HistoryCursor | undefined {
   if (!raw) {
@@ -185,7 +186,8 @@ export function createRoutes() {
       operation("getHistoricalImage", "Moderation", "Read historical image bytes", {
         errors: [404, 409, 422, 429, 503],
         security: sessionSecurity,
-        description: "Administrator-only historical image access; private, no-store.",
+        description:
+          "Administrator-only access to stored images and comment screenshots; private, no-store.",
         responses: {
           200: {
             description: "Private historical image; Content-Type follows the stored MIME type.",
@@ -201,20 +203,7 @@ export function createRoutes() {
           c.req.param("id"),
           c.req.param("snapshotId"),
         );
-        if (!image) {
-          throw new ApiError(404, "IMAGE_NOT_FOUND", "Historical image not found.");
-        }
-        const object = await c.env.UGC_BUCKET.get(image.filePath);
-        if (!object) {
-          throw new ApiError(404, "IMAGE_NOT_FOUND", "Historical image not found.");
-        }
-        return new Response(object.body, {
-          headers: {
-            "Content-Type":
-              object.httpMetadata?.contentType ?? image.mimeType ?? "application/octet-stream",
-            "Cache-Control": "private, no-store",
-          },
-        });
+        return snapshotFileResponse(c.env.UGC_BUCKET, image);
       },
     )
     .post(
