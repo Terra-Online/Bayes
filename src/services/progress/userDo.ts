@@ -42,7 +42,7 @@ import {
   type PublicProgressState,
 } from "./model";
 import { drainUserProgressStatsOutbox } from "./outbox";
-import { commitProgressSync, getProgressSyncMutation } from "./repository";
+import { commitProgressSync, readProgressSyncInput } from "./repository";
 import { errorResponse, jsonResponse } from "./responses";
 
 type NormalizedSyncPatch = {
@@ -472,7 +472,7 @@ export class OEMUserDO {
     eventId: string,
     manifest: RegisteredManifest,
   ): Promise<Response> {
-    const existingMutation = await getProgressSyncMutation(
+    const { mutation: existingMutation, progress: user } = await readProgressSyncInput(
       this.env.DB,
       uid,
       incoming.clientMutationId,
@@ -493,7 +493,6 @@ export class OEMUserDO {
       });
     }
 
-    const user = await getUserByUid(this.env.DB, uid);
     if (!user) {
       throw new ApiError(404, "USER_NOT_FOUND", "User profile was not found.");
     }
