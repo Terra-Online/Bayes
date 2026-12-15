@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+import {
+  listManagementSubmissions,
+  type ManagementPage,
+} from "@/repositories/submission/managementReads";
 import { createMockBindings, createMockR2Object } from "@/test/bindings";
 import {
   createSnapshotModerationFixture,
@@ -58,6 +62,94 @@ beforeEach(() => {
 afterEach(() => {
   fixture.database.close();
   vi.restoreAllMocks();
+});
+
+it("keeps a stable management page order and full totals even past the last row", async () => {
+  const headers = fixture.createReviewerSession("a", "paging-admin");
+  const createdAt = "2026-10-13T12:00:00Z";
+  fixture.submission({ id: "active", reviewStatus: "approved", createdAt });
+  fixture.submission({ id: "pending-b", reviewStatus: "pending_openai", createdAt });
+  fixture.submission({ id: "pending-a", reviewStatus: "pending_audit", createdAt });
+  fixture.submission({ id: "rejected", reviewStatus: "rejected", createdAt });
+  fixture.submission({ id: "flagged", reviewStatus: "approved", createdAt });
+  fixture.database.sqlite.exec(`
+    INSERT INTO ugc_submission_flags(submission_id,user_id) VALUES ('flagged','paging-admin');
+    INSERT INTO ugc_snapshots_review_audit(id,snapshot_id,from_status,to_status,source,admin_user_id,note,created_at)
+      VALUES ('older','snapshot-flagged','pending_audit','approved','admin','paging-admin','older','2026-10-13T12:00:00Z'),
+        ('latest','snapshot-flagged','pending_audit','approved','admin','paging-admin','latest','2026-10-13T12:00:00Z');
+  `);
+  const readPage = async (query: string): Promise<ManagementPage> => {
+    const response = await fixture.request(`/submissions?${query}`, { headers });
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  const first = await readPage("limit=2");
+  expect(first.items.map(({ id }) => id)).toEqual(["pending-a", "pending-b"]);
+  expect(first.nextOffset).toBe(2);
+  const second = await readPage("limit=2&offset=2");
+  expect(second.items.map(({ id }) => id)).toEqual(["flagged", "rejected"]);
+  expect(second.items[0]).toMatchObject({
+    status: "flagged",
+    flagCount: 1,
+    frontier: { snapshotId: "snapshot-flagged", reviewStatus: "approved" },
+    publicSnapshot: { snapshotId: "snapshot-flagged" },
+    latestReviewAudit: { id: "latest", note: "latest" },
+  });
+  expect(second.nextOffset).toBe(4);
+  const pastEnd = await readPage("limit=2&offset=20");
+  expect(pastEnd).toMatchObject({ items: [], offset: 20, nextOffset: null, stats: first.stats });
+  expect(pastEnd.stats).toMatchObject({
+    total: 5,
+    byKind: [{ kind: "comment", count: 5 }],
+    byStatus: [
+      { status: "active", count: 1 },
+      { status: "flagged", count: 1 },
+      { status: "pending_audit", count: 1 },
+      { status: "pending_openai", count: 1 },
+      { status: "stale", count: 1 },
+    ],
+  });
+  const filtered = await readPage(
+    "reviewStatus=approved&kind=comment&authorId=author&limit=1&offset=1",
+  );
+  expect(filtered).toMatchObject({
+    items: [{ id: "active" }],
+    nextOffset: null,
+    stats: { total: 2, byReviewStatus: [{ reviewStatus: "approved", count: 2 }] },
+  });
+});
+
+it("finds older rejected reports independently of queue filters and keeps direct lookups exact", async () => {
+  fixture.createReviewerSession("a", "report-admin");
+  fixture.submission({ id: "old", reviewStatus: "rejected", createdAt: "2026-01-01T00:00:00Z" });
+  fixture.submission({ id: "new", reviewStatus: "approved", createdAt: "2026-02-01T00:00:00Z" });
+  fixture.database.sqlite.exec(`
+    INSERT INTO ugc_submission_flags(submission_id,user_id,active)
+    VALUES ('old','report-admin',1),('new','report-admin',0);
+  `);
+  const reports = await listManagementSubmissions(fixture.database.db, {
+    mode: "reports",
+    statuses: ["active"],
+    createdFrom: "2026-02-01",
+    reviewStatus: "approved",
+  });
+  expect(reports).toMatchObject({
+    items: [{ id: "old", status: "stale", flagCount: 1 }],
+    stats: { total: 1 },
+    nextOffset: null,
+  });
+  const direct = await listManagementSubmissions(fixture.database.db, {
+    submissionId: "new",
+    mode: "reports",
+    offset: 100,
+  });
+  expect(direct).toMatchObject({
+    items: [{ id: "new", status: "active", flagCount: 0 }],
+    stats: { total: 1 },
+    limit: 1,
+    offset: 0,
+    nextOffset: null,
+  });
 });
 
 it("returns a committed admin revision after queue delivery even when delivery bookkeeping fails", async () => {

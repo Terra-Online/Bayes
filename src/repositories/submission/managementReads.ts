@@ -85,8 +85,20 @@ const snapshot = (
 ) => `json_object('snapshotId',${alias}.id,'revision',${alias}.revision,
   'content',${alias}.content,'filePath',${alias}.file_path,'mimeType',${alias}.mime_type,
   'sizeBytes',${alias}.size_bytes,'reviewStatus',${alias}.review_status,'reviewVersion',${alias}.review_version,'createdAt',${alias}.created_at)`;
-// One coherent record selects frontier/public content and their IDs together.
-const selection = `WITH management AS (SELECT
+// Keep eligibility, order, and counts independent of the expensive detail projection.
+const candidates = `candidates AS (SELECT
+  s.id,s.kind,s.poi_type AS poiType,s.user_id AS userId,s.created_at AS createdAt,
+  s.deleted_at AS deletedAt,s.deleted_by AS deletedBy,f.review_status AS reviewStatus,
+  EXISTS (SELECT 1 FROM ugc_submission_flags g WHERE g.submission_id=s.id AND g.active=1) AS hasFlags,
+  CASE WHEN s.deleted_at IS NOT NULL
+    OR f.review_status IN ('rejected','unknown') THEN 'stale'
+    WHEN f.review_status IN ('pending_openai','pending_audit') THEN f.review_status
+    WHEN EXISTS (SELECT 1 FROM ugc_submission_flags g WHERE g.submission_id=s.id AND g.active=1)
+    THEN 'flagged' ELSE 'active' END AS status
+  FROM ugc_submissions s
+  JOIN ugc_snapshots f ON f.submission_id=s.id AND f.revision=s.revision)`;
+// The page drives detail lookups; the visibility view still selects coherent snapshots.
+const details = `management AS (SELECT
   s.id,s.kind,s.poi_id AS markerId,s.poi_hash AS poiHash,s.poi_type AS poiType,
   s.user_id AS userId,s.parent_id AS parentId,s.comment_depth AS commentDepth,
   s.created_at AS createdAt,s.updated_at AS updatedAt,
@@ -98,18 +110,14 @@ const selection = `WITH management AS (SELECT
   CASE WHEN s.deleted_by=s.user_id THEN s.deleted_at END AS authorDeletedAt,
   CASE WHEN s.deleted_by IS NOT s.user_id THEN s.deleted_at END AS adminDeletedAt,
   CASE WHEN s.deleted_by IS NOT s.user_id THEN s.deleted_by END AS adminDeletedBy,
-  CASE WHEN s.deleted_at IS NOT NULL
-    OR f.review_status IN ('rejected','unknown') THEN 'stale'
-    WHEN f.review_status IN ('pending_openai','pending_audit') THEN f.review_status
-    WHEN EXISTS (SELECT 1 FROM ugc_submission_flags g WHERE g.submission_id=s.id AND g.active=1)
-    THEN 'flagged' ELSE 'active' END AS status,
+  page.status,
   CASE WHEN u.id IS NULL THEN NULL ELSE json_object('uid',u.id,'uidNumber',u.uid_number,
     'publicUid',CASE WHEN u.uid_number IS NOT NULL AND u.uid_suffix IS NOT NULL THEN CAST(u.uid_number AS TEXT)||u.uid_suffix ELSE NULL END,
     'role',u.role,'karma',u.karma,'nickname',u.nickname,'avatar',u.avt) END AS submitter,
   (SELECT json_object('id',a.id,'snapshotId',a.snapshot_id,'fromStatus',a.from_status,
     'toStatus',a.to_status,'source',a.source,'adminUserId',a.admin_user_id,'note',a.note,'createdAt',a.created_at)
     FROM ugc_snapshots_review_audit a WHERE a.snapshot_id=f.id ORDER BY a.rowid DESC LIMIT 1) AS latestReviewAudit
-  FROM ugc_submissions s
+  FROM page CROSS JOIN ugc_submissions s ON s.id=page.id
   JOIN v_ugc_submission_visibility v ON v.submission_id=s.id
   JOIN ugc_snapshots f ON f.id=v.frontier_snapshot_id AND f.submission_id=s.id
   LEFT JOIN ugc_snapshots p ON p.id=v.public_snapshot_id AND p.submission_id=s.id
@@ -141,7 +149,7 @@ export async function listManagementSubmissions(
   if (input.submissionId) {
     add("id =", input.submissionId);
   } else if (input.mode === "reports") {
-    clauses.push("flagCount > 0");
+    clauses.push("hasFlags = 1");
   } else {
     if (input.reviewStatus) {
       add("reviewStatus =", input.reviewStatus);
@@ -185,14 +193,17 @@ export async function listManagementSubmissions(
       WHEN 'flagged' THEN 1 WHEN 'active' THEN 3 ELSE 1 END,createdAt ASC,id ASC`;
   const result = await db.batch([
     db
-      .prepare(`${selection} SELECT id,kind,markerId,poiHash,poiType,userId,parentId,commentDepth,createdAt,updatedAt,
+      .prepare(`WITH ${candidates}, page AS MATERIALIZED (
+      SELECT id,status FROM candidates WHERE ${where}
+      ORDER BY ${order} LIMIT ?${bindings.length + 1} OFFSET ?${bindings.length + 2}),
+      ${details}
+      SELECT id,kind,markerId,poiHash,poiType,userId,parentId,commentDepth,createdAt,updatedAt,
       frontier,publicSnapshot,flagCount,deletedAt,deletedBy,lifecycleVersion,authorDeletedAt,adminDeletedAt,adminDeletedBy,
-      status,submitter,latestReviewAudit FROM management WHERE ${where}
-      ORDER BY ${order} LIMIT ?${bindings.length + 1} OFFSET ?${bindings.length + 2}`)
+      status,submitter,latestReviewAudit FROM management ORDER BY ${order}`)
       .bind(...bindings, limit, offset),
     db
-      .prepare(`${selection} SELECT kind,poiType,status,reviewStatus,COUNT(*) AS count
-      FROM management WHERE ${where} GROUP BY kind,poiType,status,reviewStatus`)
+      .prepare(`WITH ${candidates} SELECT kind,poiType,status,reviewStatus,COUNT(*) AS count
+      FROM candidates WHERE ${where} GROUP BY kind,poiType,status,reviewStatus`)
       .bind(...bindings),
   ]);
   const items = (result[0].results as unknown as Row[]).map((row) => ({
