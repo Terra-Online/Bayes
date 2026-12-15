@@ -2,6 +2,12 @@ import type { DatabaseSync } from "node:sqlite";
 
 import type { SnapshotReviewStatus } from "@/repositories/submission/types";
 
+// A real 1x1 VP8 frame exercises the upload fast path.
+export const lossyWebp = Uint8Array.from(
+  atob("UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAUAmJaQAA3AA/v02aAA="),
+  (value) => value.charCodeAt(0),
+);
+
 export interface ImageSnapshotFixture {
   id: string;
   userId: string;

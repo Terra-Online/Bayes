@@ -26,7 +26,6 @@ const WEBP_RESIZE_EDGE = 2560;
 const WEBP_QUALITY = 80;
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 
-const passthroughMimeTypes = new Set(["image/webp", "image/avif"]);
 const supportedMimeTypes = new Set([
   "image/jpeg",
   "image/png",
@@ -93,7 +92,7 @@ async function prepareImage(body, sourceMimeType) {
     throw new Error(`Unsupported image MIME type: ${sourceMimeType}`);
   }
 
-  if (passthroughMimeTypes.has(sourceMimeType)) {
+  if (sourceMimeType === "image/avif") {
     return {
       body,
       mimeType: sourceMimeType,
@@ -107,8 +106,12 @@ async function prepareImage(body, sourceMimeType) {
     limitInputPixels: 64_000_000,
   }).rotate();
   const metadata = await image.metadata();
+  if (sourceMimeType === "image/webp" && (metadata.format !== "webp" || metadata.pages > 1)) {
+    throw new Error("Expected a static WebP image");
+  }
   const longestEdge = Math.max(metadata.width ?? 0, metadata.height ?? 0);
   const shouldConvert =
+    metadata.format === "webp" ||
     isHeifMime(sourceMimeType) ||
     body.byteLength >= WEBP_CONVERSION_MIN_BYTES ||
     longestEdge >= WEBP_CONVERSION_MIN_EDGE;
@@ -128,7 +131,7 @@ async function prepareImage(body, sourceMimeType) {
       fit: "inside",
       withoutEnlargement: true,
     })
-    .webp({ quality: WEBP_QUALITY })
+    .webp({ quality: WEBP_QUALITY, lossless: false })
     .toBuffer();
 
   return {

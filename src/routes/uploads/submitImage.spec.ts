@@ -6,7 +6,7 @@ import { requestIdMiddleware } from "@/middleware/request-id";
 import { createMockBindings, createMockR2Object, type MockBindings } from "@/test/bindings";
 import { createTestDatabase, type TestDatabase } from "@/test/database/createTestDatabase";
 import { insertAuthenticatedUser, type SessionHeaders } from "@/test/fixtures/auth";
-import { insertImageSnapshot } from "@/test/fixtures/imageSnapshots";
+import { insertImageSnapshot, lossyWebp } from "@/test/fixtures/imageSnapshots";
 import type { Bindings } from "@/types/app";
 
 vi.mock("@cloudflare/containers", () => ({ getRandom: vi.fn() }));
@@ -77,7 +77,11 @@ describe("image submission through HTTP", () => {
     const form = new FormData();
     form.set(
       "file",
-      new File([new Uint8Array([1, 2, 3])], options.fileName ?? "test.png", { type: mimeType }),
+      new File(
+        [mimeType === "image/webp" ? lossyWebp : new Uint8Array([1, 2, 3])],
+        options.fileName ?? "test.png",
+        { type: mimeType },
+      ),
     );
     form.set("markerId", "42");
     form.set("poiHash", "hash");
@@ -152,7 +156,7 @@ describe("image submission through HTTP", () => {
       markerId: "42",
       filePath: "prod/original.webp",
     });
-    configureUploadPersistence(3);
+    configureUploadPersistence(lossyWebp.length);
     const betaHeaders = {
       origin: "invalid-origin",
       referer: "https://beta.opendfieldmap.org/marker/42",
@@ -198,7 +202,7 @@ describe("image submission through HTTP", () => {
   });
 
   it("keeps untrusted POI labels inside the generated object path", async () => {
-    configureUploadPersistence(3);
+    configureUploadPersistence(lossyWebp.length);
     const response = await request(undefined, "image/webp", {
       fields: { poiHash: "../", poiType: "矿石" },
     });
@@ -226,7 +230,7 @@ describe("image submission through HTTP", () => {
   });
 
   it("retains the stored image and pending snapshot for backfill when moderation enqueue fails", async () => {
-    configureUploadPersistence(3);
+    configureUploadPersistence(lossyWebp.length);
     mocks.autoModerationQueue.send.mockRejectedValue(new Error("Queue send failed"));
 
     const response = await request(undefined, "image/webp");
@@ -248,7 +252,7 @@ describe("image submission through HTTP", () => {
     ]);
     expect(mocks.ugcBucket.put).toHaveBeenCalledWith(
       rows[0]!.file_path,
-      new Uint8Array([1, 2, 3]).buffer,
+      lossyWebp.buffer,
       expect.any(Object),
     );
     expect(mocks.ugcBucket.delete).not.toHaveBeenCalled();
@@ -381,13 +385,14 @@ describe("image submission through HTTP", () => {
   it.each(["image/webp", "image/avif"])(
     "passes through %s without a container",
     async (mimeType) => {
-      configureUploadPersistence(3);
+      const bytes = mimeType === "image/webp" ? lossyWebp : new Uint8Array([1, 2, 3]);
+      configureUploadPersistence(bytes.length);
       const response = await request(undefined, mimeType);
       expect(response.status).toBe(200);
       const payload = (await response.json()) as { submission: { id: string; filePath: string } };
       expect(mocks.ugcBucket.put).toHaveBeenCalledWith(
         payload.submission.filePath,
-        new Uint8Array([1, 2, 3]).buffer,
+        bytes.buffer,
         expect.objectContaining({
           httpMetadata: expect.objectContaining({ contentType: mimeType }),
           customMetadata: expect.objectContaining({ convertedToWebp: "false" }),
@@ -397,7 +402,7 @@ describe("image submission through HTTP", () => {
         database.sqlite
           .prepare("SELECT mime_type, size_bytes FROM ugc_snapshots WHERE submission_id = ?")
           .get(payload.submission.id),
-      ).toEqual({ mime_type: mimeType, size_bytes: 3 });
+      ).toEqual({ mime_type: mimeType, size_bytes: bytes.length });
       expect(getRandom).not.toHaveBeenCalled();
     },
   );

@@ -10,7 +10,7 @@ import { listAllImageFilePaths } from "@/repositories/submission-review";
 import { listVisibleImageCountsByMarker } from "@/repositories/submission/imageCoverage";
 import { listActiveImagesByMarker } from "@/repositories/submission/listImages";
 import { createImageLifecycleFixture } from "@/test/fixtures/imageLifecycle";
-import { insertImageSnapshot } from "@/test/fixtures/imageSnapshots";
+import { insertImageSnapshot, lossyWebp } from "@/test/fixtures/imageSnapshots";
 import { insertSubmission } from "@/test/fixtures/submissions";
 
 const fixtures: ReturnType<typeof createImageLifecycleFixture>[] = [];
@@ -112,7 +112,7 @@ describe("snapshot image HTTP paths", () => {
     database.sqlite.exec(`CREATE TRIGGER fail_image_snapshot BEFORE INSERT ON ugc_snapshots
       BEGIN SELECT RAISE(ABORT,'snapshot write unavailable'); END;`);
     const form = new FormData();
-    form.set("file", new File([new Uint8Array([1])], "image.webp", { type: "image/webp" }));
+    form.set("file", new File([lossyWebp], "image.webp", { type: "image/webp" }));
     form.set("markerId", "marker-1");
     form.set("poiHash", "hash");
     form.set("poiType", "poi");
@@ -170,7 +170,7 @@ describe("snapshot image HTTP paths", () => {
     const { database, request, moderation, env } = setup();
     env.UGC_BUCKET.put = vi.fn().mockResolvedValue(null);
     const form = new FormData();
-    form.set("file", new File([new Uint8Array([1, 2, 3])], "image.webp", { type: "image/webp" }));
+    form.set("file", new File([lossyWebp], "image.webp", { type: "image/webp" }));
     form.set("markerId", "marker-1");
     form.set("poiHash", "hash");
     form.set("poiType", "poi");

@@ -80,7 +80,6 @@ test("uses the security-patched sharp and native dependencies", () => {
 for (const [format, mimeType] of [
   ["png", "image/png"],
   ["jpeg", "image/jpeg"],
-  ["webp", "image/webp"],
   ["avif", "image/avif"],
 ]) {
   test(`preserves small ${format} images`, async () => {
@@ -90,6 +89,22 @@ for (const [format, mimeType] of [
     assert.equal(response.headers.get("content-type"), mimeType);
     assert.equal(response.headers.get("x-converted-to-webp"), "false");
     assert.deepEqual(Buffer.from(await response.arrayBuffer()), input);
+  });
+}
+
+for (const [width, lossless] of [
+  [32, true],
+  [3200, false],
+]) {
+  test(`encodes forwarded WebP as VP8 at width ${width}`, async () => {
+    const input = await image(width, 40).withIccProfile("srgb").webp({ lossless }).toBuffer();
+    const response = await prepare(input, "image/webp");
+    assert.equal(response.headers.get("x-converted-to-webp"), "true");
+    const output = Buffer.from(await response.arrayBuffer());
+    assert.equal(output.toString("ascii", 12, 16), "VP8 ");
+    const { info } = await sharp(output).raw().toBuffer({ resolveWithObject: true });
+    assert.equal(info.width, Math.min(width, 2560));
+    assert.equal(info.height, width === 3200 ? 32 : 40);
   });
 }
 

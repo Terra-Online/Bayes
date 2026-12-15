@@ -6,7 +6,11 @@ libheif security updates. Builds fail if the installed system libheif is
 older than 1.23.4. The HEVC decoder plugin is installed explicitly.
 
 Sharp's SVG, GIF, TIFF, VIPS and HEIF input loaders are blocked. JPEG/PNG
-processing remains available; WebP/AVIF pass through, and HEIC/HEIF are
+processing remains available. The Worker passes through static VP8 below
+4 MiB and 2160 pixels on both axes. The container re-encodes forwarded
+static WebP as lossy WebP at quality 80, limiting the long edge to 2560
+without enlargement. Animated WebP is rejected to avoid dropping frames.
+AVIF passes through, and HEIC/HEIF are
 decoded by the system `heif-convert` before sharp processes the resulting PNG.
 
 ## Container regression checks

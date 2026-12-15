@@ -7,7 +7,7 @@ import {
   createImageLifecycleFixture,
   type ImageLifecycleFixture,
 } from "@/test/fixtures/imageLifecycle";
-import { insertImageSnapshot } from "@/test/fixtures/imageSnapshots";
+import { insertImageSnapshot, lossyWebp } from "@/test/fixtures/imageSnapshots";
 
 let database: ImageLifecycleFixture["database"];
 let env: ImageLifecycleFixture["env"];
@@ -279,7 +279,7 @@ describe("image submission", () => {
     "preserves an already compressed %s upload and warns about another image at the same marker",
     async (mime) => {
       insertImageSnapshot(database.sqlite, { id: "existing", userId: "reader", kind: "image" });
-      const bytes = new Uint8Array([1, 2, 3]);
+      const bytes = mime === "image/webp" ? lossyWebp : new Uint8Array([1, 2, 3]);
       const response = await request(
         "/images",
         "author",
@@ -296,7 +296,7 @@ describe("image submission", () => {
       });
       expect(submission(payload.submission.id)).toMatchObject({
         mime_type: mime,
-        size_bytes: 3,
+        size_bytes: bytes.length,
         status: "pending_openai",
       });
       expect(storage.get(payload.submission.filePath)).toMatchObject({

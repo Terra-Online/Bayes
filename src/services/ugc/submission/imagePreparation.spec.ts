@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createMockBindings, type MockBindings } from "@/test/bindings";
 import { createTestDatabase, type TestDatabase } from "@/test/database/createTestDatabase";
+import { lossyWebp } from "@/test/fixtures/imageSnapshots";
 
 import { prepareUploadImageForStorage } from "./imagePreparation";
 
@@ -36,6 +37,42 @@ describe("image preparation transport", () => {
     database.close();
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it("routes lossless, oversized and unrecognized WebP through the container", async () => {
+    const lossless = Buffer.from("UklGRhoAAABXRUJQVlA4TA4AAAAvAAAAAAcQEf0PRET/Aw==", "base64");
+    const wide = lossyWebp.slice();
+    new DataView(wide.buffer).setUint16(26, 2160, true);
+    const large = new Uint8Array(4 * 1024 * 1024);
+    large.set(lossyWebp);
+    new DataView(large.buffer).setUint32(4, large.length - 8, true);
+    new DataView(large.buffer).setUint32(16, large.length - 20, true);
+    for (const bytes of [lossless, wide, large, lossyWebp.slice(0, 20)]) {
+      mocks.imageTranscoder.fetch.mockResolvedValueOnce(
+        new Response(lossyWebp, {
+          headers: { "content-type": "image/webp", "x-converted-to-webp": "true" },
+        }),
+      );
+      const result = await prepareUploadImageForStorage({
+        body: Uint8Array.from(bytes).buffer,
+        mimeType: "image/webp",
+        transcoder: mocks.bindings.OEM_IMG_TRANS,
+      });
+      expect(result.converted).toBe(true);
+      expect(result.body).toEqual(lossyWebp.buffer);
+    }
+    mocks.imageTranscoder.fetch.mockResolvedValueOnce(
+      new Response(lossless, {
+        headers: { "content-type": "image/webp", "x-converted-to-webp": "false" },
+      }),
+    );
+    await expect(
+      prepareUploadImageForStorage({
+        body: Uint8Array.from(lossless).buffer,
+        mimeType: "image/webp",
+        transcoder: mocks.bindings.OEM_IMG_TRANS,
+      }),
+    ).rejects.toMatchObject({ code: "IMAGE_PROCESSING_BAD_RESPONSE" });
   });
 
   it.each([
