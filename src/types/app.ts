@@ -84,6 +84,7 @@ export interface Bindings {
   EMAIL_FROM_EMAIL?: string;
   EMAIL_FROM_NAME?: string;
   EMAIL_TEMPLATE_DEFAULT_LOCALE?: string;
+  UAT_ISOLATED?: string;
   LOCK_PROGRESS_ENDPOINTS?: string;
   LOCK_MODERATION_ENDPOINTS?: string;
   LOCK_UPLOAD_ENDPOINTS?: string;

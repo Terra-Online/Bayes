@@ -55,7 +55,18 @@ export function createAuthConfiguration(env: Bindings) {
       sendOnSignUp: false,
       autoSignInAfterVerification: true,
     },
-    socialProviders: createAuthSocialProviders(env),
+    socialProviders: env.UAT_ISOLATED === "true" ? {} : createAuthSocialProviders(env),
+    ...(env.UAT_ISOLATED === "true" && {
+      disabledPaths: [
+        "/sign-up/email",
+        "/sign-in/email-otp",
+        "/email-otp/send-verification-otp",
+        "/request-password-reset",
+        "/forget-password",
+        "/sign-in/social",
+        "/link-social",
+      ],
+    }),
     user: {
       modelName: "users",
       fields: { emailVerified: "email_verified", createdAt: "created_at", updatedAt: "updated_at" },

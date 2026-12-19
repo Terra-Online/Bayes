@@ -1,3 +1,4 @@
+import "./lib/outboundPolicy";
 import { handleNotificationLiveUpgrade } from "@/routes/notify/liveUpgrade";
 import { recordHeatmapFailure } from "@/services/heatmap/metrics";
 import { runHeatmapMaintenance } from "@/services/heatmap/publisher";
@@ -113,7 +114,17 @@ async function runProgressRecovery(env: Bindings): Promise<void> {
 
 export default {
   async fetch(request: Request, env: Bindings, ctx: ExecutionContext) {
-    const path = new URL(request.url).pathname;
+    const url = new URL(request.url);
+    if (env.UAT_ISOLATED === "true") {
+      const origin = request.headers.get("Origin");
+      if (url.origin !== env.BETTER_AUTH_URL || !env.BETTER_AUTH_SECRET) {
+        return new Response(null, { status: 503 });
+      }
+      if (origin !== env.CORS_ORIGINS && (origin !== null || request.method !== "GET")) {
+        return new Response(null, { status: 403 });
+      }
+    }
+    const path = url.pathname;
     const handle = () =>
       runWithAuthRequest(async () => {
         const liveResponse = await handleNotificationLiveUpgrade(request, env);
