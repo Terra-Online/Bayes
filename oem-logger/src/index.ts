@@ -1,5 +1,8 @@
+import { compactDailyLogs, compactHourlyLogs, HOURLY_CRON } from "./compactLogs";
+
 type LoggerEnv = {
   OEM_ERR: D1Database;
+  LOG_BUCKET?: R2Bucket;
 };
 
 type FetchEventInfo = {
@@ -189,7 +192,22 @@ export default {
     );
   },
 
-  scheduled(_controller: ScheduledController, env: LoggerEnv, ctx: ExecutionContext): void {
+  scheduled(controller: ScheduledController, env: LoggerEnv, ctx: ExecutionContext): void {
+    const nowMs = controller.scheduledTime || Date.now();
+    if (controller.cron === HOURLY_CRON) {
+      if (!env.LOG_BUCKET) {
+        return;
+      }
+      ctx.waitUntil(
+        compactHourlyLogs(env.LOG_BUCKET, nowMs).catch((error) => {
+          console.error("[oem-errogger] failed hourly log compaction", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }),
+      );
+      return;
+    }
+
     ctx.waitUntil(
       env.OEM_ERR.prepare(`
         DELETE FROM worker_errors
@@ -202,5 +220,15 @@ export default {
           });
         }),
     );
+
+    if (env.LOG_BUCKET) {
+      ctx.waitUntil(
+        compactDailyLogs(env.LOG_BUCKET, nowMs).catch((error) => {
+          console.error("[oem-errogger] failed daily log compaction", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }),
+      );
+    }
   },
 };

@@ -21,7 +21,7 @@
     "typecheck": "tsc --noEmit",
     "typecheck:logger": "tsc --noEmit -p oem-logger/tsconfig.json",
     "lint": "eslint .",
-    "logger:check": "pnpm run typecheck:logger && eslint oem-logger && vitest run oem-logger/src/index.spec.ts && wrangler deploy --dry-run --config oem-logger/wrangler.toml",
+    "logger:check": "pnpm run typecheck:logger && eslint oem-logger && vitest run oem-logger/src && wrangler deploy --dry-run --config oem-logger/wrangler.toml",
     "feedback:dev": "wrangler dev --config oem-feedback/wrangler.toml",
     "feedback:deploy": "wrangler deploy --config oem-feedback/wrangler.toml",
     "check": "pnpm run format:check && pnpm run waf:check && pnpm run typecheck && pnpm run lint && pnpm test && pnpm run test:auth-runtime && pnpm run test:worker-lifecycle && pnpm run test:openapi-runtime && pnpm run test:feedback-runtime",

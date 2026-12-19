@@ -8,7 +8,7 @@ The retained logger cron continues to expire historical D1 errors after 120 days
 
 | Pipeline | Destination | Retention |
 | --- | --- | --- |
-| Legacy Tail Worker `oem-errogger` (no backend subscription after deployment) | D1 `OEM-ERR`, table `worker_errors` | 120 days |
+| Legacy Tail Worker `oem-errogger` (no backend subscription after deployment) | D1 `OEM-ERR`, table `worker_errors`; R2 `opendfieldmap-log` hourly/daily `.ndjson.gz` compaction | D1 120 days; R2 180 days |
 | `oem-backend` → Logpush | Private R2 bucket `opendfieldmap-log` | 180 days, once the lifecycle is applied |
 
 ## Legacy Tail errors
@@ -48,6 +48,10 @@ entrypoint, deployment version, logs, and exceptions are included.
 Existing Observability persistence and 5% trace sampling remain independent.
 Logpush delivers batches automatically, typically around once a minute, with
 possibly multiple files per minute; batch settings do not guarantee delivery latency.
+`oem-errogger` compacts settled raw `.log.gz` files hourly into
+`workers/oem-backend/YYYYMMDD/hourly/*.ndjson.gz` (`10 * * * *`), then merges closed UTC
+days into a single `workers/oem-backend/YYYYMMDD/daily.ndjson.gz` (`17 3 * * *`) and
+removes day directories older than 180 days.
 
 Each executed HTTP handler adds one `oem.request` console entry. Its fields are
 defined in [`requestTelemetry.ts`](../src/lib/requestTelemetry.ts):
