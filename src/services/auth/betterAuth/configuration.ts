@@ -2,6 +2,7 @@ import type { BetterAuthOptions } from "better-auth";
 import { bearer, emailOTP } from "better-auth/plugins";
 
 import { getSessionTtlSeconds } from "@/lib/config";
+import { isLocalBackendUrl } from "@/lib/isLocalBackendUrl";
 import { envOrThrow } from "@/lib/utils";
 import { sendAuthOtpEmail, sendPasswordResetEmail } from "@/services/email";
 import type { Bindings } from "@/types/app";
@@ -38,6 +39,15 @@ export function createAuthConfiguration(env: Bindings) {
       resetPasswordTokenExpiresIn: 15 * 60,
       sendResetPassword: async ({ user, url }, request) => {
         const locale = resolvePreferredEmailLocale(env, user, request);
+        if (isLocalBackendUrl(env.BETTER_AUTH_URL)) {
+          console.info(`[local-dev][auth] Password reset URL for ${user.email}: ${url}`);
+          try {
+            await sendPasswordResetEmail(env, { to: user.email, locale, url });
+          } catch (error) {
+            console.warn("[local-dev][auth] Password reset email delivery skipped", error);
+          }
+          return;
+        }
         const waitUntil = getAuthWaitUntil();
         const delivery = sendPasswordResetEmail(env, { to: user.email, locale, url });
         if (waitUntil) {
@@ -122,6 +132,15 @@ export function createAuthConfiguration(env: Bindings) {
         async sendVerificationOTP({ email, otp }, ctx) {
           const request = pickRequestFromCtx(ctx);
           const locale = resolvePreferredEmailLocale(env, null, request);
+          if (isLocalBackendUrl(env.BETTER_AUTH_URL)) {
+            console.info(`[local-dev][auth] OTP for ${email}: ${otp}`);
+            try {
+              await sendAuthOtpEmail(env, { to: email, locale, otp });
+            } catch (error) {
+              console.warn("[local-dev][auth] OTP email delivery skipped", error);
+            }
+            return;
+          }
           await sendAuthOtpEmail(env, { to: email, locale, otp });
         },
       }),
