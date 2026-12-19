@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev --env local --env-file .dev.vars.local",
+    "dev": "node scripts/dev.mjs",
     "dev:remote": "wrangler dev --remote",
     "dev:local": "node scripts/dev-with-google-proxy.mjs --env local",
     "deploy": "bash scripts/deploy-with-dev-vars.sh",
