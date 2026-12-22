@@ -3,6 +3,7 @@ import { bodyLimit } from "hono/body-limit";
 import { createMiddleware } from "hono/factory";
 import { z } from "zod";
 
+import { isWorldFeedbackOrigin } from "@/lib/browserOrigins";
 import { getImageUploadConfig } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
 import { recordFeedbackThread, reserveFeedbackTicket } from "@/repositories/feedback";
@@ -81,7 +82,7 @@ export function createRoutes() {
     limitBody,
     async (c) => {
       const origin = c.req.header("origin");
-      if (origin && !isTrustedFrontendOrigin(c.env, origin)) {
+      if (origin && !isWorldFeedbackOrigin(origin) && !isTrustedFrontendOrigin(c.env, origin)) {
         throw new ApiError(403, "UNTRUSTED_ORIGIN", "This origin cannot submit feedback.");
       }
       const { OEM_FEEDBACK, OEM_FEEDBACK_RATE_LIMIT } = c.env;

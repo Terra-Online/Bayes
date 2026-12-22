@@ -387,6 +387,22 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
       [latest + 1, latest + 2].map((id) => `OEMFB-A${String(id).padStart(3, "0")}`),
     );
 
+    const beforeWorld = sent.length;
+    for (const origin of ["https://world.opendfieldmap.org", "https://world.oem.re"]) {
+      const response = await submit(
+        { submissionId: randomUUID(), body: "World suggestion" },
+        { origin, "cf-connecting-ip": "192.0.2.21" },
+      );
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("access-control-allow-origin"), origin);
+    }
+    const denied = await submit(
+      { submissionId: randomUUID(), body: "Untrusted origin" },
+      { origin: "https://world.oem.re.example.org" },
+    );
+    assert.equal(denied.status, 403);
+    assert.equal(sent.length, beforeWorld + 2);
+
     const relay = await worker.getWorker("oem-feedback");
     const internalSubmit = (input) =>
       relay.fetch("https://feedback.internal/submit", {

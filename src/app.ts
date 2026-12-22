@@ -4,6 +4,7 @@ import { cors } from "hono/cors";
 import {
   DEFAULT_FRONTEND_ORIGINS,
   isLocalBrowserOrigin,
+  isWorldFeedbackOrigin,
   parseOriginList,
 } from "./lib/browserOrigins";
 import { addFrontendOrigins } from "./lib/frontendOriginAdditions";
@@ -28,6 +29,13 @@ export function createApp() {
       "*",
       cors({
         origin: (origin, c) => {
+          if (isWorldFeedbackOrigin(origin)) {
+            const method =
+              c.req.method === "OPTIONS"
+                ? c.req.header("Access-Control-Request-Method")
+                : c.req.method;
+            return c.req.path === "/feedback/v1" && method === "POST" ? origin : null;
+          }
           const local = isLocalBackendUrl(c.env.BETTER_AUTH_URL);
           if (local && isLocalBrowserOrigin(origin)) {
             return origin;
@@ -40,7 +48,10 @@ export function createApp() {
             ? origin
             : null;
         },
-        allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allowMethods: (origin) =>
+          isWorldFeedbackOrigin(origin)
+            ? ["POST"]
+            : ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allowHeaders: [
           "Content-Type",
           "Authorization",
