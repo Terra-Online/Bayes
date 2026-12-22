@@ -31,14 +31,39 @@ export async function reserveFeedbackTicket(
   return ticket;
 }
 
+export async function reserveIssueTicket(db: D1Database, submissionId: string): Promise<Ticket> {
+  // INSERT OR IGNORE would advance AUTOINCREMENT on each replay.
+  const [, found] = await db.batch<Ticket>([
+    db
+      .prepare(
+        `INSERT INTO world_issue_tickets (submission_id)
+       SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM world_issue_tickets WHERE submission_id = ?1)`,
+      )
+      .bind(submissionId),
+    db
+      .prepare(
+        `SELECT id, NULL AS recipientUserId, thread_id AS threadId
+       FROM world_issue_tickets WHERE submission_id = ?1`,
+      )
+      .bind(submissionId),
+  ]);
+  const ticket = found?.results?.[0];
+  if (!ticket) {
+    throw new Error("The reserved World issue could not be read.");
+  }
+  return ticket;
+}
+
 export async function recordFeedbackThread(
   db: D1Database,
   ticketId: number,
   threadId: string,
+  issue = false,
 ): Promise<void> {
+  const table = issue ? "world_issue_tickets" : "feedback_tickets";
   const record = await db
     .prepare(
-      `UPDATE feedback_tickets SET thread_id = ?2
+      `UPDATE ${table} SET thread_id = ?2
        WHERE id = ?1 AND (thread_id IS NULL OR thread_id = ?2)
        RETURNING thread_id`,
     )

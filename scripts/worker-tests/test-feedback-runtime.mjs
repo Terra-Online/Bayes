@@ -18,6 +18,8 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     bundleFixture(temporary, "feedback", join(root, "oem-feedback/src/index.ts")),
   ]);
   const forum = "1462378579403735251";
+  const issueChannel = "1462378792235438132";
+  let issueType = 15;
   const threadId = "1462378579403735252";
   const authSecret = "local-feedback-test-secret-at-least-32-characters";
   const relaySecret = "test-feedback-relay-secret-at-least-32-characters";
@@ -56,9 +58,22 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
       {
         ...feedback,
         name: "oem-feedback",
-        bindings: { DISCORD_BOT_TOKEN: "stub-discord-token", DISCORD_FORUM_ID: forum },
+        bindings: {
+          DISCORD_BOT_TOKEN: "stub-discord-token",
+          DISCORD_FORUM_ID: forum,
+          DISCORD_ISSUE_CHANNEL_ID: issueChannel,
+        },
         durableObjects: { SUBMISSIONS: { className: "Submission", useSQLite: true } },
         outboundService: async (request) => {
+          if (request.method === "GET") {
+            assert.equal(request.url, `https://discord.com/api/v10/channels/${issueChannel}`);
+            assert.equal(request.headers.get("authorization"), "Bot stub-discord-token");
+            return Response.json({
+              id: issueChannel,
+              guild_id: "1338365284448206899",
+              type: issueType,
+            });
+          }
           requests.push({ url: request.url, authorization: request.headers.get("authorization") });
           const multipart = request.headers.get("content-type")?.startsWith("multipart/form-data");
           const messageAttachments = [];
@@ -87,7 +102,8 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
           return Response.json(
             {
               id: postedThreadId,
-              parent_id: forum,
+              channel_id: request.url.endsWith("/messages") ? issueChannel : undefined,
+              parent_id: request.url.includes(issueChannel) ? issueChannel : forum,
               message: {
                 id: postedThreadId,
                 ...(multipart ? { attachments: messageAttachments } : {}),
@@ -402,6 +418,62 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     );
     assert.equal(denied.status, 403);
     assert.equal(sent.length, beforeWorld + 2);
+
+    const diagnostic = {
+      submissionId: randomUUID(),
+      body: "terrain/fill @everyone exceeded sample budget",
+      issue: {
+        build: "main-local.js",
+        browser: "Firefox",
+        locale: "en-US",
+        device: "Mac",
+        display: "1512x982",
+        stage: "pipeline",
+        adapter: "default",
+        limits: "32 B",
+        features: "texture-compression-bc",
+      },
+    };
+    const world = { origin: "https://world.oem.re", ...signedIn, "cf-connecting-ip": "192.0.2.74" };
+    const mainSite = { ...signedIn, "cf-connecting-ip": "192.0.2.73" };
+    assert.equal((await submit(diagnostic, mainSite)).status, 403);
+    const issue = await submit(diagnostic, world);
+    assert.equal(issue.status, 200, await issue.clone().text());
+    const receipt = await issue.json();
+    assert.equal(receipt.ticket, "OEMIS-B001");
+    assert.equal(
+      requests.at(-1).url,
+      `https://discord.com/api/v10/channels/${issueChannel}/threads`,
+    );
+    assert.equal(sent.at(-1).name, "[OEM Issue]OEMIS-B001");
+    assert.deepEqual(sent.at(-1).message.allowed_mentions, { parse: [] });
+    const details = sent.at(-1).message.embeds[0];
+    assert.equal(details.author, undefined);
+    assert.ok(details.description.includes(diagnostic.body));
+    assert.ok(
+      details.fields.some((field) => field.name === "limits" && field.value.includes("32 B")),
+    );
+    const delivered = sent.length;
+    assert.deepEqual(await (await submit(diagnostic, world)).json(), receipt);
+    assert.equal(
+      (await submit({ ...diagnostic, issue: { ...diagnostic.issue, display: "changed" } }, world))
+        .status,
+      422,
+    );
+    assert.equal(sent.length, delivered);
+    issueType = 0;
+    const text = await submit(
+      { ...diagnostic, submissionId: randomUUID() },
+      { ...world, origin: "https://world.opendfieldmap.org", "cf-connecting-ip": "192.0.2.75" },
+    );
+    assert.equal((await text.json()).ticket, "OEMIS-B002");
+    assert.equal(
+      requests.at(-1).url,
+      `https://discord.com/api/v10/channels/${issueChannel}/messages`,
+    );
+    assert.equal(sent.at(-1).content, "[OEM Issue]OEMIS-B002");
+    const issueCount = await db.prepare("SELECT count(*) AS n FROM world_issue_tickets").first("n");
+    assert.equal(issueCount, 2);
 
     const relay = await worker.getWorker("oem-feedback");
     const internalSubmit = (input) =>

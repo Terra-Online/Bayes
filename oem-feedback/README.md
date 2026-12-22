@@ -28,6 +28,20 @@ fingerprint includes the ordered attachments when present. A definitive Discord
 rejection allows a retry. An ambiguous result keeps the receipt so resubmitting
 the same ID cannot create another post during that window.
 
+## World startup errors
+
+Only the two World origins can submit the JSON issue variant to the same
+endpoint. The report includes the error and a bounded set of diagnostics. It
+does not accept images or resolve an account. Apply D1 migration
+`0045_world_issue_tickets.sql` before deploying Bayes. The table holds only
+the independent sequence number, submission UUID and Discord receipt ID.
+
+The private Worker checks the configured `DISCORD_ISSUE_CHANNEL_ID` and guild
+before sending. A forum receives a thread named `[OEM Issue]OEMIS-B001` and
+a text channel receives the same label above the diagnostic embed. The bot
+needs access to view the channel, send messages and embed links. A failed
+check leaves the issue unsent. Retrying uses the original UUID and ticket.
+
 ## Discord replies
 
 Dovetail listens for replies by members who can manage messages in a
