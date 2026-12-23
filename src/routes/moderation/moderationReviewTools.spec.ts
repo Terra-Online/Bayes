@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { onAppError } from "@/middleware/error-handler";
+import { createMockBindings, createMockR2Object } from "@/test/bindings";
 import {
   createSnapshotModerationFixture,
   type SnapshotModerationFixture,
@@ -274,6 +275,44 @@ describe("moderation review tools", () => {
     expect(reviewAudits()).toHaveLength(0);
     expect(authorPoints()).toBe(20);
     expect(notificationMessages()).toEqual([]);
+  });
+
+  it("restricts every UAT orphan audit page and metadata lookup to the test namespace", async () => {
+    env.BETTER_AUTH_URL = "https://oem-backend-uatenv.example.workers.dev";
+    env.UAT_ISOLATED = "true";
+    env.UGC_UPLOAD_TEST_PREFIX = "_test";
+    const { ugcBucket } = createMockBindings({ DB: database.db });
+    env.UGC_BUCKET = ugcBucket;
+    const retained = createMockR2Object({ key: "_test/poi/used.webp", size: 10 });
+    const orphan = createMockR2Object({ key: "_test/poi/unused.webp", size: 20 });
+    const foreign = createMockR2Object({ key: "_test-other/unused.webp", size: 30 });
+    submission({ id: "used", kind: "image", filePath: retained.key });
+    submission({ id: "production", kind: "image", filePath: "poi/used.webp" });
+    ugcBucket.list
+      .mockResolvedValueOnce({
+        objects: [retained, foreign],
+        delimitedPrefixes: [],
+        truncated: true,
+        cursor: "next",
+      })
+      .mockResolvedValueOnce({ objects: [orphan], delimitedPrefixes: [], truncated: false });
+    ugcBucket.head.mockResolvedValueOnce(orphan);
+    const app = createRoutes().onError(onAppError);
+    const response = await app.request(
+      `${env.BETTER_AUTH_URL}/images/orphans`,
+      { headers: createReviewerSession("a") },
+      env,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      items: [{ key: orphan.key }],
+      stats: { r2ObjectCount: 2, r2SizeBytes: 30, referencedFileCount: 1 },
+    });
+    expect(ugcBucket.list.mock.calls).toEqual([
+      [expect.objectContaining({ prefix: "_test/" })],
+      [expect.objectContaining({ prefix: "_test/", cursor: "next" })],
+    ]);
+    expect(ugcBucket.head.mock.calls).toEqual([[orphan.key]]);
   });
 
   it("reports unreferenced objects across storage pages while treating archived images as retained references", async () => {

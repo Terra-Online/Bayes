@@ -12,7 +12,7 @@ import {
   markImageModerationQueued,
 } from "@/repositories/submission/createImage";
 import { UGC_PUBLIC_IMAGE_CACHE_CONTROL } from "@/services/ugc/contract/imageDelivery";
-import type { ImageReadScope } from "@/services/ugc/contract/imageScope";
+import { TEST_UPLOAD_PREFIX, type ImageReadScope } from "@/services/ugc/contract/imageScope";
 import type { AuthUser, Bindings } from "@/types/app";
 
 import { buildUploadObjectKey, prepareUploadImageForStorage } from "./imagePreparation";
@@ -147,7 +147,7 @@ export async function submitImage(bindings: Bindings, input: SubmitImageInput) {
     poiHash,
     snapshotId,
     mimeType: preparedImage.mimeType,
-    prefix: input.uploadPrefix,
+    prefix: bindings.UAT_ISOLATED === "true" ? TEST_UPLOAD_PREFIX : input.uploadPrefix,
   });
 
   input.signal.throwIfAborted();

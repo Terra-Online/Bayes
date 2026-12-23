@@ -18,6 +18,7 @@ import {
 import { applyUserPointsDelta } from "@/repositories/users";
 import { getModerationPointsDeltaWithDailyBackoff } from "@/services/karma/moderationPoints";
 import { hintUgcEvent } from "@/services/notify/hints";
+import { isUgcKeyAllowed } from "@/services/ugc/contract/imageScope";
 import type { Bindings } from "@/types/app";
 
 import { notifySubmissionModerationResult } from "./notifications";
@@ -122,7 +123,10 @@ async function moderateSubmission(
 ): Promise<"active" | "pending_audit" | null> {
   const { bindings, config } = runtime;
   const submission = await getAutomaticReviewTarget(bindings.DB, submissionId, expectedSnapshotId);
-  if (!submission) {
+  if (
+    !submission ||
+    (submission.kind === "image" && !isUgcKeyAllowed(bindings, submission.filePath))
+  ) {
     return null;
   }
 

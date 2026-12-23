@@ -11,11 +11,12 @@ beforeEach(() => {
   objects = new Map();
 });
 
-function request(url: string, backendUrl: string, init: RequestInit) {
+function request(url: string, backendUrl: string, init: RequestInit, isolated?: string) {
   const app = new Hono<AppEnv>();
   app.route("/__demo", createRoutes());
   return app.request(url, { ...init, method: "PUT" }, {
     BETTER_AUTH_URL: backendUrl,
+    UAT_ISOLATED: isolated,
     UGC_BUCKET: {
       put: async (key: string, body: ArrayBuffer, options: R2PutOptions) => {
         objects.set(key, {
@@ -28,6 +29,17 @@ function request(url: string, backendUrl: string, init: RequestInit) {
 }
 
 describe("local demo object upload HTTP", () => {
+  it("hides local sync in isolated UAT but reports missing keys on local development", async () => {
+    const backend = "http://localhost:8787";
+    const init = { headers: { "x-demo-local-sync": "1" } };
+    const local = await request(`${backend}/__demo/r2`, backend, init);
+    expect(local.status).toBe(400);
+    expect(await local.json()).toEqual({ error: "missing_key" });
+    const isolated = await request(`${backend}/__demo/r2?key=poi/file.webp`, backend, init, "true");
+    expect(isolated.status).toBe(404);
+    expect(objects.size).toBe(0);
+  });
+
   it.each([
     {
       name: "a production backend",

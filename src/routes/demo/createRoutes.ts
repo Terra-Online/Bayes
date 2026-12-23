@@ -13,6 +13,7 @@ export function createRoutes() {
     .put("/r2", async (c) => {
       const requestUrl = new URL(c.req.url);
       if (
+        c.env.UAT_ISOLATED === "true" ||
         !isLocalBackendUrl(c.env.BETTER_AUTH_URL) ||
         !isLocalBackendUrl(c.req.url) ||
         c.req.header("x-demo-local-sync") !== "1"

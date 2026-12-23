@@ -63,7 +63,12 @@ export function createRoutes() {
 
           const ids = requireMarkerIds(parsed.data, false);
           const config = getUgcReadConfig(c.env);
-          const scope = resolveImageScope(c.req.raw, config.ugcUploadPathPrefix, parsed.data.scope);
+          const scope = resolveImageScope(
+            c.req.raw,
+            config.ugcUploadPathPrefix,
+            parsed.data.scope,
+            c.env.UAT_ISOLATED,
+          );
           const items = await listUserImagesByMarker(c.env.DB, {
             userId: user.uid,
             markerIds: ids,
@@ -106,7 +111,12 @@ export function createRoutes() {
           }
 
           const config = getRuntimeConfig(c.env);
-          const scope = resolveImageScope(c.req.raw, config.ugcUploadPathPrefix, parsed.data.scope);
+          const scope = resolveImageScope(
+            c.req.raw,
+            config.ugcUploadPathPrefix,
+            parsed.data.scope,
+            c.env.UAT_ISOLATED,
+          );
           const identity = await getOptionalAuthIdentity(c.env, {
             cookie: c.req.header("cookie"),
             authorization: c.req.header("authorization"),
@@ -172,7 +182,12 @@ export function createRoutes() {
           }
           const ids = requireMarkerIds(parsed.data);
           const config = getUgcReadConfig(c.env);
-          const scope = resolveImageScope(c.req.raw, config.ugcUploadPathPrefix, parsed.data.scope);
+          const scope = resolveImageScope(
+            c.req.raw,
+            config.ugcUploadPathPrefix,
+            parsed.data.scope,
+            c.env.UAT_ISOLATED,
+          );
           const limit = parsed.data.limit ?? 6;
           const assetBaseUrl = resolvePublicAssetBaseUrl(c.req.url, config.ugcAssetBaseUrl);
 

@@ -16,6 +16,7 @@ UAT_ISOLATED = "true"
 BETTER_AUTH_URL = "https://oem-backend-uatenv.cirisus.workers.dev"
 NATIVE_API_ORIGINS = "https://oem-backend-uatenv.cirisus.workers.dev"
 UGC_ASSET_BASE_URL = "https://assets.invalid"
+UGC_UPLOAD_TEST_PREFIX = "_test"
 LOCK_UPLOAD_ENDPOINTS = "true"
 LOCK_MODERATION_ENDPOINTS = "true"
 ENABLE_COMMENT_TRANSLATION_PREWARM = "false"
@@ -43,7 +44,7 @@ migrations_dir = "migrations-heatmap"
 
 [[r2_buckets]]
 binding = "UGC_BUCKET"
-bucket_name = "opendfieldmap-ugc-uatenv"
+bucket_name = "opendfieldmap-ugc"
 
 [[kv_namespaces]]
 binding = "OEM_KV"

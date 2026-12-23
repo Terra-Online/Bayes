@@ -1,5 +1,7 @@
 import { buildPublicUgcAssetUrl } from "@/lib/publicUgcAssets";
 import { listAllImageFilePaths } from "@/repositories/submission-review";
+import { isUgcKeyAllowed, TEST_OBJECT_PREFIX } from "@/services/ugc/contract/imageScope";
+import type { Bindings } from "@/types/app";
 
 export type OrphanImageObject = {
   key: string;
@@ -25,33 +27,42 @@ export type OrphanImageReport = {
   };
 };
 
-export async function getOrphanImages(payload: {
-  db: D1Database;
-  bucket: R2Bucket;
-  assetBaseUrl: string;
-}): Promise<OrphanImageReport> {
-  const referencedPaths = new Set(await listAllImageFilePaths(payload.db));
+export async function getOrphanImages(
+  env: Pick<Bindings, "DB" | "UGC_BUCKET" | "UAT_ISOLATED">,
+  assetBaseUrl: string,
+): Promise<OrphanImageReport> {
+  const prefix = env.UAT_ISOLATED === "true" ? TEST_OBJECT_PREFIX : undefined;
+  const referencedPaths = new Set<string>();
+  for (const key of await listAllImageFilePaths(env.DB)) {
+    if (isUgcKeyAllowed(env, key)) {
+      referencedPaths.add(key);
+    }
+  }
   const items: OrphanImageObject[] = [];
   let cursor: string | undefined;
   let r2ObjectCount = 0;
   let r2SizeBytes = 0;
 
   do {
-    const listed = await payload.bucket.list({
+    const listed = await env.UGC_BUCKET.list({
+      prefix,
       cursor,
       limit: 1000,
     });
-    r2ObjectCount += listed.objects.length;
 
     for (const object of listed.objects) {
+      if (!isUgcKeyAllowed(env, object.key)) {
+        continue;
+      }
+      r2ObjectCount++;
       r2SizeBytes += object.size;
       if (referencedPaths.has(object.key)) {
         continue;
       }
-      const metadata = await payload.bucket.head(object.key);
+      const metadata = await env.UGC_BUCKET.head(object.key);
       items.push({
         key: object.key,
-        url: buildPublicUgcAssetUrl(payload.assetBaseUrl, object.key),
+        url: buildPublicUgcAssetUrl(assetBaseUrl, object.key),
         sizeBytes: object.size,
         uploadedAt: object.uploaded.toISOString(),
         etag: object.etag,

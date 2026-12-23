@@ -101,6 +101,7 @@ export function createRoutes() {
               c.req.raw,
               getUgcReadConfig(c.env).ugcUploadPathPrefix,
               parsed.data.scope,
+              c.env.UAT_ISOLATED,
             ),
           );
           const publicResponsePromise = readPublicCommentsFromWorkersCache({

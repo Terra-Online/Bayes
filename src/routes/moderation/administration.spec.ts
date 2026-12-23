@@ -315,6 +315,18 @@ it("exposes bounded object histories and historical snapshots only to administra
   expect((await fixture.request("/submissions/missing/history", { headers })).status).toBe(404);
 });
 
+it("denies UAT administrators historical files outside the test namespace before R2", async () => {
+  fixture.env.UAT_ISOLATED = "true";
+  fixture.submission({ id: "prod", kind: "image", filePath: "poi/original.webp" });
+  const { ugcBucket } = createMockBindings({ DB: fixture.env.DB });
+  fixture.env.UGC_BUCKET = ugcBucket;
+  const response = await fixture.request("/submissions/prod/snapshots/snapshot-prod/file", {
+    headers: fixture.createReviewerSession("a"),
+  });
+  expect(response.status).toBe(404);
+  expect(ugcBucket.get).not.toHaveBeenCalled();
+});
+
 it("preserves image bytes when correcting a caption and authorizes historical files before storage access", async () => {
   fixture.submission({
     id: "image",

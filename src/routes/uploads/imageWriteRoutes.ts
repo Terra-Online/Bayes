@@ -76,7 +76,12 @@ export function createRoutes() {
           file,
           ...parsed.data,
           uploadPrefix: resolveUploadPrefix(c.req.raw, config.ugcUploadPathPrefix),
-          scope: resolveImageScope(c.req.raw, config.ugcUploadPathPrefix, undefined),
+          scope: resolveImageScope(
+            c.req.raw,
+            config.ugcUploadPathPrefix,
+            undefined,
+            c.env.UAT_ISOLATED,
+          ),
           signal: c.req.raw.signal,
           requestId: c.get("requestId"),
         });

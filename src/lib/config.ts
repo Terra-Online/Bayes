@@ -1,3 +1,4 @@
+import { TEST_UPLOAD_PREFIX } from "@/services/ugc/contract/imageScope";
 import type { Bindings } from "@/types/app";
 
 export interface RuntimeConfig {
@@ -60,7 +61,6 @@ const DEFAULT_PROGRESS_TTL_SECONDS = 7 * 24 * 60 * 60;
 const DEFAULT_UPLOAD_URL_TTL_SECONDS = 15 * 60;
 const DEFAULT_MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
 const DEFAULT_UGC_ASSET_BASE_URL = "https://assets.opendfieldmap.org";
-const DEFAULT_TEST_UPLOAD_PREFIX = "_test";
 const DEFAULT_SURGE_BACKOFF_MULTIPLIER = 3;
 const DEFAULT_GOOGLE_TRANSLATE_LOCATION = "global";
 const DEFAULT_GOOGLE_TRANSLATE_GLOSSARY_VERSION = "g2026-07-19";
@@ -203,10 +203,13 @@ export function getUgcReadConfig(
 ): Pick<RuntimeConfig, "ugcAssetBaseUrl" | "ugcUploadPathPrefix"> {
   return {
     ugcAssetBaseUrl: (env.UGC_ASSET_BASE_URL ?? DEFAULT_UGC_ASSET_BASE_URL).replace(/\/$/, ""),
-    ugcUploadPathPrefix: normalizeUploadPrefix(
-      env.UGC_UPLOAD_TEST_PREFIX ??
-        (isLocalBackendUrl(env.BETTER_AUTH_URL) ? DEFAULT_TEST_UPLOAD_PREFIX : ""),
-    ),
+    ugcUploadPathPrefix:
+      env.UAT_ISOLATED === "true"
+        ? TEST_UPLOAD_PREFIX
+        : normalizeUploadPrefix(
+            env.UGC_UPLOAD_TEST_PREFIX ??
+              (isLocalBackendUrl(env.BETTER_AUTH_URL) ? TEST_UPLOAD_PREFIX : ""),
+          ),
   };
 }
 

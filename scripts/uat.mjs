@@ -19,7 +19,7 @@ function checkConfig() {
   }
   const source = readFileSync(new URL(`../${config}`, import.meta.url), "utf8");
   const hash = createHash("sha256").update(source.replaceAll("\r\n", "\n")).digest("hex");
-  if (hash !== "bff76d840e24cd58e804d3844f9426b5b3d4ea80198b8fed72d15b356254f961") {
+  if (hash !== "ed057a94d23d8aee1b7d456f31912bd8cf05045764b9c08d4a319544e4185c03") {
     throw new Error("Review UAT config before deploying");
   }
 }
