@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 
-import { findFeedbackThread, reserveFeedbackTicket } from "@/repositories/feedback";
+import { findFeedbackThread, reserveTicket } from "@/repositories/feedback";
 import { createTestDatabase } from "@/test/database/createTestDatabase";
 import { applyMigrations, migrations } from "@/test/database/migrations";
 
@@ -22,12 +22,18 @@ it("preserves a registered thread when sequential tickets are introduced", async
       id: 1,
       recipientUserId: "submitter",
     });
-    expect(await reserveFeedbackTicket(database.db, "legacy-submission", "submitter")).toEqual({
+    expect(
+      await reserveTicket(database.db, false, "legacy-submission", "submitter", "{}", "hash", 1, 2),
+    ).toMatchObject({
+      payload: null,
       id: 1,
       recipientUserId: "submitter",
       threadId: "1462378579403735252",
     });
-    expect(await reserveFeedbackTicket(database.db, "new-submission", null)).toEqual({
+    expect(
+      await reserveTicket(database.db, false, "new-submission", null, "{}", "hash", 1, 2),
+    ).toMatchObject({
+      payload: "{}",
       id: 2,
       recipientUserId: null,
       threadId: null,

@@ -48,6 +48,39 @@ afterEach(() => {
 });
 
 describe("browser cross-origin access", () => {
+  it.each(["https://world.opendfieldmap.org", "https://world.oem.re"])(
+    "limits %s to feedback submission",
+    async (origin) => {
+      const app = createApp();
+      database = createTestDatabase();
+      const env = {
+        ...createMockBindings({ DB: database.db }).bindings,
+        BETTER_AUTH_URL: "https://api.opendfieldmap.org",
+      };
+      const preflight = (path: string, method: string, source = origin) =>
+        app.request(
+          path,
+          {
+            method: "OPTIONS",
+            headers: { origin: source, "access-control-request-method": method },
+          },
+          env,
+        );
+      const allowed = await preflight("/feedback/v1", "POST");
+      expect(allowed.headers.get("access-control-allow-origin")).toBe(origin);
+      expect(allowed.headers.get("access-control-allow-methods")).toBe("POST");
+      for (const rejected of [
+        await preflight("/feedback/v1", "GET"),
+        await preflight("/feedback/v1", "POST", `${origin}.example.org`),
+        await preflight("/feedback/v1/discord-replies", "POST"),
+        await preflight("/auth/v1/session", "GET"),
+      ]) {
+        expect(rejected.headers.get("access-control-allow-origin")).toBeNull();
+      }
+      expect(isTrustedCallbackUrlForResponse(env, `${origin}/`)).toBe(false);
+    },
+  );
+
   it("allows the deployed Layers origins for sessions and callbacks alongside existing settings", async () => {
     database = createTestDatabase();
     const additions = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8").match(

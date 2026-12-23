@@ -5,15 +5,7 @@ const UID_START = 100000;
 const DEFAULT_UID_SUFFIX = "AA";
 const USER_ACTIVITY_UPDATE_INTERVAL_MS = 60 * 60 * 1000;
 
-export interface UserRecord {
-  uid: string;
-  uidNumber: number;
-  uidSuffix: string;
-  email: string;
-  role: Role;
-  avt: number;
-  nickname: string;
-  nicknameConfirmed: boolean;
+export interface UserProgressRecord {
   progressVersion: number;
   progressMarker: string;
   progressChecksum: string;
@@ -26,6 +18,17 @@ export interface UserRecord {
   progressLastMutationId: string | null;
   progressCloudSynced: boolean;
   progressSyncedAt: number | null;
+}
+
+export interface UserRecord extends UserProgressRecord {
+  uid: string;
+  uidNumber: number;
+  uidSuffix: string;
+  email: string;
+  role: Role;
+  avt: number;
+  nickname: string;
+  nicknameConfirmed: boolean;
   points: number;
   karma: number;
   createdAt: string;
@@ -121,21 +124,8 @@ export function formatPublicUid(uidNumber: number, uidSuffix: string): string {
   return `${normalizedNumber}${normalizedSuffix}`;
 }
 
-function mapUser(row: Record<string, unknown>): UserRecord {
-  const role = normalizeRole(row.role);
-  const points = Number(row.points ?? 0);
-  const karmaFromDb = Number(row.karma);
-  const karma = Number.isFinite(karmaFromDb) ? karmaFromDb : pointsToKarma(points);
-
+export function mapUserProgress(row: Record<string, unknown>): UserProgressRecord {
   return {
-    uid: String(row.id),
-    uidNumber: Number(row.uid_number ?? 0),
-    uidSuffix: normalizeUidSuffix(typeof row.uid_suffix === "string" ? row.uid_suffix : undefined),
-    email: String(row.email),
-    role,
-    avt: Number(row.avt ?? 0),
-    nickname: String(row.nickname),
-    nicknameConfirmed: Number(row.nickname_confirmed ?? 0) === 1,
     progressVersion: Number(row.progress_version ?? 0),
     progressMarker: String(row.progress_marker ?? ""),
     progressChecksum: String(row.progress_checksum ?? ""),
@@ -155,6 +145,25 @@ function mapUser(row: Record<string, unknown>): UserRecord {
       row.progress_synced_at === null || row.progress_synced_at === undefined
         ? null
         : Number(row.progress_synced_at),
+  };
+}
+
+function mapUser(row: Record<string, unknown>): UserRecord {
+  const role = normalizeRole(row.role);
+  const points = Number(row.points ?? 0);
+  const karmaFromDb = Number(row.karma);
+  const karma = Number.isFinite(karmaFromDb) ? karmaFromDb : pointsToKarma(points);
+
+  return {
+    uid: String(row.id),
+    uidNumber: Number(row.uid_number ?? 0),
+    uidSuffix: normalizeUidSuffix(typeof row.uid_suffix === "string" ? row.uid_suffix : undefined),
+    email: String(row.email),
+    role,
+    avt: Number(row.avt ?? 0),
+    nickname: String(row.nickname),
+    nicknameConfirmed: Number(row.nickname_confirmed ?? 0) === 1,
+    ...mapUserProgress(row),
     points,
     karma,
     createdAt: String(row.created_at),

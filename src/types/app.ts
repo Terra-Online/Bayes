@@ -17,6 +17,7 @@ export interface Bindings {
   HEATMAP_MIN_CONTRIBUTORS?: string;
   HEATMAP_SEAL_GRACE_MINUTES?: string;
   UGC_BUCKET: R2Bucket;
+  TICKETS?: R2Bucket;
   OEM_KV?: KVNamespace;
   OEM_USER_DO: DurableObjectNamespace;
   OEM_STATS_DO: DurableObjectNamespace;

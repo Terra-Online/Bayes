@@ -112,6 +112,19 @@ it("keeps public A cached while its author reads pending B with replies and reac
       },
     ],
   });
+  const publicUrl = "/comments?markerId=marker-1&publicOnly=1";
+  const publicWithSession = await request(publicUrl, viewerHeaders);
+  expect(publicWithSession.status).toBe(200);
+  expect(publicWithSession.headers.get("cache-control")).toBe("public, max-age=15");
+  expect(publicWithSession.headers.has("x-oem-viewer-overlay")).toBe(false);
+  expect(publicWithSession.headers.has("set-cookie")).toBe(false);
+  const publicPayload = await publicWithSession.json();
+  expect(publicPayload).toMatchObject({
+    items: [{ id: "root", snapshotId: "A", content: "Published A", replies: [{ id: "reply" }] }],
+  });
+  expect(publicPayload).not.toMatchObject({ items: [{ viewerVote: 1 }] });
+  expect(await (await request(publicUrl)).json()).toEqual(publicPayload);
+
   const mine = await request("/comments/mine?markerId=marker-1", viewerHeaders);
   expect(await mine.json()).toMatchObject({ items: [{ snapshotId: "B", content: "Private B" }] });
   const context = await request("/comments/root?markerId=marker-1", viewerHeaders);
@@ -121,6 +134,35 @@ it("keeps public A cached while its author reads pending B with replies and reac
   const cached = await request("/comments?markerId=marker-1");
   expect(await cached.json()).toMatchObject({
     items: [{ snapshotId: "A", content: "Published A", replies: [{ id: "reply" }] }],
+  });
+});
+
+it("only caches complete public-only results, with a short empty-result lifetime", async () => {
+  insertSubmission(database.sqlite, {
+    id: "available",
+    userId: "other",
+    content: "Available",
+  });
+  const executeOrigin = workersCache.fetch.getMockImplementation()!;
+  workersCache.fetch.mockImplementation((request, init) => {
+    if (new URL(request.url).searchParams.get("markerId") === "unavailable") {
+      return Promise.resolve(new Response(null, { status: 503 }));
+    }
+    return executeOrigin(request, init);
+  });
+
+  const empty = await request("/comments?markerId=empty&publicOnly=1");
+  expect(empty.status).toBe(200);
+  expect(empty.headers.get("cache-control")).toBe("public, max-age=5");
+  expect(await empty.json()).toEqual({ items: [] });
+
+  const partial = await request("/comments?markerIds=marker-1,unavailable&publicOnly=1");
+  expect(partial.status).toBe(200);
+  expect(partial.headers.get("cache-control")).toBe("private, no-store");
+  expect(await partial.json()).toMatchObject({
+    items: [{ id: "available" }],
+    partial: true,
+    failedMarkerIds: ["unavailable"],
   });
 });
 

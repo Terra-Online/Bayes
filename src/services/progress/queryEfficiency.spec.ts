@@ -9,6 +9,7 @@ import {
   cleanupProgressConsistencyRecords,
   getProgressStatsOutboxHealth,
   listDispatchableProgressStatsEvents,
+  readProgressSyncInput,
 } from "./repository";
 
 describe("outbox query efficiency", () => {
@@ -114,4 +115,45 @@ describe("outbox query efficiency", () => {
     )!;
     expect(database.explain(cleanup)).toContain("idx_progress_stats_outbox_processed_cleanup");
   });
+});
+
+it("loads progress or the user's own receipt in one indexed lookup without profile columns", async () => {
+  const database = createTestDatabase();
+  try {
+    const { db, sqlite, queries } = database;
+    insertUser(sqlite, { uid: "lookup-a" });
+    insertUser(sqlite, { uid: "lookup-b" });
+    sqlite.exec(`
+      UPDATE users SET progress_version=6, progress_retained_point_ids='["retained"]'
+      WHERE id='lookup-a';
+      INSERT INTO progress_sync_mutations
+        (uid,mutation_id,request_hash,response_json,result_version,created_at)
+      VALUES ('lookup-b','shared-key','hash-b','{"ok":true}',4,42);
+    `);
+    const before = queries.length;
+    expect(await readProgressSyncInput(db, "lookup-a", "shared-key")).toMatchObject({
+      mutation: null,
+      progress: { progressVersion: 6, progressRetainedPointIds: ["retained"] },
+    });
+    const [lookup] = queries.slice(before);
+    expect(queries).toHaveLength(before + 1);
+    expect(lookup!.sql).not.toMatch(/SELECT\s+\*|email|nickname/i);
+    expect(database.explain(lookup!)).toMatch(/SEARCH receipt.*uid=\? AND mutation_id=\?/);
+    expect(await readProgressSyncInput(db, "lookup-b", "shared-key")).toEqual({
+      mutation: {
+        requestHash: "hash-b",
+        responseJson: '{"ok":true}',
+        resultVersion: 4,
+        createdAt: 42,
+      },
+      progress: null,
+    });
+    sqlite.exec("DELETE FROM users WHERE id='lookup-b'");
+    expect(await readProgressSyncInput(db, "lookup-b", "shared-key")).toEqual({
+      mutation: null,
+      progress: null,
+    });
+  } finally {
+    database.close();
+  }
 });

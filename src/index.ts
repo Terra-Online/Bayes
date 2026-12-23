@@ -1,4 +1,5 @@
 import { handleNotificationLiveUpgrade } from "@/routes/notify/liveUpgrade";
+import { maintainTickets } from "@/services/feedback/delivery";
 import { recordHeatmapFailure } from "@/services/heatmap/metrics";
 import { runHeatmapMaintenance } from "@/services/heatmap/publisher";
 
@@ -43,6 +44,9 @@ function runScheduledJobs(env: Bindings, ctx: ExecutionContext, scheduledTime: n
   }
 
   const config = getRuntimeConfig(env);
+  if (env.OEM_FEEDBACK) {
+    ctx.waitUntil(maintainTickets(env));
+  }
   if (env.HEATMAP_DB) {
     ctx.waitUntil(
       runHeatmapMaintenance(env, scheduledTime).catch(() => recordHeatmapFailure("publish")),

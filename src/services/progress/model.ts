@@ -1,5 +1,5 @@
 import { ApiError } from "@/lib/errors";
-import type { UserRecord } from "@/repositories/users";
+import type { UserProgressRecord } from "@/repositories/users";
 
 export const PROGRESS_BITS_PER_POINT = 1;
 export const PROGRESS_FORMAT_VERSION = 1;
@@ -57,7 +57,7 @@ export interface PublicProgressState {
   retainedPointIds: string[];
 }
 
-export function progressStateFromUser(user: UserRecord | null): ProgressState {
+export function progressStateFromUser(user: UserProgressRecord | null): ProgressState {
   if (!user) {
     return emptyProgressState();
   }

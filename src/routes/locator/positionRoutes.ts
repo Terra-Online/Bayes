@@ -137,6 +137,16 @@ export function createRoutes() {
           upstreamHttpMs: null,
           upstreamSocketMs: null,
           recoveryMs: null,
+          stages: {
+            activeSelectionChecks: 0,
+            activeSelectionMs: null,
+            httpAttempts: 0,
+            socketAttempts: 0,
+            socketTokenMs: null,
+            socketUpgradeMs: null,
+            socketAuthAckAfterUpgradeMs: null,
+            socketFirstPositionAfterUpgradeMs: null,
+          },
           outcome: "ok",
           errorCode: null,
         };
