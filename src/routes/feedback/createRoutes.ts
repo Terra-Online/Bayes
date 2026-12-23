@@ -7,24 +7,23 @@ import { isWorldFeedbackOrigin } from "@/lib/browserOrigins";
 import { getImageUploadConfig } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
 import {
-  recordFeedbackThread,
-  reserveFeedbackTicket,
-  reserveIssueTicket,
-} from "@/repositories/feedback";
-import { jsonBody, operation, optionalSessionSecurity } from "@/routes/openapi/operation";
+  jsonBody,
+  jsonResponse,
+  operation,
+  optionalSessionSecurity,
+} from "@/routes/openapi/operation";
 import { hasSessionCredentials } from "@/services/auth/betterAuth";
 import { getRequestAuthCredentials } from "@/services/auth/requestCredentials";
 import { isTrustedFrontendOrigin } from "@/services/auth/rules/frontendOrigins";
 import { resolveAuthUser } from "@/services/auth/session";
 import {
   acceptedFeedbackSchema,
-  feedbackTicket,
   feedbackInput,
   inputSchema,
   MAX_ATTACHMENTS,
   MAX_ATTACHMENT_BYTES,
-  sentSchema,
 } from "@/services/feedback/contract/input";
+import { submitTicket } from "@/services/feedback/delivery";
 import { validateUploadImage } from "@/services/ugc/submission/mime";
 import type { AppEnv } from "@/types/app";
 
@@ -80,6 +79,12 @@ export function createRoutes() {
         },
       },
       response: acceptedFeedbackSchema,
+      responses: {
+        202: jsonResponse(
+          z.object({ ticket: z.string(), queued: z.literal(true) }),
+          "Saved for automatic delivery. Do not resubmit.",
+        ),
+      },
       errors: [403, 409, 413, 415, 422, 429, 502, 503],
       description:
         "World origins may instead submit an anonymous JSON issue with renderer diagnostics and no images. For suggestions, use multipart form data with one file field per image. Bayes assigns a sequential ticket number and returns it with the Discord thread ID. Reuse the same UUID only for retries of the same suggestion and ordered images. A valid OEM session adds the public UID and nickname. Missing, expired or invalid sessions submit as a guest. A 409 means delivery is unconfirmed.",
@@ -90,8 +95,8 @@ export function createRoutes() {
       if (origin && !isWorldFeedbackOrigin(origin) && !isTrustedFrontendOrigin(c.env, origin)) {
         throw new ApiError(403, "UNTRUSTED_ORIGIN", "This origin cannot submit feedback.");
       }
-      const { OEM_FEEDBACK, OEM_FEEDBACK_RATE_LIMIT } = c.env;
-      if (!OEM_FEEDBACK || !OEM_FEEDBACK_RATE_LIMIT) {
+      const { OEM_FEEDBACK_RATE_LIMIT } = c.env;
+      if (!OEM_FEEDBACK_RATE_LIMIT) {
         throw new ApiError(503, "FEEDBACK_UNAVAILABLE", "Feedback is temporarily unavailable.");
       }
       const ip = c.req.header("cf-connecting-ip") ?? "anonymous";
@@ -176,77 +181,12 @@ export function createRoutes() {
           : null;
       const author = user ? { uid: user.publicUid, nickname: user.nickname } : null;
       const recipient = user?.uid ?? null;
-      const reserved = issue
-        ? await reserveIssueTicket(c.env.DB, parsed.data.submissionId)
-        : await reserveFeedbackTicket(c.env.DB, parsed.data.submissionId, recipient);
-      if (reserved.recipientUserId !== recipient) {
-        throw new ApiError(
-          422,
-          "VALIDATION_ERROR",
-          "Use a new submission ID for changed feedback.",
-        );
-      }
-      const ticket = issue
-        ? `OEMIS-B${String(reserved.id).padStart(3, "0")}`
-        : feedbackTicket(reserved.id);
-
-      const payload = JSON.stringify({
-        ...parsed.data,
-        author,
-        ticket,
-        confirmedThreadId: reserved.threadId ?? undefined,
-      });
-      const init: RequestInit = {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: payload,
-      };
-      if (images.length) {
-        const form = new FormData();
-        form.set("payload", payload);
-        for (const image of images) {
-          form.append("file", image);
-        }
-        init.body = form;
-        delete init.headers;
-      }
-      const response = await OEM_FEEDBACK.fetch("https://feedback.internal/submit", init).catch(
-        () => null,
-      );
-      if (!response || response.status === 503) {
-        throw new ApiError(503, "FEEDBACK_UNAVAILABLE", "Feedback is temporarily unavailable.");
-      }
-      if (response.status === 409) {
-        throw new ApiError(
-          409,
-          "FEEDBACK_UNCONFIRMED",
-          "Discord has not confirmed the submission.",
-        );
-      }
-      if (response.status === 413) {
-        throw new ApiError(422, "UPLOAD_SIZE_INVALID", "Upload body size is invalid.");
-      }
-      if (response.status === 422) {
-        throw new ApiError(
-          422,
-          "VALIDATION_ERROR",
-          "Use a new submission ID for changed feedback.",
-        );
-      }
-      if (!response.ok) {
-        throw new ApiError(502, "FEEDBACK_REJECTED", "Discord did not accept the submission.");
-      }
-      const sent = sentSchema.safeParse(await response.json().catch(() => null));
-      if (!sent.success) {
-        throw new ApiError(
-          409,
-          "FEEDBACK_UNCONFIRMED",
-          "Discord has not confirmed the submission.",
-        );
-      }
-      await recordFeedbackThread(c.env.DB, reserved.id, sent.data.threadId, issue);
+      // Finish saving the receipt even if the browser disconnects during delivery.
+      const submission = submitTicket(c.env, { ...parsed.data, author }, recipient, images);
+      c.executionCtx.waitUntil(submission.catch(() => undefined));
+      const result = await submission;
       c.header("Cache-Control", "private, no-store");
-      return c.json({ ...sent.data, ticket } satisfies z.output<typeof acceptedFeedbackSchema>);
+      return "queued" in result ? c.json(result, 202) : c.json(result);
     },
   );
 }

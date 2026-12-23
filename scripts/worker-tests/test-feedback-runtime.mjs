@@ -34,6 +34,7 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
         ...bayes,
         name: "bayes",
         d1Databases: { DB: "feedback-test-db" },
+        r2Buckets: { TICKETS: "test-ticket-files" },
         bindings: {
           BETTER_AUTH_URL: "https://api.opendfieldmap.org",
           BETTER_AUTH_SECRET: authSecret,
@@ -497,6 +498,55 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     });
     assert.deepEqual(await expiredReceipt.json(), { threadId });
     assert.equal(sent.length, posted);
+
+    upstreamStatus = 401;
+    const outageId = randomUUID();
+    const outageIp = { "cf-connecting-ip": "192.0.2.94" };
+    const queued = await submit(makeForm([image, second], outageId), outageIp);
+    assert.equal(queued.status, 202, await queued.clone().text());
+    const saved = await queued.json();
+    assert.equal(saved.queued, true);
+    const read = () =>
+      db.prepare("SELECT * FROM feedback_tickets WHERE submission_id=?").bind(outageId).first();
+    const pending = await read();
+    assert.equal(pending.delivery, "pending");
+    const draft = JSON.parse(pending.payload);
+    assert.equal(draft.input.body, "Map error with a screenshot");
+    const bucket = await worker.getR2Bucket("TICKETS", "bayes");
+    assert.equal((await bucket.head(draft.files[0].key)).size, image.size);
+    const queuedIssue = await submit(
+      { ...diagnostic, submissionId: randomUUID() },
+      { ...world, ...outageIp },
+    );
+    assert.equal(queuedIssue.status, 202);
+    const beforeRetry = sent.length;
+    upstreamStatus = 201;
+    const backend = await worker.getWorker("bayes");
+    await db.batch(
+      ["feedback_tickets", "world_issue_tickets"].map((table) =>
+        db.prepare(`UPDATE ${table} SET due_at=0 WHERE delivery='pending'`),
+      ),
+    );
+    await backend.scheduled();
+    assert.equal(sent.length, beforeRetry + 2);
+    assert.equal(sent.at(-1).name, "[OEM Suggestion] " + saved.ticket);
+    assert.deepEqual(attachments.slice(-2), attachments.slice(0, 2));
+    assert.equal((await read()).delivery, "sent");
+    assert.equal(
+      await db
+        .prepare("SELECT delivery FROM feedback_tickets WHERE submission_id=?")
+        .bind(uncertain.submissionId)
+        .first("delivery"),
+      "review",
+    );
+    await db
+      .prepare("UPDATE feedback_tickets SET purge_at=0 WHERE submission_id=?")
+      .bind(outageId)
+      .run();
+    await backend.scheduled();
+    assert.equal((await read()).payload, null);
+    assert.equal(await bucket.head(draft.files[0].key), null);
+    assert.equal(sent.length, beforeRetry + 2);
   } finally {
     socket?.close();
     await worker.dispose();
