@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 
 import { submissionSchema, type SubmissionInput } from "@/services/feedback/contract/input";
 
-import { postSuggestion, type DiscordSettings } from "./discord";
+import { postFeedback, type DiscordSettings } from "./discord";
 
 interface Env extends DiscordSettings {
   SUBMISSIONS: DurableObjectNamespace<Submission>;
@@ -23,6 +23,9 @@ export class Submission extends DurableObject<Env> {
       fingerprints.push([name, type, digest]);
     }
     const parts: unknown[] = [input.body, input.author?.uid ?? null];
+    if ("issue" in input) {
+      parts.push(input.issue);
+    }
     // Keep both the text and single-attachment receipts compatible with the previous format.
     if (fingerprints.length === 1) {
       parts.push(...fingerprints[0]!);
@@ -61,7 +64,7 @@ export class Submission extends DurableObject<Env> {
         : new Response(null, { status: 409 });
     }
 
-    const result = await postSuggestion(this.env, input, images);
+    const result = await postFeedback(this.env, input, images);
     if (result.status === "rejected" || result.status === "imageTooLarge") {
       await storage.delete("receipt");
       return new Response(null, { status: result.status === "imageTooLarge" ? 413 : 502 });
@@ -117,7 +120,12 @@ export default {
     if (!parsed.success) {
       return new Response(null, { status: 422 });
     }
-    return env.SUBMISSIONS.getByName(parsed.data.submissionId).deliver(
+    const issue = "issue" in parsed.data;
+    if (issue && files.length) {
+      return new Response(null, { status: 422 });
+    }
+    const key = issue ? `issue:${parsed.data.submissionId}` : parsed.data.submissionId;
+    return env.SUBMISSIONS.getByName(key).deliver(
       parsed.data,
       files.map((file) => ({ name: file.name, type: file.type, body: file.stream() })),
     );

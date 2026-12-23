@@ -1,4 +1,8 @@
-import type { UserProgressWrite } from "@/repositories/users";
+import {
+  mapUserProgress,
+  type UserProgressRecord,
+  type UserProgressWrite,
+} from "@/repositories/users";
 
 import type { ProgressStatsDelta } from "./model";
 
@@ -34,34 +38,55 @@ type CommitProgressSyncOptions = {
 const MUTATION_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const PROCESSED_OUTBOX_RETENTION_MS = 45 * 24 * 60 * 60 * 1_000;
 
-export async function getProgressSyncMutation(
+type ProgressSyncInput =
+  | { mutation: ProgressSyncMutationRecord; progress: null }
+  | { mutation: null; progress: UserProgressRecord | null };
+
+type ProgressSyncInputRow = Record<string, unknown> &
+  (
+    | {
+        receipt_uid: string;
+        request_hash: string;
+        response_json: string;
+        result_version: number;
+        receipt_created_at: number;
+      }
+    | { receipt_uid: null; progress_owner_id: string | null }
+  );
+
+/** A persisted receipt takes precedence even when there is no current user row. */
+export async function readProgressSyncInput(
   db: D1Database,
   uid: string,
   mutationId: string,
-): Promise<ProgressSyncMutationRecord | null> {
+): Promise<ProgressSyncInput> {
   const row = await db
     .prepare(
-      `SELECT request_hash, response_json, result_version, created_at
-       FROM progress_sync_mutations
-       WHERE uid = ?1 AND mutation_id = ?2
-       LIMIT 1`,
+      `SELECT receipt.uid AS receipt_uid, receipt.request_hash, receipt.response_json,
+              receipt.result_version, receipt.created_at AS receipt_created_at,
+              u.id AS progress_owner_id, u.progress_version, u.progress_marker, u.progress_checksum,
+              u.progress_marker_index_hash, u.progress_format_version, u.progress_bits_per_point,
+              u.progress_point_count, u.progress_retained_point_ids, u.progress_updated_at,
+              u.progress_last_mutation_id, u.progress_cloud_synced, u.progress_synced_at
+       FROM (SELECT 1) AS anchor
+       LEFT JOIN progress_sync_mutations AS receipt ON receipt.uid = ?1 AND receipt.mutation_id = ?2
+       LEFT JOIN users AS u ON u.id = CASE WHEN receipt.uid IS NULL THEN ?1 END`,
     )
     .bind(uid, mutationId)
-    .first<{
-      request_hash: string;
-      response_json: string;
-      result_version: number;
-      created_at: number;
-    }>();
+    .first<ProgressSyncInputRow>();
 
-  return row
-    ? {
+  if (row?.receipt_uid != null) {
+    return {
+      mutation: {
         requestHash: row.request_hash,
         responseJson: row.response_json,
         resultVersion: Number(row.result_version),
-        createdAt: Number(row.created_at),
-      }
-    : null;
+        createdAt: Number(row.receipt_created_at),
+      },
+      progress: null,
+    };
+  }
+  return { mutation: null, progress: row?.progress_owner_id != null ? mapUserProgress(row) : null };
 }
 
 function prepareProgressUpdate(

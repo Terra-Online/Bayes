@@ -18,6 +18,8 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     bundleFixture(temporary, "feedback", join(root, "oem-feedback/src/index.ts")),
   ]);
   const forum = "1462378579403735251";
+  const issueChannel = "1462378792235438132";
+  let issueType = 15;
   const threadId = "1462378579403735252";
   const authSecret = "local-feedback-test-secret-at-least-32-characters";
   const relaySecret = "test-feedback-relay-secret-at-least-32-characters";
@@ -32,6 +34,7 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
         ...bayes,
         name: "bayes",
         d1Databases: { DB: "feedback-test-db" },
+        r2Buckets: { TICKETS: "test-ticket-files" },
         bindings: {
           BETTER_AUTH_URL: "https://api.opendfieldmap.org",
           BETTER_AUTH_SECRET: authSecret,
@@ -56,9 +59,22 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
       {
         ...feedback,
         name: "oem-feedback",
-        bindings: { DISCORD_BOT_TOKEN: "stub-discord-token", DISCORD_FORUM_ID: forum },
+        bindings: {
+          DISCORD_BOT_TOKEN: "stub-discord-token",
+          DISCORD_FORUM_ID: forum,
+          DISCORD_ISSUE_CHANNEL_ID: issueChannel,
+        },
         durableObjects: { SUBMISSIONS: { className: "Submission", useSQLite: true } },
         outboundService: async (request) => {
+          if (request.method === "GET") {
+            assert.equal(request.url, `https://discord.com/api/v10/channels/${issueChannel}`);
+            assert.equal(request.headers.get("authorization"), "Bot stub-discord-token");
+            return Response.json({
+              id: issueChannel,
+              guild_id: "1338365284448206899",
+              type: issueType,
+            });
+          }
           requests.push({ url: request.url, authorization: request.headers.get("authorization") });
           const multipart = request.headers.get("content-type")?.startsWith("multipart/form-data");
           const messageAttachments = [];
@@ -87,7 +103,8 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
           return Response.json(
             {
               id: postedThreadId,
-              parent_id: forum,
+              channel_id: request.url.endsWith("/messages") ? issueChannel : undefined,
+              parent_id: request.url.includes(issueChannel) ? issueChannel : forum,
               message: {
                 id: postedThreadId,
                 ...(multipart ? { attachments: messageAttachments } : {}),
@@ -387,6 +404,78 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
       [latest + 1, latest + 2].map((id) => `OEMFB-A${String(id).padStart(3, "0")}`),
     );
 
+    const beforeWorld = sent.length;
+    for (const origin of ["https://world.opendfieldmap.org", "https://world.oem.re"]) {
+      const response = await submit(
+        { submissionId: randomUUID(), body: "World suggestion" },
+        { origin, "cf-connecting-ip": "192.0.2.21" },
+      );
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("access-control-allow-origin"), origin);
+    }
+    const denied = await submit(
+      { submissionId: randomUUID(), body: "Untrusted origin" },
+      { origin: "https://world.oem.re.example.org" },
+    );
+    assert.equal(denied.status, 403);
+    assert.equal(sent.length, beforeWorld + 2);
+
+    const diagnostic = {
+      submissionId: randomUUID(),
+      body: "terrain/fill @everyone exceeded sample budget",
+      issue: {
+        build: "main-local.js",
+        browser: "Firefox",
+        locale: "en-US",
+        device: "Mac",
+        display: "1512x982",
+        stage: "pipeline",
+        adapter: "default",
+        limits: "32 B",
+        features: "texture-compression-bc",
+      },
+    };
+    const world = { origin: "https://world.oem.re", ...signedIn, "cf-connecting-ip": "192.0.2.74" };
+    const mainSite = { ...signedIn, "cf-connecting-ip": "192.0.2.73" };
+    assert.equal((await submit(diagnostic, mainSite)).status, 403);
+    const issue = await submit(diagnostic, world);
+    assert.equal(issue.status, 200, await issue.clone().text());
+    const receipt = await issue.json();
+    assert.equal(receipt.ticket, "OEMIS-B001");
+    assert.equal(
+      requests.at(-1).url,
+      `https://discord.com/api/v10/channels/${issueChannel}/threads`,
+    );
+    assert.equal(sent.at(-1).name, "[OEM Issue]OEMIS-B001");
+    assert.deepEqual(sent.at(-1).message.allowed_mentions, { parse: [] });
+    const details = sent.at(-1).message.embeds[0];
+    assert.equal(details.author, undefined);
+    assert.ok(details.description.includes(diagnostic.body));
+    assert.ok(
+      details.fields.some((field) => field.name === "limits" && field.value.includes("32 B")),
+    );
+    const delivered = sent.length;
+    assert.deepEqual(await (await submit(diagnostic, world)).json(), receipt);
+    assert.equal(
+      (await submit({ ...diagnostic, issue: { ...diagnostic.issue, display: "changed" } }, world))
+        .status,
+      422,
+    );
+    assert.equal(sent.length, delivered);
+    issueType = 0;
+    const text = await submit(
+      { ...diagnostic, submissionId: randomUUID() },
+      { ...world, origin: "https://world.opendfieldmap.org", "cf-connecting-ip": "192.0.2.75" },
+    );
+    assert.equal((await text.json()).ticket, "OEMIS-B002");
+    assert.equal(
+      requests.at(-1).url,
+      `https://discord.com/api/v10/channels/${issueChannel}/messages`,
+    );
+    assert.equal(sent.at(-1).content, "[OEM Issue]OEMIS-B002");
+    const issueCount = await db.prepare("SELECT count(*) AS n FROM world_issue_tickets").first("n");
+    assert.equal(issueCount, 2);
+
     const relay = await worker.getWorker("oem-feedback");
     const internalSubmit = (input) =>
       relay.fetch("https://feedback.internal/submit", {
@@ -409,6 +498,55 @@ test("Bayes and the delivery Worker submit forum posts through their service bin
     });
     assert.deepEqual(await expiredReceipt.json(), { threadId });
     assert.equal(sent.length, posted);
+
+    upstreamStatus = 401;
+    const outageId = randomUUID();
+    const outageIp = { "cf-connecting-ip": "192.0.2.94" };
+    const queued = await submit(makeForm([image, second], outageId), outageIp);
+    assert.equal(queued.status, 202, await queued.clone().text());
+    const saved = await queued.json();
+    assert.equal(saved.queued, true);
+    const read = () =>
+      db.prepare("SELECT * FROM feedback_tickets WHERE submission_id=?").bind(outageId).first();
+    const pending = await read();
+    assert.equal(pending.delivery, "pending");
+    const draft = JSON.parse(pending.payload);
+    assert.equal(draft.input.body, "Map error with a screenshot");
+    const bucket = await worker.getR2Bucket("TICKETS", "bayes");
+    assert.equal((await bucket.head(draft.files[0].key)).size, image.size);
+    const queuedIssue = await submit(
+      { ...diagnostic, submissionId: randomUUID() },
+      { ...world, ...outageIp },
+    );
+    assert.equal(queuedIssue.status, 202);
+    const beforeRetry = sent.length;
+    upstreamStatus = 201;
+    const backend = await worker.getWorker("bayes");
+    await db.batch(
+      ["feedback_tickets", "world_issue_tickets"].map((table) =>
+        db.prepare(`UPDATE ${table} SET due_at=0 WHERE delivery='pending'`),
+      ),
+    );
+    await backend.scheduled();
+    assert.equal(sent.length, beforeRetry + 2);
+    assert.equal(sent.at(-1).name, "[OEM Suggestion] " + saved.ticket);
+    assert.deepEqual(attachments.slice(-2), attachments.slice(0, 2));
+    assert.equal((await read()).delivery, "sent");
+    assert.equal(
+      await db
+        .prepare("SELECT delivery FROM feedback_tickets WHERE submission_id=?")
+        .bind(uncertain.submissionId)
+        .first("delivery"),
+      "review",
+    );
+    await db
+      .prepare("UPDATE feedback_tickets SET purge_at=0 WHERE submission_id=?")
+      .bind(outageId)
+      .run();
+    await backend.scheduled();
+    assert.equal((await read()).payload, null);
+    assert.equal(await bucket.head(draft.files[0].key), null);
+    assert.equal(sent.length, beforeRetry + 2);
   } finally {
     socket?.close();
     await worker.dispose();

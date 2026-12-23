@@ -2,6 +2,11 @@ import { LOOPBACK_HOSTNAMES } from "./isLocalBackendUrl";
 
 const BROWSER_PROTOCOLS = ["http:", "https:"];
 
+// These viewers may submit feedback but must not enter the login/callback allowlist.
+export function isWorldFeedbackOrigin(origin: string): boolean {
+  return origin === "https://world.opendfieldmap.org" || origin === "https://world.oem.re";
+}
+
 export const DEFAULT_FRONTEND_ORIGINS = [
   "https://opendfieldmap.org",
   "https://www.opendfieldmap.org",

@@ -46,6 +46,10 @@ export type EndfieldPositionRequest = EndfieldCredentialRequest & {
   timing?: {
     onHttpAttempt?: (elapsedMs: number) => void;
     onSocketAttempt?: (elapsedMs: number) => void;
+    onSocketToken?: (elapsedMs: number) => void;
+    onSocketUpgrade?: (elapsedMs: number) => void;
+    onSocketAuthAck?: (elapsedMs: number) => void;
+    onSocketFirstPosition?: (elapsedMs: number) => void;
   };
 };
 
@@ -104,6 +108,17 @@ async function withUpstreamDeadline<T>(
   }
 }
 
+function reportStageTiming(
+  report: ((elapsedMs: number) => void) | undefined,
+  startedAt: number,
+): void {
+  try {
+    report?.(Math.max(0, Date.now() - startedAt));
+  } catch {
+    // A timing observer must not alter the request outcome.
+  }
+}
+
 function withStageTiming<T>(
   report: ((elapsedMs: number) => void) | undefined,
   run: () => Promise<T>,
@@ -113,13 +128,7 @@ function withStageTiming<T>(
   }
 
   const startedAt = Date.now();
-  return run().finally(() => {
-    try {
-      report(Math.max(0, Date.now() - startedAt));
-    } catch {
-      // A timing observer must not alter the request outcome.
-    }
-  });
+  return run().finally(() => reportStageTiming(report, startedAt));
 }
 
 export async function getEndfieldPosition(
@@ -564,6 +573,7 @@ export async function getEndfieldPositionFromSocket(
     let timeout: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
     let authAckSeen = false;
+    let upgradedAt: number | undefined;
     let subscriptionSent = false;
     const seenTypes = new Set<number>();
     const seenCodes = new Set<number>();
@@ -595,7 +605,17 @@ export async function getEndfieldPositionFromSocket(
     void connectEndfieldPositionSocket(
       { ...args, signal },
       {
+        ...(args.timing && {
+          onTokenFetched: args.timing.onSocketToken,
+          onUpgradeCompleted: (elapsedMs: number) => {
+            upgradedAt = Date.now();
+            args.timing?.onSocketUpgrade?.(elapsedMs);
+          },
+        }),
         onAuthenticated: () => {
+          if (!authAckSeen && upgradedAt !== undefined && !settled) {
+            reportStageTiming(args.timing?.onSocketAuthAck, upgradedAt);
+          }
           authAckSeen = true;
         },
         onSubscribed: () => {
@@ -608,6 +628,9 @@ export async function getEndfieldPositionFromSocket(
 
           const position = positionFromEnvelope(frame);
           if (position) {
+            if (upgradedAt !== undefined && !settled) {
+              reportStageTiming(args.timing?.onSocketFirstPosition, upgradedAt);
+            }
             settle("position received", () => resolve(position));
             return;
           }

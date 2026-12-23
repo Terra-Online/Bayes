@@ -6,6 +6,7 @@ preview_urls = false
 
 [vars]
 DISCORD_FORUM_ID = "1462378579403735251"
+DISCORD_ISSUE_CHANNEL_ID = "1462378792235438132"
 
 [observability]
 enabled = true

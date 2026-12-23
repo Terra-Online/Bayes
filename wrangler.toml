@@ -53,6 +53,10 @@ database_id = "3a3f125c-33b2-4385-8c99-bc30cc3fd607"
 migrations_dir = "migrations-heatmap"
 
 [[r2_buckets]]
+binding = "TICKETS"
+bucket_name = "opendfieldmap-tickets"
+
+[[r2_buckets]]
 binding = "UGC_BUCKET"
 bucket_name = "opendfieldmap-ugc"
 
@@ -178,6 +182,10 @@ binding = "HEATMAP_DB"
 database_name = "oem-heatmap"
 database_id = "00000000-0000-4000-8000-000000000001"
 migrations_dir = "migrations-heatmap"
+
+[[env.local.r2_buckets]]
+binding = "TICKETS"
+bucket_name = "opendfieldmap-tickets"
 
 [[env.local.r2_buckets]]
 binding = "UGC_BUCKET"

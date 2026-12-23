@@ -18,8 +18,7 @@ the internal retry key. The ticket number survives failed delivery attempts and
 can identify the suggestion in other systems. The starter message contains the
 original Markdown and displays `<nickname> | OEM ID <public UID>` or a guest
 label. Attachments are forwarded
-byte-for-byte in the same request and stored by Discord. Bayes and the delivery
-Worker do not store the originals in R2 or in a database. Mentions are disabled.
+byte-for-byte in the same request. Mentions are disabled.
 
 Each delivery receipt stores a fingerprint and, when confirmed, the Discord
 thread ID. Numbered, confirmed receipts are retained to prevent duplicate posts
@@ -27,6 +26,51 @@ after the retry window. Unconfirmed receipts expire after 24 hours. The
 fingerprint includes the ordered attachments when present. A definitive Discord
 rejection allows a retry. An ambiguous result keeps the receipt so resubmitting
 the same ID cannot create another post during that window.
+
+## World startup errors
+
+Only the two World origins can submit the JSON issue variant to the same
+endpoint. The report includes the error and a bounded set of diagnostics. It
+does not accept images or resolve an account. Apply D1 migration
+`0045_world_issue_tickets.sql` and `0046_ticket_delivery.sql` before deploying Bayes.
+
+## Recovery and retention
+
+Bayes stages files under random `attachments/` prefixes in private APAC bucket
+`opendfieldmap-tickets` (binding `TICKETS`). A 30-day lifecycle rule sweeps
+interrupted uploads. D1 reserves the number and saves the body, diagnostics or
+author, and ordered manifest in one transaction in `feedback_tickets` (A) or
+`world_issue_tickets` (B). Historical rows without payload cannot be replayed.
+
+HTTP 200 confirms a receipt, 202 means saved for retry, 409 means uncertain.
+The minute scheduler retries definite failures with exponential backoff up to
+ten attempts. Worker error logs flag failures 1, 3 and 6, interruptions and
+review cases. Monitor `feedback delivery alert`. The scheduler removes private
+copies at 23 hours after confirmation or 30 days minus one hour after receipt,
+whichever comes first. Discord posts, fingerprints and ticket metadata remain.
+
+Inspect id, delivery, attempts, last_error, due_at, purge_at and thread_id only.
+Times are Unix milliseconds. Check active and archived threads by ticket first.
+For uncertain delivery wait out the relay's 24-hour guard and check again.
+If found, reconcile the verified thread_id, set delivery to sent, clear due_at
+and shorten purge_at to at most 23 hours from now. Only for a confirmed absence,
+bind the numeric ticket ID in this guarded statement (example for A).
+
+```sql
+UPDATE feedback_tickets SET delivery='pending', due_at=0, attempts=0
+WHERE id=?1 AND delivery IN ('review','pending') AND thread_id IS NULL
+AND payload IS NOT NULL AND purge_at>unixepoch()*1000 RETURNING id;
+```
+
+The next cron uses the original UUID and files. Verify the Discord post and receipt.
+
+## Issue destination
+
+The private Worker checks the configured `DISCORD_ISSUE_CHANNEL_ID` and guild
+before sending. A forum receives a thread named `[OEM Issue]OEMIS-B001` and
+a text channel receives the same label above the diagnostic embed. The bot
+needs access to view the channel, send messages and embed links. A failed
+check leaves the issue unsent. Retrying uses the original UUID and ticket.
 
 ## Discord replies
 

@@ -14,6 +14,7 @@ import {
   matchesBindingSelection,
 } from "@/services/official/auth/selection";
 import type { DecryptedBinding } from "@/services/official/auth/types";
+import type { EndfieldPositionRequest } from "@/services/official/client/positionSocket";
 import { createSigningKeyScope } from "@/services/official/client/signature";
 import type { Bindings } from "@/types/app";
 
@@ -81,7 +82,14 @@ export async function readPosition(
   const selection = bindingSelection(initial.binding);
   const requireActiveSelection = async () => {
     signal?.throwIfAborted();
-    const current = await raceAbort(getBinding(env.DB, uid), signal);
+    const startedAt = Date.now();
+    const current = await raceAbort(getBinding(env.DB, uid), signal).finally(() => {
+      if (telemetry) {
+        telemetry.stages.activeSelectionChecks += 1;
+        telemetry.stages.activeSelectionMs =
+          (telemetry.stages.activeSelectionMs ?? 0) + Math.max(0, Date.now() - startedAt);
+      }
+    });
     signal?.throwIfAborted();
     if (!matchesBindingSelection(current, selection) || current.status !== "enabled") {
       throw bindingMismatch();
@@ -119,15 +127,35 @@ export async function readPosition(
   } else {
     const scope = createPositionRefreshScope(env);
     const signingKeys = createSigningKeyScope();
-    const timing = telemetry && {
+    const addSocketStage = (
+      stage:
+        | "socketTokenMs"
+        | "socketUpgradeMs"
+        | "socketAuthAckAfterUpgradeMs"
+        | "socketFirstPositionAfterUpgradeMs",
+      elapsedMs: number,
+    ) => {
+      if (telemetry) {
+        telemetry.stages[stage] =
+          (telemetry.stages[stage] ?? 0) + Math.max(0, Math.round(elapsedMs));
+      }
+    };
+    const timing: EndfieldPositionRequest["timing"] = telemetry && {
       onHttpAttempt(elapsedMs: number) {
+        telemetry.stages.httpAttempts += 1;
         telemetry.upstreamHttpMs =
           (telemetry.upstreamHttpMs ?? 0) + Math.max(0, Math.round(elapsedMs));
       },
       onSocketAttempt(elapsedMs: number) {
+        telemetry.stages.socketAttempts += 1;
         telemetry.upstreamSocketMs =
           (telemetry.upstreamSocketMs ?? 0) + Math.max(0, Math.round(elapsedMs));
       },
+      onSocketToken: (elapsedMs) => addSocketStage("socketTokenMs", elapsedMs),
+      onSocketUpgrade: (elapsedMs) => addSocketStage("socketUpgradeMs", elapsedMs),
+      onSocketAuthAck: (elapsedMs) => addSocketStage("socketAuthAckAfterUpgradeMs", elapsedMs),
+      onSocketFirstPosition: (elapsedMs) =>
+        addSocketStage("socketFirstPositionAfterUpgradeMs", elapsedMs),
     };
     const fetchPosition = async (credentials: DecryptedBinding) => {
       const startedAt = Date.now();
