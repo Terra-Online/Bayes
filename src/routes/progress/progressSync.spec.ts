@@ -23,6 +23,83 @@ afterEach(async () => {
 });
 
 describe("persisted progress HTTP sync", () => {
+  it("keeps cloud points when an up-to-date client silently clears every marker", async () => {
+    const ids = Array.from({ length: 3478 }, (_, i) => String(i));
+    const hash = await fixture.registerManifest("map", ids);
+    const first = await fixture.expectAcceptedSync(
+      await fixture.syncProgress(hash, "before-reset", { setPointIds: [...ids, "legacy"] }),
+    );
+    await fixture.drainStatsDeliveries();
+    const response = await fixture.syncProgress(hash, "automatic-reset", {
+      baseRevision: first.progress.revision,
+      clearPointIds: ids,
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      code: "PROGRESS_CLEAR_CONFIRMATION_REQUIRED",
+      details: {
+        current: { revision: first.progress.revision, pointIds: ids, retainedPointIds: ["legacy"] },
+      },
+    });
+    expect((await fixture.readProgress(hash)).pointIds).toEqual(ids);
+    for (const table of ["progress_sync_mutations", "progress_stats_outbox"]) {
+      expect(fixture.database.sqlite.prepare(`SELECT count(*) AS n FROM ${table}`).get()).toEqual({
+        n: 1,
+      });
+    }
+  });
+
+  it("binds a confirmed reset to the reviewed revision and preserves replay semantics", async () => {
+    const hash = await fixture.registerManifest();
+    const first = await fixture.expectAcceptedSync(
+      await fixture.syncProgress(hash, "first", { setPointIds: ["p1"] }),
+    );
+    const patch = { baseRevision: first.progress.revision, clearPointIds: ["p1", "p2"] };
+    const second = await fixture.expectAcceptedSync(
+      await fixture.syncProgress(hash, "other-device", {
+        ...patch,
+        clearPointIds: [],
+        setPointIds: ["p2"],
+      }),
+    );
+    const stale = await fixture.syncProgress(hash, "stale", { ...patch, confirmClearAll: true });
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ code: "PROGRESS_REVISION_CONFLICT" });
+    const reset = { ...patch, baseRevision: second.progress.revision, confirmClearAll: true };
+    const confirmed = await fixture.expectAcceptedSync(
+      await fixture.syncProgress(hash, "confirmed", reset),
+    );
+    const replay = await fixture.syncProgress(hash, "confirmed", reset);
+    expect(replay.headers.get("x-progress-idempotent")).toBe("true");
+    expect(await fixture.expectAcceptedSync(replay)).toEqual(confirmed);
+    expect(await fixture.readProgress(hash)).toMatchObject({ pointIds: [] });
+    const changed = await fixture.syncProgress(hash, "confirmed", {
+      ...reset,
+      confirmClearAll: false,
+    });
+    expect(await changed.json()).toMatchObject({ code: "IDEMPOTENCY_KEY_REUSED" });
+  });
+
+  it("checks the final visible bitmap across manifest changes, ignoring unknown additions", async () => {
+    const hash = await fixture.registerManifest();
+    const first = await fixture.expectAcceptedSync(
+      await fixture.syncProgress(hash, "old-map", { setPointIds: ["p1", "p2"] }),
+    );
+    const reduced = await fixture.registerManifest("map", ["p2", "p3"]);
+    const response = await fixture.syncProgress(reduced, "new-map", {
+      baseRevision: first.progress.revision,
+      clearPointIds: ["p2"],
+      setPointIds: ["unknown"],
+      confirmClearAll: "true",
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      code: "PROGRESS_CLEAR_CONFIRMATION_REQUIRED",
+      details: { current: { pointIds: ["p2"], retainedPointIds: ["p1"] } },
+    });
+    expect(await fixture.readProgress(hash)).toMatchObject({ pointIds: ["p1", "p2"] });
+  });
+
   it.each(["map", "archive"] as const)(
     "returns the documented %s contract through raw Durable Object responses",
     async (kind) => {

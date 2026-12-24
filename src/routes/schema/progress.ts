@@ -30,6 +30,12 @@ export const markerSyncSchema = z.object({
   markerIndexHash: hashSchema,
   setPointIds: z.array(z.string()).optional(),
   clearPointIds: z.array(z.string()).optional(),
+  confirmClearAll: z
+    .boolean()
+    .optional()
+    .describe(
+      "Set true only after the user confirms clearing all visible markers at baseRevision.",
+    ),
   updatedAt: z.number().min(0).describe("Client modification time in epoch milliseconds."),
 });
 export const archiveSyncSchema = z.object({

@@ -49,6 +49,7 @@ type NormalizedSyncPatch = {
   baseRevision: string;
   setPointIds: string[];
   clearPointIds: string[];
+  confirmClearAll: boolean;
   clientMutationId: string;
   markerIndexHash: string;
   updatedAt: number;
@@ -96,6 +97,7 @@ function normalizeSyncPatch(raw: unknown): NormalizedSyncPatch {
     baseRevision,
     setPointIds: normalizePointIds(payload.setPointIds ?? [], "setPointIds"),
     clearPointIds: normalizePointIds(payload.clearPointIds ?? [], "clearPointIds"),
+    confirmClearAll: payload.confirmClearAll === true,
     clientMutationId,
     markerIndexHash,
     updatedAt: requireTimestampMs(payload.updatedAt, "updatedAt"),
@@ -155,6 +157,8 @@ async function buildSyncRequestHash(incoming: NormalizedSyncPatch): Promise<stri
       markerIndexHash: incoming.markerIndexHash,
       setPointIds: [...incoming.setPointIds].sort(),
       clearPointIds: [...incoming.clearPointIds].sort(),
+      // Preserve request hashes for pre-existing receipts and offline retries.
+      ...(incoming.confirmClearAll && { confirmClearAll: true }),
       updatedAt: incoming.updatedAt,
     }),
   );
@@ -540,6 +544,17 @@ export class OEMUserDO {
         continue;
       }
       setBitmapBit(nextBytes, index, true);
+    }
+
+    // Check the projected bitmap after both operations. Retained IDs are not
+    // visible markers and must not mask a reset during a manifest migration.
+    if (!incoming.confirmClearAll && !nextBytes.some(Boolean) && currentBytes.some(Boolean)) {
+      throw new ApiError(
+        409,
+        "PROGRESS_CLEAR_CONFIRMATION_REQUIRED",
+        "Confirm clearing all marked points before submitting a new mutation.",
+        { current: await this.publicProgress(current, manifest, user.progressRetainedPointIds) },
+      );
     }
 
     const computedChecksum = await checksumProgressBitmap(nextBytes, {

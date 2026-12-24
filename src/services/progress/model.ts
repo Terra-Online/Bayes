@@ -22,6 +22,7 @@ export interface ProgressSyncPayload {
   baseRevision?: string;
   setPointIds?: string[];
   clearPointIds?: string[];
+  confirmClearAll?: boolean;
   clientMutationId: string;
   markerIndexHash: string;
   updatedAt: number;

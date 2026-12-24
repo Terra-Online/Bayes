@@ -77,7 +77,7 @@ export function createRoutes() {
                   },
                   409: documentedJsonResponse(
                     apiErrorSchema,
-                    "PROGRESS_MANIFEST_NOT_REGISTERED: register the manifest and retry. PROGRESS_REVISION_CONFLICT: details.current contains the current state projected onto the requested manifest; reconcile before creating a new mutation. IDEMPOTENCY_KEY_REUSED: this mutation ID was already used for a different request; do not retry the changed request with that ID.",
+                    "PROGRESS_MANIFEST_NOT_REGISTERED: register the manifest and retry. PROGRESS_REVISION_CONFLICT: reconcile with details.current before creating a new mutation. PROGRESS_CLEAR_CONFIRMATION_REQUIRED: show details.current and require explicit confirmation before clearing all markers. IDEMPOTENCY_KEY_REUSED: this mutation ID was already used for a different request; do not retry the changed request with that ID.",
                   ),
                 },
               }),

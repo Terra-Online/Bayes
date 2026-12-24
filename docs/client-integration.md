@@ -132,6 +132,14 @@ For example, when a user marks a point complete:
    acknowledgement does not replace the complete local selected-ID set. A replay
    acknowledges the earlier mutation; another device may have written since then.
 
+If a patch would clear the last visible map marker, the server returns HTTP 409
+with `PROGRESS_CLEAR_CONFIRMATION_REQUIRED` and `details.current`. Show both
+counts and let the user restore cloud progress, merge, or explicitly confirm
+the reset. Only after confirmation, submit a new mutation with
+`confirmClearAll: true` against the revision shown. On a revision conflict,
+discard that confirmation and ask again. Never infer consent from missing
+browser storage, a matching baseline, or a background retry.
+
 Keep retained marker IDs when reconciling manifest changes. Respect the
 server's cache headers for aggregate statistics; viewer-specific responses must
 remain private.
