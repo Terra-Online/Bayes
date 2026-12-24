@@ -598,6 +598,8 @@ const endpoints: Array<[string, unknown?]> = [
   ["/manifest", {}],
   ["/state"],
   ["/sync", {}],
+  ["/history"],
+  ["/restore", {}],
   ["/archive/manifest", {}],
   ["/archive/state"],
   ["/archive/sync", {}],

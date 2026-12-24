@@ -16,6 +16,7 @@ export const archiveManifestSchema = z.object({
 export const markerStateQuerySchema = z.object({ markerIndexHash: hashSchema });
 export const archiveStateQuerySchema = z.object({ archiveIndexHash: hashSchema });
 export const markerSyncSchema = z.object({
+  source: z.enum(["auto", "manual", "overwrite", "import", "exit"]).optional(),
   baseRevision: z
     .string()
     .optional()
@@ -38,6 +39,34 @@ export const markerSyncSchema = z.object({
     ),
   updatedAt: z.number().min(0).describe("Client modification time in epoch milliseconds."),
 });
+export const historyQuerySchema = z.object({ version: z.string().optional() });
+export const historyResponseSchema = z.union([
+  z.object({
+    revision: z.string(),
+    markerIndexHash: z.string(),
+    items: z
+      .array(
+        z.object({
+          version: z.number(),
+          total: z.number(),
+          createdAt: z.number().nullable(),
+          source: z.string(),
+          restoredFrom: z.number().nullable(),
+          added: z.number().nullable(),
+          removed: z.number().nullable(),
+        }),
+      )
+      .max(50),
+  }),
+  z.object({ version: z.number(), pointIds: z.array(z.string()), visible: z.number() }),
+]);
+export const restoreSchema = markerSyncSchema
+  .omit({ source: true, setPointIds: true, clearPointIds: true, confirmClearAll: true })
+  .extend({
+    targetVersion: z.number().int().positive(),
+    baseVersion: z.number().int().positive(),
+    baseRevision: hashSchema,
+  });
 export const archiveSyncSchema = z.object({
   baseRevision: z
     .string()

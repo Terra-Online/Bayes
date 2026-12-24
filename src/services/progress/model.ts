@@ -19,6 +19,7 @@ export interface ProgressState {
 }
 
 export interface ProgressSyncPayload {
+  source?: string;
   baseRevision?: string;
   setPointIds?: string[];
   clearPointIds?: string[];

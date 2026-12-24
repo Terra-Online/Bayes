@@ -18,6 +18,7 @@ import {
   normalizeBitmapBytes,
   setBitmapBit,
 } from "./bitmap";
+import { readHistory, snapshotPoints, snapshotCounts, syncSources } from "./history";
 import {
   isSha256Hex,
   loadProgressManifest,
@@ -46,6 +47,8 @@ import { commitProgressSync, readProgressSyncInput } from "./repository";
 import { errorResponse, jsonResponse } from "./responses";
 
 type NormalizedSyncPatch = {
+  source?: string;
+  restore?: { baseVersion: number; targetVersion: number };
   baseRevision: string;
   setPointIds: string[];
   clearPointIds: string[];
@@ -62,12 +65,25 @@ type PreparedProgress = {
   migrated: boolean;
 };
 
-function normalizeSyncPatch(raw: unknown): NormalizedSyncPatch {
+function normalizeSyncPatch(raw: unknown, restoring = false): NormalizedSyncPatch {
   if (!raw || typeof raw !== "object") {
     throw new ApiError(422, "VALIDATION_ERROR", "Invalid progress sync payload.");
   }
 
-  const payload = raw as ProgressSyncPayload;
+  const payload = raw as ProgressSyncPayload & { baseVersion: number; targetVersion: number };
+  if (
+    restoring &&
+    (!Number.isSafeInteger(payload.baseVersion) ||
+      !Number.isSafeInteger(payload.targetVersion) ||
+      payload.targetVersion < 1 ||
+      payload.targetVersion >= payload.baseVersion)
+  ) {
+    throw new ApiError(
+      422,
+      "VALIDATION_ERROR",
+      "Expected an earlier snapshot and the current version.",
+    );
+  }
   const baseRevision =
     typeof payload.baseRevision === "string" ? payload.baseRevision.trim().toLowerCase() : "";
   const clientMutationId =
@@ -94,6 +110,10 @@ function normalizeSyncPatch(raw: unknown): NormalizedSyncPatch {
   }
 
   return {
+    source: restoring ? "restore" : syncSources.find((source) => source === payload.source),
+    restore: restoring
+      ? { baseVersion: payload.baseVersion, targetVersion: payload.targetVersion }
+      : undefined,
     baseRevision,
     setPointIds: normalizePointIds(payload.setPointIds ?? [], "setPointIds"),
     clearPointIds: normalizePointIds(payload.clearPointIds ?? [], "clearPointIds"),
@@ -159,6 +179,8 @@ async function buildSyncRequestHash(incoming: NormalizedSyncPatch): Promise<stri
       clearPointIds: [...incoming.clearPointIds].sort(),
       // Preserve request hashes for pre-existing receipts and offline retries.
       ...(incoming.confirmClearAll && { confirmClearAll: true }),
+      source: incoming.source,
+      restore: incoming.restore,
       updatedAt: incoming.updatedAt,
     }),
   );
@@ -244,9 +266,23 @@ export class OEMUserDO {
         return response;
       }
 
-      if (request.method === "POST" && url.pathname === "/sync") {
+      if (request.method === "GET" && url.pathname === "/history") {
+        const result = await this.runExclusive(async () =>
+          readHistory(
+            this.env,
+            uid,
+            await getUserByUid(this.env.DB, uid),
+            url.searchParams.get("version"),
+          ),
+        );
+        return jsonResponse(result, { headers: { "cache-control": "private, no-store" } });
+      }
+      if (request.method === "POST" && (url.pathname === "/sync" || url.pathname === "/restore")) {
         stage = "sync_parse";
-        const incoming = normalizeSyncPatch(await request.json().catch(() => null));
+        const incoming = normalizeSyncPatch(
+          await request.json().catch(() => null),
+          url.pathname === "/restore",
+        );
         stage = "sync_prepare";
         const [manifest, requestHash, eventId] = await Promise.all([
           requireProgressManifest(this.env, incoming.markerIndexHash),
@@ -502,6 +538,18 @@ export class OEMUserDO {
     }
 
     const current = progressStateFromUser(user);
+    if (
+      incoming.restore &&
+      (incoming.restore.baseVersion !== current.version ||
+        incoming.markerIndexHash !== current.markerIndexHash ||
+        incoming.baseRevision !== current.revision)
+    ) {
+      throw new ApiError(
+        409,
+        "PROGRESS_REVISION_CONFLICT",
+        "Cloud progress changed. Refresh before restoring.",
+      );
+    }
     const prepared = await this.prepareProgressForManifest(
       current,
       user.progressRetainedPointIds,
@@ -527,8 +575,19 @@ export class OEMUserDO {
     }
 
     const currentBytes = prepared.bytes;
-    const nextBytes = new Uint8Array(currentBytes);
-    const retainedPointIds = new Set(prepared.retainedPointIds);
+    const nextBytes = incoming.restore
+      ? new Uint8Array(currentBytes.length)
+      : new Uint8Array(currentBytes);
+    const retainedPointIds = new Set(incoming.restore ? [] : prepared.retainedPointIds);
+    const selected = incoming.restore
+      ? await snapshotPoints(
+          this.env,
+          uid,
+          incoming.restore.targetVersion,
+          current,
+          user.progressRetainedPointIds,
+        )
+      : incoming.setPointIds;
 
     for (const pointId of incoming.clearPointIds) {
       const index = manifest.indexById.get(pointId);
@@ -537,7 +596,7 @@ export class OEMUserDO {
       }
       setBitmapBit(nextBytes, index, false);
     }
-    for (const pointId of incoming.setPointIds) {
+    for (const pointId of selected) {
       const index = manifest.indexById.get(pointId);
       if (index === undefined) {
         retainedPointIds.add(pointId);
@@ -548,6 +607,13 @@ export class OEMUserDO {
 
     // Check the projected bitmap after both operations. Retained IDs are not
     // visible markers and must not mask a reset during a manifest migration.
+    if (incoming.restore && !nextBytes.some(Boolean)) {
+      throw new ApiError(
+        409,
+        "SNAPSHOT_EMPTY",
+        "This version has no markers on the current map and can only be compared.",
+      );
+    }
     if (!incoming.confirmClearAll && !nextBytes.some(Boolean) && currentBytes.some(Boolean)) {
       throw new ApiError(
         409,
@@ -637,7 +703,26 @@ export class OEMUserDO {
           }
         : undefined;
 
+    const { previousTotal, ...counts } = snapshotCounts(
+      currentBytes,
+      nextBytes,
+      prepared.retainedPointIds,
+      nextRetainedPointIds,
+      manifest,
+    );
     await commitProgressSync(this.env.DB, {
+      history: {
+        previous: current,
+        previousRetained: user.progressRetainedPointIds,
+        previousTotal,
+        snapshot: {
+          version: nextProgress.version,
+          createdAt: now,
+          source: incoming.source ?? "unknown",
+          restoredFrom: incoming.restore?.targetVersion ?? null,
+          ...counts,
+        },
+      },
       uid,
       mutationId: incoming.clientMutationId,
       requestHash,

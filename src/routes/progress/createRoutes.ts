@@ -44,6 +44,43 @@ export function createRoutes() {
     }),
   );
 
+  app.get(
+    "/history",
+    operation("getMarkerHistory", "Progress", "List the latest 50 snapshots or read a version", {
+      security: sessionSecurity,
+      query: docs.historyQuerySchema,
+      response: docs.historyResponseSchema,
+      errors: [404, 409, 422, 503],
+    }),
+    requireAuth,
+    async (c) => {
+      const url = new URL("https://progress-user/history");
+      const version = c.req.query("version");
+      if (version !== undefined) {
+        url.searchParams.set("version", version);
+      }
+      return c.env.OEM_USER_DO.getByName(c.get("authUser").uid).fetch(new Request(url));
+    },
+  );
+  app.post(
+    "/restore",
+    operation("restoreMarkerHistory", "Progress", "Restore a snapshot as a new version", {
+      security: sessionSecurity,
+      body: docs.restoreSchema,
+      response: docs.markerSyncResponseSchema,
+      errors: [404, 409, 422, 503],
+    }),
+    requireAuth,
+    async (c) =>
+      c.env.OEM_USER_DO.getByName(c.get("authUser").uid).fetch(
+        new Request("https://progress-user/restore", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-request-id": c.get("requestId") ?? "" },
+          body: await c.req.text(),
+        }),
+      ),
+  );
+
   for (const path of ["state", "sync"] as const) {
     app.on(
       path === "state" ? "GET" : "POST",

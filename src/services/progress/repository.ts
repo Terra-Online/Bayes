@@ -4,6 +4,7 @@ import {
   type UserProgressWrite,
 } from "@/repositories/users";
 
+import { historyStatements, type HistoryWrite } from "./history";
 import type { ProgressStatsDelta } from "./model";
 
 export type ProgressSyncMutationRecord = {
@@ -31,9 +32,11 @@ type CommitProgressSyncOptions = {
   responseJson: string;
   resultVersion: number;
   createdAt: number;
-  progress?: UserProgressWrite;
   statsEvent?: ProgressStatsDelta;
-};
+} & (
+  | { progress: UserProgressWrite; history: HistoryWrite }
+  | { progress?: undefined; history?: undefined }
+);
 
 const MUTATION_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const PROCESSED_OUTBOX_RETENTION_MS = 45 * 24 * 60 * 60 * 1_000;
@@ -136,6 +139,7 @@ export async function commitProgressSync(
   const statements: D1PreparedStatement[] = [];
   if (options.progress) {
     statements.push(prepareProgressUpdate(db, options.uid, options.progress));
+    statements.push(...historyStatements(db, options.uid, options.history, options.progress));
   }
 
   statements.push(

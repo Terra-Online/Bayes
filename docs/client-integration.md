@@ -133,12 +133,22 @@ For example, when a user marks a point complete:
    acknowledges the earlier mutation; another device may have written since then.
 
 If a patch would clear the last visible map marker, the server returns HTTP 409
-with `PROGRESS_CLEAR_CONFIRMATION_REQUIRED` and `details.current`. Show both
-counts and let the user restore cloud progress, merge, or explicitly confirm
-the reset. Only after confirmation, submit a new mutation with
-`confirmClearAll: true` against the revision shown. On a revision conflict,
-discard that confirmation and ask again. Never infer consent from missing
-browser storage, a matching baseline, or a background retry.
+with `PROGRESS_CLEAR_CONFIRMATION_REQUIRED` and `details.current`. When one
+side is empty, offer the nonempty copy or dismiss the dialog without writing.
+Do not send `confirmClearAll` from conflict resolution or background retries.
+
+Apply migration 0047 before deploying the history endpoints. Authenticated
+`GET /progress/v1/history` lists the last 50 committed marker versions in
+descending order. A pre-upgrade account starts with its current snapshot.
+Request `?version=N` for the complete point IDs and the count still visible
+on the current index. Compare sets of IDs across versions. A zero visible
+count makes a snapshot read-only.
+
+After previewing the change and receiving confirmation, send
+`POST /progress/v1/restore` with the listed head's `baseVersion`,
+`baseRevision`, `markerIndexHash`, the earlier `targetVersion`, a new
+`clientMutationId` and `updatedAt`. Refresh on a missing target or stale
+head. A successful change creates a new version and leaves archives alone.
 
 Keep retained marker IDs when reconciling manifest changes. Respect the
 server's cache headers for aggregate statistics; viewer-specific responses must
