@@ -30,6 +30,7 @@ import {
   administerReview,
   administerRevision,
 } from "@/services/moderation/administration";
+import { isUgcKeyAllowed } from "@/services/ugc/contract/imageScope";
 import type { AppEnv } from "@/types/app";
 
 import { requireModerationUnlocked } from "./lock";
@@ -201,7 +202,7 @@ export function createRoutes() {
           c.req.param("id"),
           c.req.param("snapshotId"),
         );
-        if (!image) {
+        if (!image || !isUgcKeyAllowed(c.env, image.filePath)) {
           throw new ApiError(404, "IMAGE_NOT_FOUND", "Historical image not found.");
         }
         const object = await c.env.UGC_BUCKET.get(image.filePath);

@@ -29,10 +29,10 @@ export function createRoutes() {
       rateLimit("public"),
       async (c) => {
         const objectKey = parseObjectKeyFromRequestPath(c.req.path);
-        const { object, contentType } = await loadImageAsset(
-          { db: c.env.DB, bucket: c.env.UGC_BUCKET },
-          { objectKey, access: { kind: "public" } },
-        );
+        const { object, contentType } = await loadImageAsset(c.env, {
+          objectKey,
+          access: { kind: "public" },
+        });
 
         const headers = new Headers();
         object.writeHttpMetadata(headers);
@@ -74,10 +74,10 @@ export function createRoutes() {
       async (c) => {
         const user = c.get("authUser");
         const objectKey = parseObjectKeyFromRequestPath(c.req.path);
-        const { object, contentType } = await loadImageAsset(
-          { db: c.env.DB, bucket: c.env.UGC_BUCKET },
-          { objectKey, access: { kind: "viewer", actor: user } },
-        );
+        const { object, contentType } = await loadImageAsset(c.env, {
+          objectKey,
+          access: { kind: "viewer", actor: user },
+        });
 
         const headers = new Headers();
         object.writeHttpMetadata(headers);

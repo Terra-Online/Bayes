@@ -1,5 +1,17 @@
-import { envOrThrow } from "@/lib/utils";
+import { isLocalBackendUrl } from "@/lib/isLocalBackendUrl";
+import { envOrThrow, readEnv } from "@/lib/utils";
 import type { Bindings } from "@/types/app";
+
+function resolveSocialEnv(env: Bindings, key: keyof Bindings): string {
+  const value = readEnv(env[key] as string | undefined);
+  if (value) {
+    return value;
+  }
+  if (isLocalBackendUrl(env.BETTER_AUTH_URL)) {
+    return "local-dev-unconfigured";
+  }
+  return envOrThrow(undefined, String(key));
+}
 
 function createSocialProviderConfig<TExtra extends Record<string, unknown> = Record<string, never>>(
   env: Bindings,
@@ -8,8 +20,8 @@ function createSocialProviderConfig<TExtra extends Record<string, unknown> = Rec
   extra?: TExtra,
 ): { clientId: string; clientSecret: string } & TExtra {
   return {
-    clientId: envOrThrow(env[clientIdKey] as string | undefined, String(clientIdKey)),
-    clientSecret: envOrThrow(env[clientSecretKey] as string | undefined, String(clientSecretKey)),
+    clientId: resolveSocialEnv(env, clientIdKey),
+    clientSecret: resolveSocialEnv(env, clientSecretKey),
     ...extra,
   } as { clientId: string; clientSecret: string } & TExtra;
 }

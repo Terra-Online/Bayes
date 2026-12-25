@@ -213,7 +213,8 @@ export function createRoutes() {
           );
         }
 
-        const requestedScope = parsed.data.scope ?? "prod";
+        const requestedScope =
+          c.env.UAT_ISOLATED === "true" ? "test" : (parsed.data.scope ?? "prod");
         return c.json(
           (await getImageCoverage(c.env.DB, {
             scope: requestedScope,
@@ -236,11 +237,9 @@ export function createRoutes() {
       async (c) => {
         const config = getRuntimeConfig(c.env);
         return c.json(
-          (await getOrphanImages({
-            db: c.env.DB,
-            bucket: c.env.UGC_BUCKET,
-            assetBaseUrl: config.ugcAssetBaseUrl,
-          })) satisfies z.output<typeof docs.orphanImagesResponseSchema>,
+          (await getOrphanImages(c.env, config.ugcAssetBaseUrl)) satisfies z.output<
+            typeof docs.orphanImagesResponseSchema
+          >,
         );
       },
     )

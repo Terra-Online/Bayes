@@ -208,7 +208,91 @@ describe("stored image delivery", () => {
   );
 });
 
+const uatHost = "oem-backend-uatenv.example.workers.dev";
+
+describe("isolated UAT image reads", () => {
+  const origin = `https://${uatHost}`;
+  const testKey = "_test/poi/photo.webp";
+  const images = [
+    ["prod", "poi/photo.webp", 404],
+    ["sibling", "_test-other/photo.webp", 404],
+    ["other", "images/photo.webp", 404],
+    ["test", testKey, 200],
+  ] as const;
+
+  beforeEach(() => {
+    env.BETTER_AUTH_URL = origin;
+    env.UAT_ISOLATED = "true";
+    env.UGC_UPLOAD_TEST_PREFIX = "_test";
+    env.LOCK_UPLOAD_ENDPOINTS = "true";
+    for (const [id, filePath] of images) {
+      insertImageSnapshot(database.sqlite, { id, userId: "author", filePath });
+      storage.set(filePath, { bytes: transformedImage, options: {} });
+    }
+  });
+
+  it("rejects even authorized foreign files and own previews before reading R2", async () => {
+    const app = createApp();
+    const get = vi.spyOn(env.UGC_BUCKET, "get");
+    for (const [id, key, status] of images) {
+      const encoded = encodeURIComponent(key);
+      for (const [path, headers] of [
+        [`/uploads/v1/public-file/${encoded}`, undefined],
+        [`/uploads/v1/file/${encoded}`, sessions.author],
+        [`/me/v1/contributions/${id}/preview`, sessions.author],
+      ] as const) {
+        const response = await app.request(`${origin}${path}`, { headers }, env);
+        expect(response.status, path).toBe(status);
+        if (status === 200) {
+          expect(new Uint8Array(await response.arrayBuffer())).toEqual(transformedImage);
+        }
+      }
+    }
+    expect(get.mock.calls.map(([key]) => key)).toEqual([testKey, testKey, testKey]);
+  });
+
+  it("ignores demo and production selectors on originless UAT reads", async () => {
+    const app = createApp();
+    for (const query of ["scope=prod", "demoLocal=1"]) {
+      const base = `${origin}/uploads/v1/images`;
+      const params = `markerId=marker-1&${query}`;
+      const mine = await app.request(`${base}/mine?${params}`, { headers: sessions.author }, env);
+      expect(mine.status).toBe(200);
+      expect(await mine.json()).toMatchObject({ items: [{ id: "test" }] });
+      const publicImage = await app.request(`${base}/prod?${params}`, {}, env);
+      expect(publicImage.status).toBe(404);
+    }
+  });
+});
+
 describe("image submission", () => {
+  it.each([
+    { host: uatHost, isolated: "true", prefix: "_test", path: "_test/poi/" },
+    { host: uatHost, isolated: "true", prefix: "", path: "_test/poi/" },
+    { host: "api.example.test", isolated: "false", prefix: "", path: "poi/" },
+  ])("originless $host upload with prefix '$prefix'", async ({ host, isolated, prefix, path }) => {
+    env.BETTER_AUTH_URL = `https://${host}`;
+    env.UAT_ISOLATED = isolated;
+    env.UGC_UPLOAD_TEST_PREFIX = prefix;
+    // Root bypasses the external Redis limiter, which is disabled in isolated UAT.
+    const response = await createApp().request(
+      `${env.BETTER_AUTH_URL}/uploads/v1/images`,
+      {
+        method: "POST",
+        headers: sessions.root,
+        body: upload(new File([transformedImage], "photo.webp", { type: "image/webp" })),
+      },
+      env,
+    );
+    expect(response.status).toBe(200);
+    const { submission: image } = (await response.json()) as {
+      submission: { id: string; filePath: string };
+    };
+    expect(image.filePath.startsWith(path)).toBe(true);
+    expect([...storage.keys()]).toEqual([image.filePath]);
+    expect(submission(image.id)).toMatchObject({ file_path: image.filePath });
+  });
+
   it("does not create a pending submission or moderation job when object storage fails", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const storeImage = env.UGC_BUCKET.put;

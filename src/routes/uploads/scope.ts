@@ -1,6 +1,5 @@
-import type { ImageReadScope } from "@/services/ugc/contract/imageScope";
+import { TEST_UPLOAD_PREFIX, type ImageReadScope } from "@/services/ugc/contract/imageScope";
 
-const TEST_UPLOAD_PREFIX = "_test";
 const BETA_FRONTEND_HOSTNAMES = new Set(["beta.opendfieldmap.org"]);
 
 function isLocalHostname(hostname: string): boolean {
@@ -39,7 +38,11 @@ export function resolveImageScope(
   request: Request,
   configuredPrefix: string,
   scope: "test" | "prod" | undefined,
+  uatIsolated: string | undefined,
 ): ImageReadScope {
+  if (uatIsolated === "true") {
+    return { pathPrefix: TEST_UPLOAD_PREFIX };
+  }
   if (new URL(request.url).searchParams.get("demoLocal") === "1") {
     return { excludePathPrefix: TEST_UPLOAD_PREFIX };
   }

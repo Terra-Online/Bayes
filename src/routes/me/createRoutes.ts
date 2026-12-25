@@ -14,6 +14,7 @@ import { toUserResponse } from "@/routes/response/userResponse";
 import * as docs from "@/routes/schema/me";
 import { contributionQuerySchema } from "@/routes/schema/me";
 import { listContributions } from "@/services/me/contributions";
+import { isUgcKeyAllowed } from "@/services/ugc/contract/imageScope";
 import type { AppEnv } from "@/types/app";
 
 // Completed private values are scoped to the database and user.
@@ -158,7 +159,7 @@ export function createRoutes() {
         const user = c.get("authUser");
         const id = c.req.param("id");
         const image = await getContributionImage(c.env.DB, user.uid, id);
-        if (!image) {
+        if (!image || !isUgcKeyAllowed(c.env, image.file_path)) {
           throw new ApiError(404, "IMAGE_NOT_FOUND", "Image file was not found.");
         }
         const etag = c.req.header("If-None-Match");
