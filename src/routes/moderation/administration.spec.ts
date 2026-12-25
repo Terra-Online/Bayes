@@ -1,10 +1,14 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+import { onAppError } from "@/middleware/error-handler";
+import { appendVersion } from "@/repositories/submission/appendVersion";
 import {
   listManagementSubmissions,
   type ManagementPage,
 } from "@/repositories/submission/managementReads";
+import { createRoutes as createCommentReadRoutes } from "@/routes/uploads/commentReadRoutes";
 import { createMockBindings, createMockR2Object } from "@/test/bindings";
+import { insertSession, type SessionHeaders } from "@/test/fixtures/auth";
 import {
   createSnapshotModerationFixture,
   type SnapshotModerationFixture,
@@ -405,6 +409,157 @@ it("exposes bounded object histories and historical snapshots only to administra
     (await fixture.request("/submissions/comment/history", { headers: reviewer })).status,
   ).toBe(403);
   expect((await fixture.request("/submissions/missing/history", { headers })).status).toBe(404);
+});
+
+it("serves only a live pending screenshot to reviewers and records each spoiler choice", async () => {
+  fixture.submission({ id: "comment", reviewStatus: "approved" });
+  const reviewer = fixture.createReviewerSession("p", "reviewer");
+  const admin = fixture.createReviewerSession("a", "admin");
+  const reader = fixture.createReviewerSession("n", "reader");
+  const mocks = createMockBindings({ DB: fixture.env.DB });
+  fixture.env.UGC_BUCKET = mocks.bindings.UGC_BUCKET;
+  const filePath = "comment/comment/example.webp";
+  const image = {
+    id: "example",
+    filePath,
+    mimeType: "image/webp",
+    sizeBytes: 3,
+    sourceSizeBytes: 3,
+  };
+  const edit = {
+    actorId: "author",
+    mode: "owner_edit" as const,
+    submissionId: "comment",
+    change: { type: "text" as const, content: "Solution" },
+  };
+  await appendVersion(fixture.env.DB, {
+    ...edit,
+    parentSnapshotId: "snapshot-comment",
+    snapshotId: "plain",
+    attachments: [{ ...image, spoiler: false }],
+  });
+  expect(
+    (
+      await fixture.request("/comment/status", {
+        method: "PATCH",
+        headers: reviewer,
+        body: { action: "approve", snapshotId: "plain", expectedReviewStatus: "pending_openai" },
+      })
+    ).status,
+  ).toBe(200);
+  await appendVersion(fixture.env.DB, {
+    ...edit,
+    parentSnapshotId: "plain",
+    snapshotId: "spoiler",
+    attachments: [{ ...image, spoiler: true }],
+  });
+
+  const path = "/pending/comment/snapshots/spoiler/attachments/example";
+  expect((await fixture.request(path)).status).toBe(401);
+  expect((await fixture.request(path, { headers: reader })).status).toBe(403);
+  expect(
+    (
+      await fixture.request("/pending/comment/snapshots/plain/attachments/example", {
+        headers: reviewer,
+      })
+    ).status,
+  ).toBe(404);
+  expect(
+    (
+      await fixture.request("/pending/other/snapshots/spoiler/attachments/example", {
+        headers: reviewer,
+      })
+    ).status,
+  ).toBe(404);
+  expect(
+    (
+      await fixture.request("/submissions/comment/snapshots/plain/file?attachmentId=example", {
+        headers: reviewer,
+      })
+    ).status,
+  ).toBe(403);
+  expect(mocks.ugcBucket.get).not.toHaveBeenCalled();
+
+  const queue = await fixture.request("/pending?submissionId=comment", { headers: reviewer });
+  expect(await queue.json()).toMatchObject({
+    items: [
+      {
+        frontier: { snapshotId: "spoiler", attachments: [{ id: "example", spoiler: true }] },
+        publicSnapshot: { snapshotId: "plain", attachments: [{ id: "example", spoiler: false }] },
+      },
+    ],
+  });
+  const history = await fixture.request("/submissions/comment/snapshots", { headers: admin });
+  expect(await history.json()).toMatchObject({
+    items: [
+      { snapshotId: "spoiler", attachments: [{ id: "example", spoiler: true }] },
+      { snapshotId: "plain", attachments: [{ id: "example", spoiler: false }] },
+      { snapshotId: "snapshot-comment", attachments: [] },
+    ],
+  });
+  mocks.ugcBucket.get.mockImplementation(async () =>
+    Object.assign(
+      new Response("img") as Response & { body: ReadableStream },
+      createMockR2Object({ key: filePath, size: 3 }),
+    ),
+  );
+  const screenshot = await fixture.request(path, { headers: reviewer });
+  expect(screenshot.status).toBe(200);
+  expect(screenshot.headers.get("cache-control")).toBe("private, no-store");
+  expect(screenshot.headers.get("content-type")).toBe("image/webp");
+  expect(await screenshot.text()).toBe("img");
+  const reads = createCommentReadRoutes().onError(onAppError);
+  const read = (path: string, headers?: SessionHeaders) =>
+    reads.request(path, { headers }, fixture.env);
+  const owner = insertSession(fixture.database.sqlite, { userId: "author" }).headers;
+  const context = "/comments/comment?markerId=marker-1";
+  const previousFile = "/comments/comment/snapshots/plain/attachments/example";
+  const editedFile = "/comments/comment/snapshots/spoiler/attachments/example";
+  expect(await (await read(context, reader)).json()).toMatchObject({
+    item: {
+      path: [
+        {
+          id: "comment",
+          snapshotId: "plain",
+          content: "Solution",
+          attachments: [{ spoiler: false }],
+        },
+      ],
+    },
+  });
+  expect((await read(previousFile, reader)).status).toBe(200);
+  expect((await read(editedFile, owner)).status).toBe(200);
+  expect((await read(editedFile, reader)).status).toBe(404);
+  expect(
+    (
+      await fixture.request("/comment/status", {
+        method: "PATCH",
+        headers: reviewer,
+        body: { action: "reject", snapshotId: "spoiler", expectedReviewStatus: "pending_openai" },
+      })
+    ).status,
+  ).toBe(200);
+  const readsBeforeDenial = mocks.ugcBucket.get.mock.calls.length;
+  const hidden = await read(context, reader);
+  expect(hidden.status).toBe(200);
+  const hiddenContext = (await hidden.json()) as { item: { path: unknown[] } };
+  expect(hiddenContext.item.path).toEqual([
+    {
+      type: "placeholder",
+      id: "comment",
+      markerId: "marker-1",
+      parentId: null,
+      depth: 0,
+      replyCount: 0,
+      replies: [],
+    },
+  ]);
+  expect((await read(previousFile)).status).toBe(404);
+  expect((await read(previousFile, reader)).status).toBe(404);
+  expect((await read(editedFile, owner)).status).toBe(404);
+  expect((await read(editedFile, reader)).status).toBe(404);
+  expect((await fixture.request(path, { headers: reviewer })).status).toBe(404);
+  expect(mocks.ugcBucket.get).toHaveBeenCalledTimes(readsBeforeDenial);
 });
 
 it("preserves image bytes when correcting a caption and authorizes historical files before storage access", async () => {

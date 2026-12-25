@@ -1,4 +1,5 @@
 import { formatPublicUid } from "@/repositories/users";
+import { publicAttachments } from "@/services/ugc/contract/commentAttachment";
 
 import type {
   PublicSubmissionComment,
@@ -181,6 +182,9 @@ export function publicCommentFromRow(
     parentId: submission.parentId,
     depth: submission.commentDepth,
     content: submission.content ?? "",
+    ...(typeof row.attachments === "string"
+      ? { attachments: publicAttachments(row.attachments) }
+      : {}),
     author:
       submission.submitter?.publicUid && submission.submitter.nickname
         ? {

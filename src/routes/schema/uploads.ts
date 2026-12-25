@@ -1,6 +1,8 @@
 import { z } from "zod";
 
 import type { PublicCommentNode, PublicSubmissionImage } from "@/repositories/submission/types";
+import { MAX_ATTACHMENTS } from "@/services/ugc/contract/attachmentLimits";
+import { attachmentSchema } from "@/services/ugc/contract/commentAttachment";
 import { commentContentSchema } from "@/services/ugc/contract/commentContent";
 
 export const imagesQuerySchema = z.object({
@@ -27,7 +29,27 @@ export const imageUploadFieldsSchema = z.object({
   content: z.string().max(1000).optional(),
 });
 
+const attachments = z
+  .array(
+    z.union([
+      z.strictObject({
+        fileIndex: z.number().int().min(0).lt(MAX_ATTACHMENTS),
+        spoiler: z.boolean(),
+      }),
+      z.strictObject({ id: z.string().min(1).max(64), spoiler: z.boolean() }),
+    ]),
+  )
+  .max(MAX_ATTACHMENTS)
+  .optional();
+
 export const commentSubmissionSchema = z.object({
+  attachments,
+  clientRequestId: z
+    .uuid()
+    .optional()
+    .describe(
+      "One UUID per new draft, scoped to its uploader. Reuse it on retry to receive the original submission receipt. Use a new UUID for a changed draft.",
+    ),
   markerId: z.string().min(1).max(128),
   poiHash: z.string().min(1).max(128),
   poiType: z.string().min(1).max(128),
@@ -44,6 +66,8 @@ export const commentEditSchema = z.object({
       "Approved snapshot on which this edit is based. On COMMENT_EDIT_CONFLICT, refresh the comment and reconcile before resubmitting.",
     ),
   content: commentContentSchema,
+  attachments,
+  clientRequestId: z.uuid().optional(),
 });
 
 export const commentTranslationSchema = z.object({
@@ -105,6 +129,7 @@ const commentFields = {
   poiHash: z.string(),
   poiType: z.string(),
   content: z.string(),
+  attachments: z.array(attachmentSchema).optional(),
   author: z
     .object({
       nickname: z.string(),
@@ -222,6 +247,7 @@ export const commentCreatedSchema = z.object({
     depth: z.number(),
     status: z.literal("pending_openai"),
     snapshotId: z.string(),
+    attachments: z.array(attachmentSchema).optional(),
   }),
 });
 export const commentEditedSchema = commentCreatedSchema.extend({

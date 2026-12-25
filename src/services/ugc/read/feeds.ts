@@ -115,6 +115,7 @@ function mergeViewerPendingComments(
         content: comment.content,
         snapshotId: comment.snapshotId,
         status: comment.status,
+        attachments: comment.attachments,
       });
       return;
     }
@@ -178,6 +179,7 @@ export async function readCommentContext(
           content: pending.content,
           snapshotId: pending.snapshotId,
           status: pending.status,
+          attachments: pending.attachments,
         }
       : comment;
   };

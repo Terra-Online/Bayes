@@ -6,6 +6,7 @@ import { ApiError } from "@/lib/errors";
 import { rateLimit } from "@/middleware/rate-limit";
 import { readPublicCommentsFromWorkersCache } from "@/publicRead/client/client";
 import { resolvePublicCommentCacheNamespace } from "@/publicRead/client/scope";
+import { getCommentAttachment } from "@/repositories/submission/imageAssets";
 import { listUserCommentsByMarker } from "@/repositories/submission/listComments";
 import { operation, sessionSecurity, optionalSessionSecurity } from "@/routes/openapi/operation";
 import * as docs from "@/routes/schema/uploads";
@@ -137,6 +138,43 @@ export function createRoutes() {
           return viewerReadResponse(publicResponse, items);
         },
       )
+      .get(
+        "/comments/:id/snapshots/:snapshotId/attachments/:attachmentId",
+        operation("getCommentAttachment", "Comments", "Read a comment screenshot", {
+          parameters: [{ in: "header", name: "If-None-Match", schema: { type: "string" } }],
+          errors: [404, 429, 503],
+          security: optionalSessionSecurity,
+          description:
+            "Serves public versions, the uploader's pending version, or the unchanged public screenshot on an administrator's own pending edit.",
+          responses: {
+            304: { description: "Public attachment unchanged" },
+            200: {
+              description: "Screenshot bytes",
+              content: { "image/*": { schema: { type: "string", format: "binary" } } },
+            },
+          },
+        }),
+        rateLimit("public"),
+        async (c) => {
+          const identity = await getOptionalAuthIdentity(c.env, {
+            cookie: c.req.header("cookie"),
+            authorization: c.req.header("authorization"),
+          });
+          const attachment = await getCommentAttachment(
+            c.env.DB,
+            c.req.param("id"),
+            c.req.param("snapshotId"),
+            c.req.param("attachmentId"),
+            identity?.uid,
+          );
+          if (!attachment) {
+            throw new ApiError(404, "IMAGE_NOT_FOUND", "Comment screenshot was not found.");
+          }
+          return commentImage(c.env.UGC_BUCKET, attachment, c.req.raw, (task) =>
+            c.executionCtx.waitUntil(task),
+          );
+        },
+      )
       // Keep after /comments/mine so "mine" is not treated as a comment ID.
       .get(
         "/comments/:id",
@@ -181,4 +219,45 @@ export function createRoutes() {
         },
       )
   );
+}
+
+async function commentImage(
+  bucket: R2Bucket,
+  image: { filePath: string; mimeType: string; published: number },
+  request: Request,
+  defer: (task: Promise<void>) => void,
+) {
+  // Authorization always precedes the internal byte cache, including conditional reads.
+  const headers = new Headers({
+    "Content-Type": image.mimeType,
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": image.published ? "private, no-cache" : "private, no-store",
+  });
+  const cache =
+    image.published && typeof caches !== "undefined"
+      ? await caches.open("comment-images").catch(() => null)
+      : null;
+  const key = new URL("/_internal/" + image.filePath, request.url).href;
+  if (image.published) {
+    const etag = '"' + image.filePath.split("/").at(-1) + '"';
+    headers.set("ETag", etag);
+    if (request.headers.get("If-None-Match") === etag) {
+      return new Response(null, { status: 304, headers });
+    }
+    const hit = await cache?.match(key).catch(() => undefined);
+    if (hit) {
+      return new Response(hit.body, { headers });
+    }
+  }
+  const object = await bucket.get(image.filePath);
+  if (!object) {
+    throw new ApiError(404, "IMAGE_NOT_FOUND", "Comment screenshot was not found.");
+  }
+  const response = new Response(object.body, { headers });
+  if (cache) {
+    const copy = response.clone();
+    copy.headers.set("Cache-Control", "public, max-age=2592000");
+    defer(cache.put(key, copy).catch(() => undefined));
+  }
+  return response;
 }

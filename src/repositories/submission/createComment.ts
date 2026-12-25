@@ -1,17 +1,52 @@
+import {
+  serializeAttachments,
+  type StoredAttachment,
+} from "@/services/ugc/contract/commentAttachment";
+
 export interface NewCommentSubmission {
   id: string;
   snapshotId: string;
   userId: string;
+  clientRequestId?: string;
   markerId: string;
   poiHash: string;
   poiType: string;
   content: string;
   parentId?: string;
+  attachments?: StoredAttachment[];
+}
+
+export interface CommentReceipt {
+  id: string;
+  snapshotId: string;
+  markerId: string;
+  parentId: string | null;
+  depth: number;
+  attachments: string | null;
+  needsModeration: number;
 }
 
 export type CreateCommentResult =
-  | { outcome: "created"; id: string; snapshotId: string; parentId: string | null; depth: number }
+  | { outcome: "created"; receipt: CommentReceipt }
   | { outcome: "parent_missing" | "parent_mismatch" | "parent_hidden" };
+
+/** Replay the original acceptance, even when review or editing has since advanced. */
+export function findAcceptedComment(
+  db: D1Database,
+  userId: string,
+  lookup: { clientRequestId: string } | { submissionId: string },
+) {
+  const keyed = "clientRequestId" in lookup;
+  return db
+    .prepare(`SELECT s.id,s.poi_id AS markerId,s.parent_id AS parentId,s.comment_depth AS depth,
+      r.id AS snapshotId,r.attachments,
+      (s.deleted_at IS NULL AND s.revision=1 AND r.review_status='pending_openai'
+        AND r.moderation_queued_at IS NULL) AS needsModeration
+    FROM ugc_submissions s JOIN ugc_snapshots r ON r.submission_id=s.id AND r.revision=1
+    WHERE s.kind='comment' AND s.user_id=?1 AND ${keyed ? "r.client_request_id" : "s.id"}=?2`)
+    .bind(userId, keyed ? lookup.clientRequestId : lookup.submissionId)
+    .first<CommentReceipt>();
+}
 
 /** Parent eligibility is evaluated by INSERT, in the same batch as the first version. */
 export async function createPendingComment(
@@ -48,10 +83,19 @@ export async function createPendingComment(
     identity,
     db
       .prepare(`INSERT INTO ugc_snapshots
-      (id,submission_id,kind,revision,content,review_status,creator_user_id,created_at)
-      SELECT ?1,id,'comment',1,?3,'pending_openai',?4,?5
+      (id,submission_id,kind,revision,content,review_status,creator_user_id,created_at,
+       attachments,client_request_id)
+      SELECT ?1,id,'comment',1,?3,'pending_openai',?4,?5,?6,?7
       FROM ugc_submissions WHERE id=?2`)
-      .bind(input.snapshotId, input.id, input.content, input.userId, createdAt),
+      .bind(
+        input.snapshotId,
+        input.id,
+        input.content,
+        input.userId,
+        createdAt,
+        serializeAttachments(input.attachments ?? []),
+        input.clientRequestId ?? null,
+      ),
     ...(input.parentId
       ? [
           db
@@ -65,10 +109,15 @@ export async function createPendingComment(
   if (row) {
     return {
       outcome: "created",
-      id: input.id,
-      snapshotId: input.snapshotId,
-      parentId: row.parent_id as string | null,
-      depth: Number(row.comment_depth),
+      receipt: {
+        id: input.id,
+        snapshotId: input.snapshotId,
+        markerId: input.markerId,
+        parentId: row.parent_id as string | null,
+        depth: Number(row.comment_depth),
+        attachments: serializeAttachments(input.attachments ?? []),
+        needsModeration: 1,
+      },
     };
   }
   const parent = results[2]?.results[0];
@@ -83,16 +132,4 @@ export async function createPendingComment(
     return { outcome: "parent_mismatch" };
   }
   return { outcome: "parent_hidden" };
-}
-
-/** Delivery failure leaves this pending version unmarked for the later backfill. */
-export async function markCommentModerationQueued(
-  db: D1Database,
-  input: { submissionId: string; snapshotId: string; queuedAt: string },
-): Promise<void> {
-  await db
-    .prepare(`UPDATE ugc_snapshots SET moderation_queued_at=?3
-    WHERE id=?2 AND submission_id=?1 AND kind='comment' AND review_status='pending_openai'`)
-    .bind(input.submissionId, input.snapshotId, input.queuedAt)
-    .run();
 }
