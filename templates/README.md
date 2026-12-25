@@ -16,7 +16,7 @@ cp -n templates/imageCoverageManifest.template.json src/data/imageCoverageManife
 | --- | --- | --- |
 | `src/lib/karma/karmaConfig.template.json` | `src/lib/karma/karmaConfig.json` | Numeric schema placeholders; all configurable values are zero. Supply your own policy before exercising karma behavior. |
 | `src/services/official/officialMarkerHashToPointId.template.json` | `src/services/official/officialMarkerHashToPointId.json` | Empty mapping from lowercase official marker hashes to OEM point ID strings. |
-| `templates/imageCoverageManifest.template.json` | `src/data/imageCoverageManifest.json` | Empty coverage metadata and region/type point lists; no real coverage totals. |
+| `templates/imageCoverageManifest.template.json` | `src/data/imageCoverageManifest.json` | Empty coverage metadata and point grouping for moderation and community collection rates. |
 
 The templates contain no production policy, mappings, account data, or credentials.
 The empty data files allow imports to resolve; they do not enable real game-data
@@ -33,6 +33,8 @@ With the Atlos game data available, regenerate the coverage manifest:
 pnpm run coverage-manifest:update -- ../Atlos/talos
 ```
 
-Review the generated source metadata and totals before using the manifest for
-operational coverage reports. The generator is
+Refresh this before releasing any changes to point IDs or upload eligibility.
+Review both the regional coverage totals and the all-map collection catalog.
+An empty template cannot publish [community rates](../docs/progress-collection.md).
+The generator is
 [`scripts/update-image-coverage-manifest.mjs`](../scripts/update-image-coverage-manifest.mjs).

@@ -6,8 +6,11 @@
 `points` is `[pointId, marked, eligible]`. The public rate is the exact fraction
 `marked / eligible` for that row. Retain the integer counts until presentation.
 Atlos rounds once to tenths of a percent and distinguishes a nonzero or
-non-unanimous fraction from an exact endpoint. The existing tooltip includes the
-95% Wilson interval with bounds rounded outwards to tenths of a percentage point.
+non-unanimous fraction from an exact endpoint. Only the tooltip stacks the
+upper and lower deviations from the displayed percentage, in percentage points.
+Compute both 95% Wilson limits separately and round them outwards before
+subtracting. Use one decimal place normally, two within 1 percentage point
+of an endpoint and three within 0.1 percentage points.
 
 Each cloud-synced account contributes once using its **current saved** map
 bitmap, including accounts with zero marks. Its own source manifest must
