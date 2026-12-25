@@ -31,5 +31,6 @@ export function publicAttachments(value: string | null) {
 }
 
 export function serializeAttachments(files: StoredAttachment[]) {
-  return files.length ? JSON.stringify(files) : null;
+  // SQL compares the immutable JSON as text. Use schema order for both uploads and retained files.
+  return files.length ? JSON.stringify(storedAttachments.parse(files)) : null;
 }

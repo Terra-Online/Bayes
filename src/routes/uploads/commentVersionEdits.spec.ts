@@ -635,6 +635,13 @@ it("orders multiple images, reuses only this baseline's IDs and replays a mixed 
   database.sqlite
     .prepare("UPDATE ugc_snapshots SET review_status='approved' WHERE id=?")
     .run(snapshotId);
+  const unchanged = await edit({
+    content: form.get("content"),
+    parentSnapshotId: snapshotId,
+    attachments: attachments.map(({ id }, index) => ({ id, spoiler: index === 0 })),
+  });
+  expect(await unchanged.json()).toMatchObject({ submission: { snapshotId, status: "active" } });
+  expect(mocks.autoModerationQueue.send).toHaveBeenCalledTimes(1);
   expect(
     (
       await edit({
