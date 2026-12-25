@@ -45,10 +45,13 @@ export function partialPooling(groups: CollectionGroup[], counts: Counts) {
   return estimates;
 }
 
+// The rolling 30-day benchmark also works with snapshots predating regional rates.
+type ForecastCounts = Pick<Cohorts, "all" | "recent">;
+
 export function scoreCollectionForecast(
-  previous: { groups: CollectionGroup[]; cohorts: Cohorts },
+  previous: { groups: CollectionGroup[]; cohorts: ForecastCounts },
   currentIds: string[],
-  current: Cohorts,
+  current: ForecastCounts,
 ) {
   const { all, recent } = previous.cohorts;
   const partial = partialPooling(previous.groups, recent);

@@ -12,16 +12,29 @@ Compute both 95% Wilson limits separately and round them outwards before
 subtracting. Use one decimal place normally, two within 1 percentage point
 of an endpoint and three within 0.1 percentage points.
 
-Each cloud-synced account contributes once using its **current saved** map
-bitmap, including accounts with zero marks. Its own source manifest must
-contain the stable ID. Missing IDs have no observation. Never add retained
+The public cohort `region-family-v1` measures marking among accounts that
+use that type in that region. Each account contributes at most once using
+its current saved map bitmap. Its source manifest must contain the target,
+and it must mark at least one **other** point of the same family in that
+region. Standard storage crates (I, II and III) share a family. Archives
+share a family. Other kinds remain distinct, including locked and surprise
+crates. Use the parent map from Atlos, so activity in another subregion of the
+same map qualifies, while another map does not.
+
+This is a conditional proportion. Users who marked only the target are
+excluded from both its numerator and denominator. An account that marked only
+crate A can count as a miss for crate B. A family with just one point has no
+eligible users. Missing IDs have no observation. Never add retained
 successes alone, infer negatives for absent IDs, count older versions again,
 or add the legacy per-manifest statistics. An account can use a feature
 selectively. A saved mark measures OEM Cloud behavior. Gameplay, reachability,
 chapter access and player population prevalence remain unknown.
 
-The minimum sample of 2,401 targets a worst-case approximate single-point
-95% half-width of two percentage points under independent Bernoulli sampling.
+Publish only when the actual unrounded 95% Wilson half-width is at most
+0.03 (three percentage points). The wire field `minimumEligible` is a
+necessary floor of 61, where even an endpoint can first pass. A 50% rate
+needs 1,064 accounts. Suppress rows that fail, without substituting the
+unfiltered rate. Test the half-width before rounding either endpoint.
 For an interval use Wilson with z = 1.959963984540054, p = marked / n,
 center = (marked + z²/2)/(n + z²) and half-width =
 z sqrt(n p (1-p) + z²/4)/(n + z²). Intervals describe sampling variation
@@ -67,7 +80,9 @@ and membership/activity summaries survive cleanup of short-lived receipts.
 
 `public_json` alone is publicly readable. `cohorts_json` stores marked and
 eligible arrays in the exact flattened order of the matching catalog.
-`all` is the primary measure. `recent` uses a rolling 30-day server receipt
+`regional` is the public cohort before precision filtering. Historical
+snapshots without this field used `all` with a fixed floor of 2,401.
+`all` keeps the original account population. `recent` uses a rolling 30-day server receipt
 window. `peers` requires at least three **other** marked points of the same
 category in the same subregion. This is an exploratory behavior filter.
 `diagnostics_json` separates empty, archives-only, other-only and mixed users

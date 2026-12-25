@@ -22,6 +22,7 @@ const source = {
   sourceCommit: "test",
   collectionGroups: [
     {
+      region: "north",
       subregion: "A",
       category: "collection",
       kind: "chest",
@@ -51,7 +52,8 @@ it("combines reordered manifests by ID, never admits retained-only successes and
   const unavailable = await read();
   expect(unavailable.status).toBe(503);
   expect(unavailable.headers.get("cache-control")).toContain("no-store");
-  // Bring both common points exactly to the visibility boundary.
+  // The old accounts mark only p1. They count as misses for p2, but
+  // neither p1 itself nor the retained-only p3 proves eligibility for p1.
   for (let i = 0; i < 2399; i++) {
     insertUser(sqlite, { uid: "seed" + i, uid_number: 200000 + i });
   }
@@ -65,17 +67,17 @@ it("combines reordered manifests by ID, never admits retained-only successes and
     asOf: now,
     catalogHash: expect.any(String),
     schemaVersion: 1,
-    minimumEligible: 2401,
-    points: [
-      ["p1", 2400, 2401],
-      ["p2", 1, 2401],
-    ],
+    minimumEligible: 61,
+    cohort: "region-family-v1",
+    maxHalfWidth: 0.03,
+    points: [["p2", 1, 2401]],
   });
   const saved = sqlite.prepare("SELECT cohorts_json FROM progress_collection_snapshots").get()!;
   expect(JSON.parse(String(saved.cohorts_json))).toEqual({
     all: { marked: [2400, 1, 1, 1, 1], eligible: [2401, 2401, 1, 1, 1] },
     recent: { marked: [1, 1, 1, 1, 1], eligible: [2, 2, 1, 1, 1] },
     peers: { marked: [0, 1, 1, 1, 1], eligible: [1, 1, 1, 1, 1] },
+    regional: { marked: [0, 1, 1, 1, 1], eligible: [1, 2401, 1, 1, 1] },
   });
   sqlite.exec("UPDATE users SET progress_marker='AA==' WHERE id='explorer'");
   await expect(publishCollection(db, now + DAY_MS, source)).rejects.toThrow("bitmap");

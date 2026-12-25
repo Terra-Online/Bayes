@@ -13,12 +13,15 @@ export type CollectionAccount = {
 export function readCollectionClock(db: D1Database) {
   return db
     .prepare(`SELECT revision, started_at,
-    (SELECT max(as_of) FROM progress_collection_snapshots) AS published_at
+    (SELECT max(as_of) FROM progress_collection_snapshots) AS published_at,
+    (SELECT json_extract(diagnostics_json, '$.publicCohort') FROM progress_collection_snapshots
+      ORDER BY as_of DESC LIMIT 1) AS public_cohort
     FROM progress_collection_clock WHERE id=1`)
     .first<{
       revision: number;
       started_at: number;
       published_at: number | null;
+      public_cohort: string | null;
     }>();
 }
 

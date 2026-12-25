@@ -147,7 +147,11 @@ export const collectionRatesResponseSchema = z.object({
   schemaVersion: z.literal(1),
   asOf: z.number().int().describe("Unix milliseconds at the start of this snapshot."),
   catalogHash: z.string(),
-  minimumEligible: z.number().int(),
+  minimumEligible: z.number().int().describe("Necessary floor, not a sufficient sample size."),
+  cohort: z.literal("region-family-v1"),
+  maxHalfWidth: z
+    .number()
+    .describe("Maximum unrounded 95% Wilson half-width in probability units."),
   points: z
     .array(z.tuple([z.string(), z.number().int(), z.number().int()]))
     .describe("Rows of [pointId, marked, eligible]."),

@@ -8,22 +8,40 @@ import {
 } from "@/services/progress/bitmap";
 
 export const DAY_MS = 86_400_000;
-export const MIN_ELIGIBLE = 2401;
+export const PUBLIC_COHORT = "region-family-v1";
+export const MAX_HALF_WIDTH = 0.03;
+const Z95 = 1.959963984540054;
+// The smallest possible Wilson half-width at fixed n occurs at 0 or n marks.
+// Keep the wire floor for existing clients. It never replaces the pointwise test.
+export const MIN_ELIGIBLE = Math.ceil(Z95 ** 2 * (0.5 / MAX_HALF_WIDTH - 1));
+const standardCrates = new Set(["crate_i", "crate_ii", "crate_iii"]);
+
+export function publishable(marked: number, eligible: number) {
+  if (eligible < MIN_ELIGIBLE) {
+    return false;
+  }
+  const variance = marked * (1 - marked / eligible);
+  return (Z95 * Math.sqrt(variance + Z95 ** 2 / 4)) / (eligible + Z95 ** 2) <= MAX_HALF_WIDTH;
+}
 export type CollectionGroup = {
+  region: string;
   subregion: string;
   category: string;
   kind: string;
   pointIds: string[];
 };
 export type Counts = { marked: number[]; eligible: number[] };
-export type Cohorts = { all: Counts; recent: Counts; peers: Counts };
+export type Cohorts = { all: Counts; recent: Counts; peers: Counts; regional: Counts };
 
 export function collectionIndex(groups: CollectionGroup[]) {
   const ids: string[] = [];
   const bandIndex = new Map<string, number>();
   const bands: number[] = [];
+  const familyIndex = new Map<string, number>();
+  const families: number[] = [];
   for (const group of groups) {
     if (
+      !group.region ||
       !group.subregion ||
       !group.kind ||
       !["collection", "archives", "exploration"].includes(group.category)
@@ -31,18 +49,24 @@ export function collectionIndex(groups: CollectionGroup[]) {
       throw new Error("Invalid collection catalog group");
     }
     const key = group.subregion + "/" + group.category;
+    const kind = standardCrates.has(group.kind) ? "standard_crates" : group.kind;
+    const family = group.region + "/" + group.category + "/" + kind;
+    if (!familyIndex.has(family)) {
+      familyIndex.set(family, familyIndex.size);
+    }
     if (!bandIndex.has(key)) {
       bandIndex.set(key, bandIndex.size);
     }
     for (const id of group.pointIds) {
       ids.push(id);
       bands.push(bandIndex.get(key)!);
+      families.push(familyIndex.get(family)!);
     }
   }
   if (!ids.length || ids.some((id) => !id) || new Set(ids).size !== ids.length) {
     throw new Error("Invalid collection catalog IDs");
   }
-  return { ids, bands, bandCount: bandIndex.size };
+  return { ids, bands, bandCount: bandIndex.size, families, familyCount: familyIndex.size };
 }
 
 export function projectCollection(ids: string[], source: string[]) {
@@ -73,13 +97,14 @@ export async function checkedBitmap(row: CollectionAccount, size: number) {
 }
 
 export function createCollectionAccumulator(groups: CollectionGroup[], asOf: number) {
-  const { ids, bands, bandCount } = collectionIndex(groups);
+  const { ids, bands, bandCount, families, familyCount } = collectionIndex(groups);
   const empty = () => Array<number>(ids.length).fill(0);
   const counts = (): Counts => ({ marked: empty(), eligible: empty() });
-  const cohorts: Cohorts = { all: counts(), recent: counts(), peers: counts() };
-  const { all, recent, peers } = cohorts;
+  const cohorts: Cohorts = { all: counts(), recent: counts(), peers: counts(), regional: counts() };
+  const { all, recent, peers, regional } = cohorts;
   const selected = new Uint8Array(ids.length);
   const totals = new Uint32Array(bandCount);
+  const familyTotals = new Uint32Array(familyCount);
   const segments = { empty: 0, archivesOnly: 0, otherOnly: 0, mixed: 0 };
   const archives = groups.flatMap((g) => g.pointIds.map(() => g.category === "archives"));
   let accounts = 0,
@@ -91,6 +116,7 @@ export function createCollectionAccumulator(groups: CollectionGroup[], asOf: num
       recentAccounts++;
     }
     totals.fill(0);
+    familyTotals.fill(0);
     let hasArchive = false,
       hasOther = false;
     for (let i = 0; i < ids.length; i++) {
@@ -108,6 +134,7 @@ export function createCollectionAccumulator(groups: CollectionGroup[], asOf: num
       }
       if (marked) {
         totals[bands[i]]++;
+        familyTotals[families[i]]++;
         if (archives[i]) {
           hasArchive = true;
         } else {
@@ -126,10 +153,17 @@ export function createCollectionAccumulator(groups: CollectionGroup[], asOf: num
     } else {
       segments.empty++;
     }
-    // Conditioning on three OTHER marks avoids admitting a user because
-    // they happened to mark the target itself. Internal diagnostic only.
+    // Subtract the target before testing either cohort. A lone mark is
+    // evidence for its siblings but never for its own denominator.
     for (let i = 0; i < ids.length; i++) {
-      if (projection[i] >= 0 && totals[bands[i]] - selected[i] >= 3) {
+      if (projection[i] < 0) {
+        continue;
+      }
+      if (familyTotals[families[i]] > selected[i]) {
+        regional.eligible[i]++;
+        regional.marked[i] += selected[i];
+      }
+      if (totals[bands[i]] - selected[i] >= 3) {
         peers.eligible[i]++;
         peers.marked[i] += selected[i];
       }
@@ -138,7 +172,7 @@ export function createCollectionAccumulator(groups: CollectionGroup[], asOf: num
   function finish() {
     const points: [string, number, number][] = [];
     for (let i = 0; i < ids.length; i++) {
-      for (const cohort of [all, recent, peers]) {
+      for (const cohort of [all, recent, peers, regional]) {
         if (
           cohort.marked[i] > cohort.eligible[i] ||
           cohort.eligible[i] > all.eligible[i] ||
@@ -147,8 +181,8 @@ export function createCollectionAccumulator(groups: CollectionGroup[], asOf: num
           throw new Error("Inconsistent collection denominator");
         }
       }
-      if (all.eligible[i] >= MIN_ELIGIBLE) {
-        points.push([ids[i], all.marked[i], all.eligible[i]]);
+      if (publishable(regional.marked[i], regional.eligible[i])) {
+        points.push([ids[i], regional.marked[i], regional.eligible[i]]);
       }
     }
     return { accounts, recentAccounts, segments, cohorts, points };

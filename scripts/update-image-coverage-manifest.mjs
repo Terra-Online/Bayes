@@ -107,18 +107,34 @@ const sourceCommit = execFileSync("git", ["-C", atlosRoot, "rev-parse", "HEAD"],
 // resolveUGCUploadTarget across every region, including event maps.
 const collectionGroups = new Map();
 const collectionIds = new Set();
+const regionBySubregion = new Map();
+for (const region of Object.keys(mapRegions)) {
+  for (const subregion of readSubregions(region)) {
+    if (regionBySubregion.has(subregion)) {
+      throw new Error(`Multiple regions for ${subregion}`);
+    }
+    regionBySubregion.set(subregion, region);
+  }
+}
 for (const { id, type, subregId } of markers) {
   const category = markerTypes[type]?.category?.sub;
   if (!uploadableCategories.has(category)) {
     continue;
   }
-  if (!id || !subregId || collectionIds.has(id)) {
+  const region = regionBySubregion.get(subregId);
+  if (!id || !region || collectionIds.has(id)) {
     throw new Error(`Invalid collection point: ${id}`);
   }
   collectionIds.add(id);
   const kind = category === "archives" ? "archives" : type;
   const key = [subregId, category, kind].join("/");
-  const group = collectionGroups.get(key) ?? { subregion: subregId, category, kind, pointIds: [] };
+  const group = collectionGroups.get(key) ?? {
+    region,
+    subregion: subregId,
+    category,
+    kind,
+    pointIds: [],
+  };
   group.pointIds.push(id);
   collectionGroups.set(key, group);
 }

@@ -180,7 +180,7 @@ export function createRoutes() {
         errors: [429, 503],
         response: docs.collectionRatesResponseSchema,
         description:
-          "One vote per synced account with this point in its saved index. Only uploadable points meeting the sample threshold are included.",
+          "One vote per synced account whose saved map includes this point and has another mark of the same family in the same region. Only uploadable points with 95% Wilson half-width at most three percentage points are included.",
       }),
       rateLimit("public"),
       () => fetchCollectionRatesFromWorkersCache(),

@@ -15,7 +15,9 @@ import {
   checkedBitmap,
   createCollectionAccumulator,
   DAY_MS,
+  MAX_HALF_WIDTH,
   MIN_ELIGIBLE,
+  PUBLIC_COHORT,
   projectCollection,
   type CollectionGroup,
   type Cohorts,
@@ -65,7 +67,11 @@ export async function publishCollection(
   if (!clock) {
     throw new Error("Missing collection clock");
   }
-  if (clock.published_at !== null && asOf - clock.published_at < REFRESH_MS) {
+  if (
+    clock.public_cohort === PUBLIC_COHORT &&
+    clock.published_at !== null &&
+    asOf - clock.published_at < REFRESH_MS
+  ) {
     return "fresh";
   }
   const groups = source.collectionGroups;
@@ -122,11 +128,14 @@ export async function publishCollection(
       asOf,
       catalogHash,
       minimumEligible: MIN_ELIGIBLE,
+      cohort: PUBLIC_COHORT,
+      maxHalfWidth: MAX_HALF_WIDTH,
       points,
     }),
     cohortsJson: JSON.stringify(cohorts),
     diagnosticsJson: JSON.stringify({
       schemaVersion: 1,
+      publicCohort: PUBLIC_COHORT,
       segments,
       manifests: projections.size,
       totalPoints: accumulator.ids.length,
