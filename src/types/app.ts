@@ -16,6 +16,7 @@ export interface Bindings {
   HEATMAP_PUBLISH_ENABLED?: string;
   HEATMAP_MIN_CONTRIBUTORS?: string;
   HEATMAP_SEAL_GRACE_MINUTES?: string;
+  COMMENT_ATTACHMENTS_ENABLED?: string;
   UGC_BUCKET: R2Bucket;
   TICKETS?: R2Bucket;
   OEM_KV?: KVNamespace;

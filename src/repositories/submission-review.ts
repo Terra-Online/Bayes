@@ -1,29 +1,43 @@
-export async function listAllImageFilePaths(db: D1Database): Promise<string[]> {
-  const filePaths: string[] = [];
-  let cursor = "";
+import { readAttachments } from "@/services/ugc/contract/commentAttachment";
 
+export async function listAllImageFilePaths(db: D1Database): Promise<string[]> {
+  const paths = new Set<string>();
+  let cursor = "";
+  // Page by indexed keys. A UNION over json_each would rescan the full archive per page.
   for (;;) {
-    const result = await db
+    const { results } = await db
       .prepare(
-        `SELECT DISTINCT file_path
-         FROM ugc_snapshots
-         WHERE kind = 'image'
-           AND file_path IS NOT NULL
-           AND file_path > ?1
-         ORDER BY file_path ASC
-         LIMIT 1000`,
+        `SELECT DISTINCT file_path FROM ugc_snapshots WHERE kind='image' AND file_path>?1 ORDER BY file_path LIMIT 1000`,
       )
       .bind(cursor)
       .all<{ file_path: string }>();
-    const batch = (result.results ?? []).map((row) => row.file_path).filter(Boolean);
-    filePaths.push(...batch);
-    if (batch.length < 1000) {
+    for (const { file_path } of results) {
+      paths.add(file_path);
+    }
+    if (results.length < 1000) {
       break;
     }
-    cursor = batch[batch.length - 1];
+    cursor = results[results.length - 1].file_path;
   }
-
-  return filePaths;
+  cursor = "";
+  for (;;) {
+    const { results } = await db
+      .prepare(
+        `SELECT id,attachments FROM ugc_snapshots WHERE attachments IS NOT NULL AND id>?1 ORDER BY id LIMIT 500`,
+      )
+      .bind(cursor)
+      .all<{ id: string; attachments: string }>();
+    for (const row of results) {
+      for (const file of readAttachments(row.attachments)) {
+        paths.add(file.filePath);
+      }
+    }
+    if (results.length < 500) {
+      break;
+    }
+    cursor = results[results.length - 1].id;
+  }
+  return [...paths];
 }
 
 /** Explicit administrative archive: keep every row/object and review fact; record

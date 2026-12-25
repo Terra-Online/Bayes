@@ -1,8 +1,6 @@
 import { z } from "zod";
 
-export const MAX_ATTACHMENTS = 10;
-// Leave room for the boundary, filenames and starter message in Discord's 25 MiB request.
-export const MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024;
+export { MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES } from "@/services/ugc/contract/attachmentLimits";
 
 export const ticketSchema = z.string().regex(/^OEMFB-A[0-9]{3,}$/);
 const issueTicket = z.string().regex(/^OEMIS-B[0-9]{3,}$/);

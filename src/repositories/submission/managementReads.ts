@@ -1,3 +1,5 @@
+import type { CommentAttachment } from "@/services/ugc/contract/commentAttachment";
+
 import type { SnapshotReviewStatus } from "./types";
 import type { SubmissionKind, SubmissionStatus, SubmissionSubmitter } from "./types";
 
@@ -7,6 +9,7 @@ export interface ManagementSnapshot {
   reviewVersion: number;
   content: string | null;
   filePath: string | null;
+  attachments: CommentAttachment[];
   mimeType: string | null;
   sizeBytes: number | null;
   reviewStatus: SnapshotReviewStatus;
@@ -84,6 +87,9 @@ const snapshot = (
   alias: string,
 ) => `json_object('snapshotId',${alias}.id,'revision',${alias}.revision,
   'content',${alias}.content,'filePath',${alias}.file_path,'mimeType',${alias}.mime_type,
+  'attachments',json((SELECT json_group_array(json_object('id',a.value->>'id',
+    'spoiler',json(a.value->'spoiler'),'sourceSizeBytes',a.value->>'sourceSizeBytes'))
+    FROM json_each(${alias}.attachments) a)),
   'sizeBytes',${alias}.size_bytes,'reviewStatus',${alias}.review_status,'reviewVersion',${alias}.review_version,'createdAt',${alias}.created_at)`;
 // Keep eligibility, order, and counts independent of the expensive detail projection.
 const candidates = `candidates AS (SELECT

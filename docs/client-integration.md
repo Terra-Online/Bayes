@@ -182,12 +182,43 @@ nodes carry structure only; show no body, author, reaction, translation, edit, o
 reply controls for them. Keep connectors when rendering public descendants.
 Honor context truncation when offering navigation to the rest of a discussion.
 
+When creating or editing a comment or reply, send a UUID as `clientRequestId` in JSON or
+as a multipart field with screenshots. Send at most ten repeated `file` fields,
+15 MiB each and 24 MiB combined including retained files. The `attachments`
+field is an ordered JSON array of `{fileIndex, spoiler}` for new files (zero-based)
+and `{id, spoiler}` for files from the approved baseline. Omit it on text-only
+edits to preserve all files, or send an empty array to remove them.
+Read files from `/uploads/v1/comments/{id}/snapshots/{snapshotId}/attachments/{attachmentId}`.
+Only the uploader can change this list. Spoiler flags control presentation.
+ Keep the UUID while retrying the same
+draft. Generate a fresh UUID when the user changes the draft or starts another
+comment. Bayes scopes the UUID to the uploader and returns the original
+acceptance receipt on replay, including after review. Load the comment context
+for its current state. Older clients can omit the field and should reconcile
+the author's submissions after an uncertain response before posting again.
+
+For screenshot uploads and replacements, include the signed-in user's public
+UID in the multipart field `expectedPublicUid`. If the cookie has changed to
+another account, Bayes returns `409 COMMENT_ACCOUNT_CHANGED` before storing
+the attachment. Clear the previous account's draft and refresh the session.
+
 Do not apply one automatic retry rule to all writes. Progress mutations have
 explicit retry identity, while repeated comment votes can toggle the result.
 After an uncertain outcome, reconcile the relevant state before repeating a
 write whose operation does not promise safe replay.
 
 ## UGC administration
+
+Review every entry in the snapshot's `attachments` list before approval.
+Reviewers and administrators can open each pending image at
+`GET /moderation/v1/pending/{id}/snapshots/{snapshotId}/attachments/{attachmentId}`.
+The administrator-only historical file route accepts `?attachmentId=...`.
+
+Apply migration 0050 before deploying. Keep `COMMENT_ATTACHMENTS_ENABLED` off
+until anonymous reads of both `comment/` and `_test/comment/` are blocked on every bucket domain and existing cached copies purged.
+Verify with a known test object via both direct and authenticated reads.
+Then set the binding to `true` and enable the client. Roll back by disabling
+uploads, leaving the additive columns intact for retained versions.
 
 Administrator reads expose the current frontier, public snapshot, deletion facts,
 `lifecycleVersion` and each snapshot's `reviewVersion`. Capture these values with

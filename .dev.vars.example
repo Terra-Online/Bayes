@@ -58,6 +58,8 @@ EMAIL_TEMPLATE_DEFAULT_LOCALE="en"
 
 LOCK_PROGRESS_ENDPOINTS="true"
 LOCK_MODERATION_ENDPOINTS="true"
+# Enable only after blocking direct R2 access to comment/ and _test/comment/.
+COMMENT_ATTACHMENTS_ENABLED="false"
 LOCK_UPLOAD_ENDPOINTS="true"
 LOCK_SCHEDULED_JOBS="true"
 

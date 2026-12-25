@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import type { z } from "zod";
 
+import { getUgcReadConfig } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
 import { rateLimit } from "@/middleware/rate-limit";
 import { operation, sessionSecurity } from "@/routes/openapi/operation";
@@ -13,7 +14,9 @@ import { editComment } from "@/services/ugc/owner/edits";
 import { submitComment } from "@/services/ugc/submission/create";
 import type { AppEnv } from "@/types/app";
 
+import { commentWriteBody, limitCommentUpload, readCommentWriteBody } from "./commentWriteBody";
 import { requireActiveUser, requireUploadsEnabled } from "./middleware";
+import { resolveUploadPrefix } from "./scope";
 
 export function createRoutes() {
   return new Hono<AppEnv<{ requestId: string }>>()
@@ -22,7 +25,7 @@ export function createRoutes() {
       operation("submitComment", "Comments", "Submit a comment for moderation", {
         errors: [404, 409, 429, 503],
         security: sessionSecurity,
-        body: docs.commentSubmissionSchema,
+        requestBody: commentWriteBody(false),
         response: docs.commentCreatedSchema,
         description:
           "Active user and unlocked uploads required. Acceptance does not imply publication.",
@@ -30,10 +33,12 @@ export function createRoutes() {
       requireActiveUser,
       requireUploadsEnabled,
       rateLimit("upload"),
+      limitCommentUpload,
       async (c) => {
         const user = c.get("authUser");
 
-        const parsed = commentSubmissionSchema.safeParse(await c.req.json().catch(() => null));
+        const body = await readCommentWriteBody(c.req, false, user.publicUid);
+        const parsed = commentSubmissionSchema.safeParse(body.payload);
         if (!parsed.success) {
           throw new ApiError(
             422,
@@ -43,7 +48,14 @@ export function createRoutes() {
           );
         }
 
-        const result = await submitComment(c.env, { actor: user, ...parsed.data });
+        const result = await submitComment(c.env, {
+          actor: user,
+          ...parsed.data,
+          files: body.files,
+          uploadPrefix: resolveUploadPrefix(c.req.raw, getUgcReadConfig(c.env).ugcUploadPathPrefix),
+          signal: c.req.raw.signal,
+          requestId: c.get("requestId"),
+        });
         return c.json({ ok: true, ...result } satisfies z.output<typeof docs.commentCreatedSchema>);
       },
     )
@@ -140,18 +152,20 @@ export function createRoutes() {
       operation("editComment", "Comments", "Edit a comment", {
         errors: [404, 409, 429, 503],
         security: sessionSecurity,
-        body: docs.commentEditSchema,
+        requestBody: commentWriteBody(true),
         response: docs.commentEditedSchema,
         description:
-          "Requires ownership or administrator permission and the current approved parentSnapshotId. Existing reports are retained. COMMENT_EDIT_CONFLICT (409) means the comment changed or is no longer editable; refresh and reconcile before resubmitting.",
+          "Requires the current approved parentSnapshotId. Only the uploader can change a screenshot or its spoiler flag. Administrators may edit the text. Existing reports are retained. COMMENT_EDIT_CONFLICT (409) means the comment changed or is no longer editable; refresh and reconcile before resubmitting.",
       }),
       requireActiveUser,
       requireUploadsEnabled,
       rateLimit("upload"),
+      limitCommentUpload,
       async (c) => {
         const user = c.get("authUser");
         const submissionId = c.req.param("id");
-        const parsed = commentEditSchema.safeParse(await c.req.json().catch(() => null));
+        const body = await readCommentWriteBody(c.req, true, user.publicUid);
+        const parsed = commentEditSchema.safeParse(body.payload);
         if (!parsed.success) {
           throw new ApiError(
             422,
@@ -163,7 +177,18 @@ export function createRoutes() {
 
         const result = await editComment(
           { bindings: c.env, defer: (task) => c.executionCtx.waitUntil(task) },
-          { actor: user, submissionId, ...parsed.data },
+          {
+            actor: user,
+            submissionId,
+            ...parsed.data,
+            files: body.files,
+            signal: c.req.raw.signal,
+            requestId: c.get("requestId"),
+            uploadPrefix: resolveUploadPrefix(
+              c.req.raw,
+              getUgcReadConfig(c.env).ugcUploadPathPrefix,
+            ),
+          },
         );
         return c.json({ ok: true, ...result } satisfies z.output<typeof docs.commentEditedSchema>);
       },

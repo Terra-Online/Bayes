@@ -1,4 +1,5 @@
 import { formatPublicUid } from "@/repositories/users";
+import { readAttachments, type StoredAttachment } from "@/services/ugc/contract/commentAttachment";
 import type { UgcEventReference } from "@/services/ugc/contract/events";
 
 import type { SnapshotReviewStatus } from "./types";
@@ -26,6 +27,7 @@ export type ReviewTarget = Pick<
 > & {
   reviewStatus: SnapshotReviewStatus;
   hasEarlierApproval: boolean;
+  attachments?: StoredAttachment[];
   creationSource: "user" | "admin";
   reviewVersion: number;
 };
@@ -61,7 +63,8 @@ export async function getReviewTarget(
     s.id, s.kind, s.poi_id AS markerId, s.poi_hash AS poiHash, s.poi_type AS poiType,
     s.user_id AS userId, s.parent_id AS parentId, s.comment_depth AS commentDepth,
     s.created_at AS createdAt, s.updated_at AS updatedAt,
-    f.id AS snapshotId, f.content, f.file_path AS filePath, f.mime_type AS mimeType,
+    f.id AS snapshotId, f.content, f.mime_type AS mimeType,
+    CASE WHEN s.kind='image' THEN f.file_path END AS filePath,f.attachments AS manifest,
     f.size_bytes AS sizeBytes, f.review_status AS reviewStatus,
     f.creation_source AS creationSource,f.review_version AS reviewVersion,
     EXISTS (SELECT 1 FROM ugc_snapshots earlier WHERE earlier.submission_id=s.id
@@ -76,6 +79,7 @@ export async function getReviewTarget(
     .bind(submissionId, snapshotId ?? null)
     .first<
       Omit<ReviewTarget, "submitter"> & {
+        manifest: string | null;
         uid: string | null;
         uidNumber: number | null;
         uidSuffix: string | null;
@@ -88,9 +92,10 @@ export async function getReviewTarget(
   if (!row) {
     return null;
   }
-  const { uid, uidNumber, uidSuffix, role, karma, nickname, avatar, ...target } = row;
+  const { uid, uidNumber, uidSuffix, role, karma, nickname, avatar, manifest, ...target } = row;
   return {
     ...target,
+    ...(manifest ? { attachments: readAttachments(manifest) } : {}),
     hasEarlierApproval: Boolean(target.hasEarlierApproval),
     submitter: uid
       ? {
