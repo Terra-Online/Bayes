@@ -5,6 +5,31 @@ import type { UgcLikeReport } from "@/repositories/report/ugc-like-report";
 import type { UserRegistrationReport } from "@/repositories/report/user-registration-report";
 
 const dailyCount = z.object({ date: z.string(), count: z.number() });
+const usageRow = z.object({
+  service: z.string(),
+  origin: z.string(),
+  outcome: z.string(),
+  count: z.number(),
+  firstAt: z.number(),
+  lastAt: z.number(),
+});
+export const serviceUsageReportSchema = z.object({
+  generatedAt: z.string(),
+  sync: z.array(
+    z.object({
+      service: z.string(),
+      capturedAt: z.number(),
+      versionCount: z.number(),
+      accountCount: z.number(),
+      changed: z.number(),
+      unchanged: z.number(),
+      acceptedSinceCutover: z.number(),
+      knownAccepted: z.number(),
+    }),
+  ),
+  totals: z.array(usageRow),
+  daily: z.array(usageRow.extend({ day: z.string() })),
+});
 const languageCount = z.object({ language: z.string(), count: z.number() });
 export const registrationReportSchema = z.object({
   generatedAt: z.string(),

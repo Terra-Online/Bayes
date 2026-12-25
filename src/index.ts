@@ -17,6 +17,7 @@ import {
   cleanupProgressConsistencyRecords,
   getProgressStatsOutboxHealth,
 } from "./services/progress/repository";
+import { observeServiceResponse } from "./services/serviceUsage";
 import type { Bindings } from "./types/app";
 export { PublicReadCache } from "./publicRead/origin/entrypoint";
 export { oem_imgTrans } from "./services/ugc/submission/imageTranscoderContainer";
@@ -133,7 +134,12 @@ export default {
     const handle = () =>
       runWithAuthRequest(async () => {
         const liveResponse = await handleNotificationLiveUpgrade(request, env);
-        return liveResponse ?? app.fetch(request, env, ctx);
+        if (liveResponse) {
+          return liveResponse;
+        }
+        const response = await app.fetch(request, env, ctx);
+        observeServiceResponse(env.DB, ctx, request.method, path, response);
+        return response;
       });
     if (
       path === "/locator/heatmap" ||

@@ -87,6 +87,7 @@ const position = {
 };
 
 describe("locator reconnection lifecycle", () => {
+  let usageDatabase: ReturnType<typeof createTestDatabase>;
   let server: TestSocket;
   let context: Context<AppEnv<{ requestId: string }>>;
   let waits: Promise<unknown>[];
@@ -95,6 +96,7 @@ describe("locator reconnection lifecycle", () => {
   const callbacks: EndfieldPositionSocketHandlers[] = [];
 
   beforeEach(() => {
+    usageDatabase = createTestDatabase();
     vi.useFakeTimers();
     vi.setSystemTime(0);
     vi.spyOn(Math, "random").mockReturnValue(1);
@@ -151,12 +153,13 @@ describe("locator reconnection lifecycle", () => {
         header: (key: string) => (key === "upgrade" ? "websocket" : undefined),
         query: (key: string) => (key === "ticket" ? ticket : undefined),
       },
-      env: {},
+      env: { DB: usageDatabase.db },
       get: () => "request-1",
       executionCtx: { waitUntil: (promise: Promise<unknown>) => waits.push(promise) },
     } as unknown as Context<AppEnv<{ requestId: string }>>;
   });
   afterEach(() => {
+    usageDatabase.close();
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -253,6 +256,9 @@ describe("locator reconnection lifecycle", () => {
       ]);
       expect(heatmapDb.sqlite.prepare("SELECT COUNT(*) AS n FROM hm_seen").get()).toEqual({ n: 2 });
       server.dispatchEvent(new Event("close"));
+      expect(
+        primary.sqlite.prepare("SELECT service,outcome,count FROM service_usage_daily").all(),
+      ).toEqual([{ service: "position_stream", outcome: "first_position", count: 1 }]);
     } finally {
       heatmapDb.close();
       primary.close();

@@ -4,6 +4,7 @@ import {
 } from "@/services/official/locator/stream";
 import type { LocatorSocketTicketClaims } from "@/services/official/locator/ticket";
 import type { LocatorIdentity } from "@/services/official/locator/types";
+import { observePositionStream } from "@/services/serviceUsage";
 import type { Bindings } from "@/types/app";
 
 import { serializeLocatorError } from "./helpers";
@@ -34,6 +35,8 @@ export function bridgePositionStream(
     schedule(task: Promise<unknown>): void;
   },
 ): void {
+  let counted = false;
+  let connected = false;
   const stream = createPositionStream(
     {
       resolveIdentity: options.resolveIdentity,
@@ -59,8 +62,19 @@ export function bridgePositionStream(
           };
         }
         server.send(JSON.stringify(payload));
+        if (event.type === "status" && event.status === "connected") {
+          connected = true;
+        }
+        if (!counted && event.type === "position") {
+          counted = true;
+          options.schedule(observePositionStream(env.DB, "first_position"));
+        }
       },
       onClose(code, reason) {
+        if (connected && !counted) {
+          counted = true;
+          options.schedule(observePositionStream(env.DB, "closed_without_position"));
+        }
         server.removeEventListener("close", onClientClose);
         server.removeEventListener("error", onClientError);
         server.removeEventListener("message", onClientMessage);

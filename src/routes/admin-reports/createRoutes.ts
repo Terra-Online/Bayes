@@ -3,6 +3,7 @@ import type { z } from "zod";
 
 import { requireAuth, requireRole } from "@/middleware/auth";
 import { rateLimit } from "@/middleware/rate-limit";
+import { getServiceUsage } from "@/repositories/report/service-usage";
 import { getTranslationReport } from "@/repositories/report/translation-report";
 import { getUgcLikeReport } from "@/repositories/report/ugc-like-report";
 import { getUserRegistrationReport } from "@/repositories/report/user-registration-report";
@@ -12,6 +13,32 @@ import type { AppEnv } from "@/types/app";
 
 export function createRoutes() {
   return new Hono<AppEnv>()
+    .get(
+      "/service-usage",
+      operation(
+        "getServiceUsageReport",
+        "Administrative reports",
+        "Read daily and cumulative backend service counts",
+        {
+          errors: [429, 503],
+          security: sessionSecurity,
+          response: docs.serviceUsageReportSchema,
+          description:
+            "Accepted syncs since cutover are receipt counts. Earlier versions are a partial baseline. HTTP observations and stream starts must not be added to receipts.",
+        },
+      ),
+      requireAuth,
+      requireRole(["a"]),
+      rateLimit("auth"),
+      async (c) => {
+        c.header("cache-control", "private, no-store");
+        return c.json(
+          (await getServiceUsage(c.env.DB)) satisfies z.output<
+            typeof docs.serviceUsageReportSchema
+          >,
+        );
+      },
+    )
     .get(
       "/registrations",
       operation("getRegistrationReport", "Administrative reports", "Read registration statistics", {

@@ -42,6 +42,25 @@ function request(report: string, uid = "admin") {
 }
 
 describe("administrator reports HTTP", () => {
+  it("does not add the retained changed receipts to the version baseline twice", async () => {
+    database.sqlite.exec(`
+      UPDATE service_usage_baseline SET version_count=20 WHERE service='map_sync';
+      INSERT INTO service_usage_daily VALUES
+      (date('now'),'map_sync','retained','changed',9,1,2),
+      (date('now'),'map_sync','retained','unchanged',3,2,3),
+      (date('now'),'map_sync','commit','changed',7,3,4),
+      (date('now'),'map_sync','commit','unchanged',2,5,6),
+      (date('now'),'map_sync','request','replayed',4,6,7);`);
+    const response = await request("service-usage");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(await response.json()).toMatchObject({
+      sync: [
+        { service: "archive_sync", knownAccepted: 0 },
+        { service: "map_sync", acceptedSinceCutover: 9, knownAccepted: 32 },
+      ],
+    });
+  });
   it("returns zero translation totals and empty breakdowns before any translations exist", async () => {
     const response = await request("translations");
     expect(response.status).toBe(200);
@@ -82,7 +101,7 @@ describe("administrator reports HTTP", () => {
     for (const role of ["n", "p", "s", "r"] as const) {
       seedMember(`role-${role}`, role);
     }
-    for (const report of ["registrations", "translations", "ugc-likes"]) {
+    for (const report of ["registrations", "translations", "ugc-likes", "service-usage"]) {
       const anonymous = await request(report, "");
       expect(anonymous.status).toBe(401);
       expect(await anonymous.json()).toMatchObject({ code: "SESSION_REQUIRED" });

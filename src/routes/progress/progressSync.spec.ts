@@ -354,6 +354,38 @@ describe("persisted progress HTTP sync", () => {
   );
 
   it.each(["map", "archive"] as const)(
+    "counts accepted %s changes and no-ops once even after replay and cleanup",
+    async (kind) => {
+      const hash = await fixture.registerManifest(kind);
+      const patch = kind === "map" ? { setPointIds: ["p1"] } : { setArchiveIds: ["p1"] };
+      const first = await fixture.expectAcceptedSync(
+        await fixture.syncProgress(hash, "first", patch, kind),
+      );
+      await fixture.drainStatsDeliveries();
+      const noop = { baseRevision: first.progress.revision };
+      for (let i = 0; i < 2; i++) {
+        await fixture.expectAcceptedSync(await fixture.syncProgress(hash, "noop", noop, kind));
+      }
+      expect((await fixture.syncProgress(hash, "old", patch, kind)).status).toBe(409);
+      await fixture.drainStatsDeliveries();
+      const { sqlite } = fixture.database;
+      sqlite.exec(
+        "DELETE FROM progress_sync_mutations; DELETE FROM archive_progress_sync_mutations; DELETE FROM users WHERE id='explorer'",
+      );
+      expect(
+        sqlite
+          .prepare(
+            "SELECT service,outcome,sum(count) AS n FROM service_usage_daily GROUP BY service,outcome ORDER BY outcome",
+          )
+          .all(),
+      ).toEqual([
+        { service: kind + "_sync", outcome: "changed", n: 1 },
+        { service: kind + "_sync", outcome: "unchanged", n: 1 },
+      ]);
+    },
+  );
+
+  it.each(["map", "archive"] as const)(
     "isolates %s progress and mutation IDs by authenticated owner despite a forged identity",
     async (kind) => {
       const hash = await fixture.registerManifest(kind);
