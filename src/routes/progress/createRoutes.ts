@@ -4,7 +4,10 @@ import { createMiddleware } from "hono/factory";
 import { ApiError } from "@/lib/errors";
 import { requireAuth } from "@/middleware/auth";
 import { rateLimit } from "@/middleware/rate-limit";
-import { fetchProgressStatsFromWorkersCache } from "@/publicRead/client/client";
+import {
+  fetchProgressStatsFromWorkersCache,
+  fetchCollectionRatesFromWorkersCache,
+} from "@/publicRead/client/client";
 import {
   apiErrorSchema,
   jsonResponse as documentedJsonResponse,
@@ -170,6 +173,17 @@ export function createRoutes() {
           manifest: { markerIndexHash: manifest.markerIndexHash },
         });
       },
+    )
+    .get(
+      "/collection-rates",
+      operation("getCollectionRates", "Progress", "Read cross-version map marking rates", {
+        errors: [429, 503],
+        response: docs.collectionRatesResponseSchema,
+        description:
+          "One vote per synced account with this point in its saved index. Only uploadable points meeting the sample threshold are included.",
+      }),
+      rateLimit("public"),
+      () => fetchCollectionRatesFromWorkersCache(),
     )
     .get(
       "/stats",

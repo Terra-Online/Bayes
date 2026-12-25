@@ -143,6 +143,15 @@ export const archiveManifestResponseSchema = z.object({
   ok: z.literal(true),
   manifest: z.object({ archiveIndexHash: z.string() }),
 });
+export const collectionRatesResponseSchema = z.object({
+  schemaVersion: z.literal(1),
+  asOf: z.number().int().describe("Unix milliseconds at the start of this snapshot."),
+  catalogHash: z.string(),
+  minimumEligible: z.number().int(),
+  points: z
+    .array(z.tuple([z.string(), z.number().int(), z.number().int()]))
+    .describe("Rows of [pointId, marked, eligible]."),
+});
 export const progressStatsResponseSchema = z.object({
   markerIndexHash: z.string(),
   pointCount: z.number(),

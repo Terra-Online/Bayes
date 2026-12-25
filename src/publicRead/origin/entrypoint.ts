@@ -17,6 +17,7 @@ import {
   PUBLIC_READ_COMMENTS_PATH,
   PUBLIC_READ_IMAGES_PATH,
   PUBLIC_READ_PROGRESS_STATS_PATH,
+  PUBLIC_READ_COLLECTION_PATH,
   parsePublicReadInteger,
 } from "@/publicRead/contract/requests";
 import { isSha256Hex } from "@/services/progress/manifest";
@@ -32,7 +33,7 @@ import {
   PUBLIC_MARKER_IMAGE_EMPTY_TTL_SECONDS,
   PUBLIC_MARKER_IMAGE_POSITIVE_TTL_SECONDS,
 } from "./markerImages";
-import { buildPublicProgressStatsResponse } from "./progressStats";
+import { buildPublicProgressStatsResponse, buildPublicCollectionResponse } from "./progressStats";
 
 function noStoreError(status: number, message: string): Response {
   return new Response(JSON.stringify({ code: "INVALID_PUBLIC_CACHE_REQUEST", message }), {
@@ -70,6 +71,9 @@ export class PublicReadCache extends WorkerEntrypoint<Bindings> {
       }
       if (url.pathname === PUBLIC_READ_PROGRESS_STATS_PATH) {
         return await this.fetchProgressStats(url);
+      }
+      if (url.pathname === PUBLIC_READ_COLLECTION_PATH) {
+        return await buildPublicCollectionResponse(this.env.DB);
       }
     } catch (error) {
       const apiError = toApiError(error);

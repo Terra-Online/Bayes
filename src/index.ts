@@ -11,6 +11,7 @@ import { ensureAutoModerationBackfill } from "./queues/client/autoModeration";
 import { handleQueue } from "./queues/runtime/entrypoint";
 import { runWithAuthRequest } from "./services/auth/betterAuth";
 import { evaluateKarmaIfDue } from "./services/karma/evaluation";
+import { publishCollection } from "./services/progress/collection/publish";
 import { drainProgressStatsOutbox } from "./services/progress/outbox";
 import {
   cleanupProgressConsistencyRecords,
@@ -44,6 +45,17 @@ function runScheduledJobs(env: Bindings, ctx: ExecutionContext, scheduledTime: n
   }
 
   const config = getRuntimeConfig(env);
+  if (Number.isFinite(scheduledTime) && !isFeatureLocked(env.LOCK_PROGRESS_ENDPOINTS)) {
+    ctx.waitUntil(
+      publishCollection(env.DB, Date.now()).catch((error: unknown) => {
+        console.error(
+          "[progress][collection] refresh failed",
+          error instanceof Error ? error.message : "unknown",
+        );
+        throw error;
+      }),
+    );
+  }
   if (env.OEM_FEEDBACK) {
     ctx.waitUntil(maintainTickets(env));
   }

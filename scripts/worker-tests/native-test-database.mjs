@@ -29,6 +29,7 @@ export async function migrateNativeDatabase(database, files) {
         "0041_ugc_event_facts.sql",
         "0042_notification_inbox.sql",
         "0043_endfield_multi_binding.sql",
+        "0048_progress_collection.sql",
       ].includes(file)
     ) {
       await database.batch(unstable_splitSqlQuery(source).map((sql) => database.prepare(sql)));

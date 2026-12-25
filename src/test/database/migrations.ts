@@ -23,6 +23,7 @@ export function applyMigrations(sqlite: DatabaseSync, files: string[] = migratio
         "0041_ugc_event_facts.sql",
         "0042_notification_inbox.sql",
         "0043_endfield_multi_binding.sql",
+        "0048_progress_collection.sql",
       ].includes(file)
     ) {
       sqlite.exec("BEGIN");

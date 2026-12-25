@@ -4,6 +4,7 @@ export const PUBLIC_READ_CACHE_ORIGIN = "https://public-read-cache.internal";
 export const PUBLIC_READ_IMAGES_PATH = "/images";
 export const PUBLIC_READ_COMMENTS_PATH = "/comments";
 export const PUBLIC_READ_PROGRESS_STATS_PATH = "/progress-stats";
+export const PUBLIC_READ_COLLECTION_PATH = "/collection-rates";
 
 export function normalizePublicReadMarkerIds(markerIds: string[]): string[] {
   return [...new Set(markerIds.map((markerId) => markerId.trim()).filter(Boolean))].sort();

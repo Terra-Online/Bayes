@@ -1,5 +1,23 @@
 import { getJsonFromKv, MIN_KV_EXPIRATION_TTL_SECONDS, putJsonToKv } from "@/lib/kvJson";
+import { readPublicCollection } from "@/repositories/progressCollection";
 import type { Bindings } from "@/types/app";
+
+export async function buildPublicCollectionResponse(db: D1Database) {
+  const row = await readPublicCollection(db);
+  if (!row || Date.now() - row.as_of > 2 * 60 * 60_000) {
+    return Response.json(
+      { code: "COLLECTION_UNAVAILABLE", message: "No recent collection snapshot." },
+      { status: 503, headers: { "cache-control": "private, no-store", "retry-after": "60" } },
+    );
+  }
+  return new Response(row.public_json, {
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "public, max-age=60",
+      "cloudflare-cdn-cache-control": "public, max-age=60",
+    },
+  });
+}
 
 export const PROGRESS_STATS_HTTP_MAX_AGE_SECONDS = 10;
 export const PROGRESS_STATS_KV_TTL_SECONDS = MIN_KV_EXPIRATION_TTL_SECONDS;

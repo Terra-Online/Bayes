@@ -103,11 +103,38 @@ const manifestRegions = Object.fromEntries(
 const sourceCommit = execFileSync("git", ["-C", atlosRoot, "rev-parse", "HEAD"], {
   encoding: "utf8",
 }).trim();
+// The moderation report is scoped to VL/WL. Collection statistics follow
+// resolveUGCUploadTarget across every region, including event maps.
+const collectionGroups = new Map();
+const collectionIds = new Set();
+for (const { id, type, subregId } of markers) {
+  const category = markerTypes[type]?.category?.sub;
+  if (!uploadableCategories.has(category)) {
+    continue;
+  }
+  if (!id || !subregId || collectionIds.has(id)) {
+    throw new Error(`Invalid collection point: ${id}`);
+  }
+  collectionIds.add(id);
+  const kind = category === "archives" ? "archives" : type;
+  const key = [subregId, category, kind].join("/");
+  const group = collectionGroups.get(key) ?? { subregion: subregId, category, kind, pointIds: [] };
+  group.pointIds.push(id);
+  collectionGroups.set(key, group);
+}
+if (collectionIds.size === 0) {
+  throw new Error("Empty collection catalog");
+}
 const manifest = {
   schemaVersion: 1,
   generatedAt: new Date().toISOString(),
   sourceCommit,
   regions: manifestRegions,
+  collectionGroups: [...collectionGroups.keys()].sort().map((key) => {
+    const group = collectionGroups.get(key);
+    group.pointIds.sort();
+    return group;
+  }),
 };
 
 mkdirSync(dirname(outputPath), { recursive: true });
@@ -119,6 +146,7 @@ const pointCount = Object.values(manifestRegions).reduce(
   0,
 );
 console.log(`Wrote ${pointCount} uploadable WL/VL points to ${outputPath}`);
+console.log(`Included ${collectionIds.size} collection points across all maps at ${sourceCommit}`);
 
 function readJson(path) {
   return JSON.parse(readFileSync(path, "utf8"));

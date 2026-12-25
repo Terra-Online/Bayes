@@ -19,6 +19,7 @@ import {
   PUBLIC_READ_COMMENTS_PATH,
   PUBLIC_READ_IMAGES_PATH,
   PUBLIC_READ_PROGRESS_STATS_PATH,
+  PUBLIC_READ_COLLECTION_PATH,
 } from "@/publicRead/contract/requests";
 import type { PublicCommentNode, PublicSubmissionImage } from "@/repositories/submission/types";
 import { selectCommentBranches } from "@/services/ugc/read/commentTree";
@@ -283,6 +284,14 @@ export async function readPublicCommentsFromWorkersCache(payload: {
 
   const items = markerItems.items.flat();
   return combinedResult(items, "comment", markerItems.failedCount, markerItems.failedMarkerIds);
+}
+
+export function fetchCollectionRatesFromWorkersCache(): Promise<Response> {
+  const { request, cacheKey } = createPublicReadRequest(
+    PUBLIC_READ_COLLECTION_PATH,
+    new URLSearchParams(),
+  );
+  return fetchPublicRead(request, cacheKey);
 }
 
 export async function fetchProgressStatsFromWorkersCache(
