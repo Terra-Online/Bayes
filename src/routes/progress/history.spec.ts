@@ -114,7 +114,7 @@ it("isolates snapshot reads and restores the chosen version through the normal s
     removed: 2,
   });
 });
-it("retains 50 versions, excludes retries and does not restore a pruned snapshot", async () => {
+it("stores every change but limits history, preview and restore to the latest 50 versions", async () => {
   const hash = await f.registerManifest(
     "map",
     Array.from({ length: 51 }, (_, i) => String(i)),
@@ -144,9 +144,29 @@ it("retains 50 versions, excludes retries and does not restore a pruned snapshot
       })
     ).status,
   ).toBe(404);
-  expect(f.database.sqlite.prepare("SELECT count(*) n FROM progress_snapshots").get()).toEqual({
-    n: 50,
+  const stored = f.database.sqlite.prepare(
+    "SELECT count(*) n, min(version) oldest, max(version) latest FROM progress_snapshots",
+  );
+  expect(stored.get()).toEqual({ n: 51, oldest: 1, latest: 51 });
+  expect(await (await f.request("/history?version=2")).json()).toMatchObject({
+    pointIds: ["0", "1"],
   });
+  await f.expectAcceptedSync(
+    await f.request("/restore", {
+      baseRevision: revision,
+      baseVersion: 51,
+      targetVersion: 2,
+      clientMutationId: "oldest-visible",
+      markerIndexHash: hash,
+      updatedAt: Date.now(),
+    }),
+  );
+  await f.drainStatsDeliveries();
+  expect(stored.get()).toEqual({ n: 52, oldest: 1, latest: 52 });
+  expect((await history()).items.at(-1)?.version).toBe(3);
+  expect((await f.request("/history?version=2")).status).toBe(404);
+  f.database.sqlite.exec("DELETE FROM users WHERE id='explorer'");
+  expect(stored.get()).toMatchObject({ n: 0 });
 });
 it("preserves an existing pre-deployment bitmap and maps old point IDs onto a different index", async () => {
   const old = await f.registerManifest();

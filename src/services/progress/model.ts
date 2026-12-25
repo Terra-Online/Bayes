@@ -3,6 +3,7 @@ import type { UserProgressRecord } from "@/repositories/users";
 
 export const PROGRESS_BITS_PER_POINT = 1;
 export const PROGRESS_FORMAT_VERSION = 1;
+export const PROGRESS_HISTORY_LIMIT = 50;
 export const PROGRESS_MARKER_FORMAT = "bitmap-v1";
 
 export interface ProgressState {

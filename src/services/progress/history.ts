@@ -8,7 +8,12 @@ import {
   type ProgressDoEnv,
   type RegisteredManifest,
 } from "./manifest";
-import { isEmptyProgress, progressStateFromUser, type ProgressState } from "./model";
+import {
+  isEmptyProgress,
+  PROGRESS_HISTORY_LIMIT,
+  progressStateFromUser,
+  type ProgressState,
+} from "./model";
 
 export const syncSources = ["auto", "manual", "import", "overwrite", "exit"] as const;
 type Snapshot = {
@@ -73,13 +78,6 @@ export function historyStatements(
         s.removed,
       ),
   );
-  if (s.version > 50) {
-    statements.push(
-      db
-        .prepare("DELETE FROM progress_snapshots WHERE uid=? AND version<=?")
-        .bind(uid, s.version - 50),
-    );
-  }
   return statements;
 }
 
@@ -132,6 +130,8 @@ export async function snapshotPoints(
   current: ProgressState,
   retained: string[],
 ) {
+  // The current state occupies one slot even before its first snapshot write.
+  // Bound preview and restore by the same window, including across gaps.
   const row =
     version === current.version && !isEmptyProgress(current)
       ? {
@@ -140,9 +140,13 @@ export async function snapshotPoints(
           retained: JSON.stringify(retained),
         }
       : await env.DB.prepare(
-          "SELECT marker,marker_index_hash AS hash,retained FROM progress_snapshots WHERE uid=? AND version=?",
+          `SELECT marker,marker_index_hash AS hash,retained FROM progress_snapshots
+           WHERE uid=? AND version=? AND version IN (
+             SELECT version FROM progress_snapshots WHERE uid=? AND version<?
+             ORDER BY version DESC LIMIT ?
+           )`,
         )
-          .bind(uid, version)
+          .bind(uid, version, uid, current.version, PROGRESS_HISTORY_LIMIT - 1)
           .first<{ marker: string; hash: string; retained: string }>();
   if (!row) {
     throw new ApiError(404, "SNAPSHOT_NOT_FOUND", "This snapshot is unavailable.");
@@ -185,8 +189,8 @@ export async function readHistory(
   }
   const { results: items } =
     await env.DB.prepare(`SELECT version,source,restored_from AS restoredFrom,created_at AS createdAt,total,added,removed
-    FROM progress_snapshots WHERE uid=? ORDER BY version DESC LIMIT 50`)
-      .bind(uid)
+    FROM progress_snapshots WHERE uid=? AND version<=? ORDER BY version DESC LIMIT ?`)
+      .bind(uid, current.version, PROGRESS_HISTORY_LIMIT)
       .all<Snapshot>();
   if (!isEmptyProgress(current) && items[0]?.version !== current.version) {
     const points = await snapshotPoints(env, uid, current.version, current, retained);
@@ -201,7 +205,7 @@ export async function readHistory(
     });
   }
   return {
-    items: items.slice(0, 50),
+    items: items.slice(0, PROGRESS_HISTORY_LIMIT),
     revision: current.revision,
     markerIndexHash: current.markerIndexHash,
   };

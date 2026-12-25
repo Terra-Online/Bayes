@@ -140,6 +140,9 @@ Do not send `confirmClearAll` from conflict resolution or background retries.
 Apply migration 0047 before deploying the history endpoints. Authenticated
 `GET /progress/v1/history` lists the last 50 committed marker versions in
 descending order. A pre-upgrade account starts with its current snapshot.
+The same 50-version window applies to preview and restore. An older target
+returns `404 SNAPSHOT_NOT_FOUND`. Bayes retains committed versions for the
+lifetime of the account. Earlier pruning cannot be undone by this change.
 Request `?version=N` for the complete point IDs and the count still visible
 on the current index. Compare sets of IDs across versions. A zero visible
 count makes a snapshot read-only.

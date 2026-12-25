@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { PROGRESS_HISTORY_LIMIT } from "@/services/progress/model";
+
 // The domain normalizers own manifest hashing, canonical ordering, and patch
 // semantics. These HTTP schemas describe their wire inputs without revalidating.
 const hashSchema = z
@@ -56,7 +58,7 @@ export const historyResponseSchema = z.union([
           removed: z.number().nullable(),
         }),
       )
-      .max(50),
+      .max(PROGRESS_HISTORY_LIMIT),
   }),
   z.object({ version: z.number(), pointIds: z.array(z.string()), visible: z.number() }),
 ]);

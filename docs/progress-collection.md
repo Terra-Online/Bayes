@@ -1,16 +1,19 @@
 # Community collection rates
 
-## Published measure
+## Atlos display
+
+Atlos reads `GET /progress/v1/stats?markerIndexHash=…` for its current marker
+index. Each point uses its own count divided by that index's sample size.
+See the [decision memo](MEMO.md) for the scope of the rollback and the
+limitations of each proposed denominator.
+
+## Experimental endpoint
 
 `GET /progress/v1/collection-rates` returns a versioned snapshot. Each row in
 `points` is `[pointId, marked, eligible]`. The public rate is the exact fraction
 `marked / eligible` for that row. Retain the integer counts until presentation.
-Atlos rounds once to tenths of a percent and distinguishes a nonzero or
-non-unanimous fraction from an exact endpoint. Only the tooltip stacks the
-upper and lower deviations from the displayed percentage, in percentage points.
-Compute both 95% Wilson limits separately and round them outwards before
-subtracting. Use one decimal place normally, two within 1 percentage point
-of an endpoint and three within 0.1 percentage points.
+The endpoint and its scheduled refresh remain active for evaluation. Atlos
+does not consume these rows or show experimental intervals.
 
 The public cohort `region-family-v1` measures marking among accounts that
 use that type in that region. Each account contributes at most once using
@@ -51,11 +54,9 @@ under that assumption. They cannot correct self-selection or missing marks.
    start immediately, including during the rollout. Keep the scheduled jobs
    and progress endpoints unlocked. The existing minute cron checks freshness,
    rebuilding every 30 minutes, with another attempt next minute after a conflict.
-3. Verify the first public snapshot before publishing Atlos. Compare the actual
-   ID set and both integer counts to a fresh bitmap scan at the same revision.
-   Keep the per-manifest `/stats` endpoint available for older clients. A new
-   client with missing data shows an unavailable value and never substitutes
-   the legacy denominator.
+3. Verify each new aggregate definition by comparing the ID set and both
+   integer counts to a fresh bitmap scan at the same revision. Keep Atlos on
+   per-manifest `/stats` independently of this snapshot's availability.
 
 ## Data dictionary
 
@@ -113,7 +114,7 @@ FROM progress_collection_snapshots ORDER BY day DESC LIMIT 8;
 The publisher validates source hashes, metadata, bitmap length, padding and
 checksums. One transaction pins versions, checksums and activity times. If an
 account syncs during pagination, use the pinned version from the existing
-recovery history. An expired version, concurrent account deletion or newer
+recovery history. A missing version, concurrent account deletion or newer
 published cutoff discards the candidate. A malformed source fails closed. The public read
 uses a 60-second cache and returns 503 without caching when the snapshot is
 missing or over two hours old. Check scheduler logs, locks, revision churn and

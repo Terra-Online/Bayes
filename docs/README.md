@@ -12,7 +12,8 @@ Start with the task you want to do:
 | Understand runtime data flow | [Architecture](architecture.md) |
 | Understand the testing direction | [Testing for refactoring](testing.md) |
 | Use the generated API reference and client workflows | [Client integration](client-integration.md) |
-| Reproduce published point rates and inspect the history model | [Community collection rates](progress-collection.md) |
+| Understand the Atlos collection rate and retired display experiments | [Collection rate decision memo](MEMO.md) |
+| Inspect the experimental aggregate and long-term history | [Community collection rates](progress-collection.md) |
 | Interpret accepted sync counts and server-side observations | [Backend usage metrics](service-usage.md) |
 | Understand heatmap preferences, storage, publication and rollout | [Community footprint heatmap](heatmap.md) |
 | Operate or deploy your own installation | [Operations](operations.md) |
