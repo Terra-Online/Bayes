@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { runAutoModerationQueueBatch } from "@/queues/runtime/autoModeration";
 import type { AutoModerationMsg } from "@/queues/types/messages";
+import { appendVersion } from "@/repositories/submission/appendVersion";
+import { createMockBindings, createMockR2Object } from "@/test/bindings";
 import { insertCommentSnapshot } from "@/test/fixtures/commentSnapshots";
 import { insertImageSnapshot } from "@/test/fixtures/imageSnapshots";
 import { createModerationTestFixture } from "@/test/fixtures/moderation";
@@ -482,3 +484,58 @@ it("keeps committed review effects when author deletion happens afterwards", asy
   expect(fixture.authorPoints()).toBe(22);
   expect(fixture.messages.webhook).toHaveLength(1);
 });
+
+it.each(["clean", "flagged", "missing"])(
+  "requires clean decisions on both ordinary and spoiler screenshots (%s)",
+  async (outcome) => {
+    seed("gallery", "approved");
+    const attachments = ["one", "two"].map((id) => ({
+      id,
+      filePath: "comment/gallery/" + id + ".webp",
+      mimeType: "image/webp",
+      sourceSizeBytes: 1,
+      sizeBytes: 1,
+      spoiler: id === "two",
+    }));
+    await appendVersion(fixture.database.db, {
+      submissionId: "gallery",
+      parentSnapshotId: "snapshot-gallery",
+      snapshotId: "new",
+      actorId: "author",
+      mode: "owner_edit",
+      change: { type: "text", content: "Route" },
+      attachments,
+    });
+    const mocks = createMockBindings({ DB: fixture.database.db });
+    fixture.env.UGC_BUCKET = mocks.bindings.UGC_BUCKET;
+    mocks.ugcBucket.get.mockImplementation(async (key) => {
+      if (outcome === "missing" && key === attachments[1].filePath) {
+        return null;
+      }
+      return Object.assign(
+        new Response(key === attachments[0].filePath ? "a" : "b") as Response & {
+          body: ReadableStream;
+        },
+        createMockR2Object({ key, size: 1 }),
+      );
+    });
+    const inputs: string[] = [];
+    vi.mocked(fetch).mockImplementation(async (_, init) => {
+      inputs.push(String(init?.body));
+      return Response.json({
+        results: [{ flagged: outcome === "flagged" && inputs.length === 2 }],
+      });
+    });
+    expect((await run(["gallery"])).status).toBe(200);
+    expect(mocks.ugcBucket.get.mock.calls.map(([key]) => key)).toEqual(
+      attachments.map((item) => item.filePath),
+    );
+    expect(inputs[0]).toContain("data:image/webp;base64,YQ==");
+    if (outcome !== "missing") {
+      expect(inputs[1]).toContain("data:image/webp;base64,Yg==");
+    } else {
+      expect(inputs).toHaveLength(1);
+    }
+    expect(status("new")).toBe(outcome === "clean" ? "approved" : "pending_audit");
+  },
+);

@@ -1,3 +1,5 @@
+import { publicAttachments } from "@/services/ugc/contract/commentAttachment";
+
 import type { ManagementSnapshot } from "./managementReads";
 
 export interface HistoryCursor {
@@ -84,6 +86,7 @@ export async function listHistoricalSnapshots(
 ) {
   const result = await db
     .prepare(`SELECT id AS snapshotId,revision,content,file_path AS filePath,
+    attachments,
     mime_type AS mimeType,size_bytes AS sizeBytes,review_status AS reviewStatus,
     review_version AS reviewVersion,creator_user_id AS creatorUserId,creation_source AS creationSource,
     baseline_snapshot_id AS baselineSnapshotId,source_snapshot_id AS sourceSnapshotId,
@@ -91,19 +94,29 @@ export async function listHistoricalSnapshots(
     FROM ugc_snapshots WHERE submission_id=?1 AND (?2 IS NULL OR revision<?2)
     ORDER BY revision DESC LIMIT ?3`)
     .bind(input.submissionId, input.beforeRevision ?? null, input.limit + 1)
-    .all<HistoricalSnapshot>();
-  const items = result.results.slice(0, input.limit);
+    .all<Omit<HistoricalSnapshot, "attachments"> & { attachments: string | null }>();
+  const items = result.results.slice(0, input.limit).map((snapshot) => ({
+    ...snapshot,
+    attachments: publicAttachments(snapshot.attachments),
+  }));
   return {
     items,
     nextBeforeRevision: result.results.length > input.limit ? items.at(-1)!.revision : null,
   };
 }
 
-export async function getHistoricalImage(db: D1Database, submissionId: string, snapshotId: string) {
+export async function getHistoricalImage(
+  db: D1Database,
+  submissionId: string,
+  snapshotId: string,
+  attachmentId?: string,
+) {
   return db
-    .prepare(`SELECT file_path AS filePath,mime_type AS mimeType FROM ugc_snapshots
-    WHERE submission_id=?1 AND id=?2 AND kind='image'`)
-    .bind(submissionId, snapshotId)
+    .prepare(`SELECT CASE WHEN r.kind='image' THEN r.file_path ELSE a.value->>'filePath' END AS filePath,
+    CASE WHEN r.kind='image' THEN r.mime_type ELSE a.value->>'mimeType' END AS mimeType
+    FROM ugc_snapshots r LEFT JOIN json_each(r.attachments) a ON a.value->>'id'=?3
+    WHERE r.submission_id=?1 AND r.id=?2 AND ((r.kind='image' AND ?3 IS NULL) OR a.value IS NOT NULL)`)
+    .bind(submissionId, snapshotId, attachmentId ?? null)
     .first<{ filePath: string; mimeType: string | null }>();
 }
 

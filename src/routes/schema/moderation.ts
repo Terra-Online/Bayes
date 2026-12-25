@@ -7,6 +7,7 @@ import type {
 } from "@/repositories/submission/managementReads";
 import type { ImageCoverageResponse } from "@/services/moderation/imageCoverage";
 import type { OrphanImageReport } from "@/services/moderation/orphanImages";
+import { attachmentSchema } from "@/services/ugc/contract/commentAttachment";
 import type { RevisionContent } from "@/services/ugc/contract/revisionContent";
 
 import { reviewStatusSchema } from "./me";
@@ -55,6 +56,7 @@ const managementSnapshotSchema = z.object({
   reviewVersion: z.number(),
   content: z.string().nullable(),
   filePath: z.string().nullable(),
+  attachments: z.array(attachmentSchema),
   mimeType: z.string().nullable(),
   sizeBytes: z.number().nullable(),
   reviewStatus: reviewStatusSchema,

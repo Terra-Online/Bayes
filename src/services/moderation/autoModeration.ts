@@ -145,21 +145,33 @@ async function moderateSubmission(
   let approved: boolean;
   let categorySummary: string;
   try {
-    const imageUrl =
-      submission.kind === "image" && submission.filePath
-        ? await resolveModerationImageUrl(bindings.UGC_BUCKET, {
-            filePath: submission.filePath,
-            mimeType: submission.mimeType,
-            fallbackUrl: `${config.ugcAssetBaseUrl.replace(/\/$/, "")}/${submission.filePath}`,
-          })
-        : undefined;
-    const result = await requestOpenAiModeration(bindings.OPENAI_API_KEY, {
-      text: submission.content ?? "",
-      imageUrl,
-      clientRequestId: `moderation:${submissionId}:${submission.snapshotId}`,
-    });
-    approved = result.outcome === "classified" && !result.flagged;
-    categorySummary = describeModerationResult(result);
+    // Bound memory and require an explicit clean decision for every unblurred image.
+    const parts = submission.attachments?.length ? submission.attachments : [undefined];
+    approved = false;
+    categorySummary = "Incomplete review";
+    for (const part of parts) {
+      let imageUrl: string | undefined;
+      if (part) {
+        imageUrl = await resolveModerationImageUrl(bindings.UGC_BUCKET, part);
+      } else if (submission.filePath) {
+        imageUrl = await resolveModerationImageUrl(bindings.UGC_BUCKET, {
+          filePath: submission.filePath,
+          mimeType: submission.mimeType,
+          fallbackUrl: config.ugcAssetBaseUrl.replace(/\/$/, "") + "/" + submission.filePath,
+        });
+      }
+      const result = await requestOpenAiModeration(bindings.OPENAI_API_KEY, {
+        text: submission.content ?? "",
+        imageUrl,
+        clientRequestId:
+          `moderation:${submissionId}:${submission.snapshotId}` + (part ? ":" + part.id : ""),
+      });
+      approved = result.outcome === "classified" && !result.flagged;
+      categorySummary = describeModerationResult(result);
+      if (!approved) {
+        break;
+      }
+    }
   } catch (error) {
     approved = false;
     categorySummary = `OpenAI moderation failed (${formatModerationError(error)}), sent to manual audit.`;
@@ -256,10 +268,13 @@ async function applyAutoModerationDecision(
 
 async function resolveModerationImageUrl(
   bucket: R2Bucket,
-  payload: { filePath: string; mimeType: string | null; fallbackUrl: string },
+  payload: { filePath: string; mimeType: string | null; fallbackUrl?: string },
 ): Promise<string> {
   const object = await bucket.get(payload.filePath);
   if (!object) {
+    if (!payload.fallbackUrl) {
+      throw new Error("Missing comment screenshot");
+    }
     return payload.fallbackUrl;
   }
 
