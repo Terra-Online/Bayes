@@ -93,8 +93,10 @@ FROM progress_collection_snapshots ORDER BY day DESC LIMIT 8;
 ```
 
 The publisher validates source hashes, metadata, bitmap length, padding and
-checksums. A revision change during pagination discards the candidate in the
-final conditional write. A malformed source fails closed. The public read
+checksums. One transaction pins versions, checksums and activity times. If an
+account syncs during pagination, use the pinned version from the existing
+recovery history. An expired version, concurrent account deletion or newer
+published cutoff discards the candidate. A malformed source fails closed. The public read
 uses a 60-second cache and returns 503 without caching when the snapshot is
 missing or over two hours old. Check scheduler logs, locks, revision churn and
 catalog generation first. Repair the source and let the next cron rebuild.

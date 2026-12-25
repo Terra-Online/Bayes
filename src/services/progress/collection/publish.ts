@@ -1,7 +1,8 @@
 import catalog from "@/data/imageCoverageManifest.json";
 import { sha256Hex } from "@/lib/crypto";
 import {
-  readCollectionAccounts,
+  captureCollection,
+  readCollectionBitmaps,
   readCollectionClock,
   readCollectionHistory,
   readCollectionManifest,
@@ -72,10 +73,15 @@ export async function publishCollection(
   const catalogHash = await sha256Hex(groupsJson);
   const accumulator = createCollectionAccumulator(groups, asOf);
   const projections = new Map<string, { indices: Int32Array; size: number }>();
-  let cursor = 0;
-  for (;;) {
-    const { results } = await readCollectionAccounts(db, cursor, PAGE_SIZE);
-    for (const row of results) {
+  const captured = await captureCollection(db);
+  for (let cursor = 0; cursor < captured.accounts.length; cursor += PAGE_SIZE) {
+    const page = captured.accounts.slice(cursor, cursor + PAGE_SIZE);
+    const markers = await readCollectionBitmaps(db, page);
+    for (const row of page) {
+      const marker = markers.get(row.owner);
+      if (marker == null) {
+        return "superseded";
+      }
       let projection = projections.get(row.hash);
       if (!projection) {
         const raw = await readCollectionManifest(db, row.hash);
@@ -95,12 +101,8 @@ export async function publishCollection(
         };
         projections.set(row.hash, projection);
       }
-      const bitmap = await checkedBitmap(row, projection.size);
+      const bitmap = await checkedBitmap({ ...row, marker }, projection.size);
       accumulator.observe(projection.indices, bitmap, row.last_at);
-      cursor = row.cursor;
-    }
-    if (results.length < PAGE_SIZE) {
-      break;
     }
   }
   const { accounts, recentAccounts, segments, cohorts, points } = accumulator.finish();
@@ -108,7 +110,8 @@ export async function publishCollection(
   const published = await saveCollectionSnapshot(db, {
     day: dateKey(asOf),
     asOf,
-    revision: clock.revision,
+    revision: captured.revision,
+    receipt: captured.receipt,
     catalogHash,
     sourceCommit: source.sourceCommit,
     groupsJson,
