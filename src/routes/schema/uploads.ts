@@ -134,6 +134,7 @@ const commentFields = {
     .object({
       nickname: z.string(),
       publicUid: z.string(),
+      role: z.enum(["p", "a"]).optional(),
       avatar: z.number().optional(),
       karma: z.number().optional(),
     })
