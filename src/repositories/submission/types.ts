@@ -88,6 +88,7 @@ export interface PublicSubmissionComment extends CommentStructure {
   author: {
     nickname: string;
     publicUid: string;
+    role?: "p" | "a";
     avatar?: number;
     karma?: number;
   } | null;

@@ -227,6 +227,24 @@ it("only caches complete public-only results, with a short empty-result lifetime
   });
 });
 
+it("only exposes public badges on comment authors in lists and linked threads", async () => {
+  insertUser(database.sqlite, { uid: "pioneer", role: "p" });
+  insertUser(database.sqlite, { uid: "admin", role: "a" });
+  insertUser(database.sqlite, { uid: "bot", role: "r" });
+  insertSubmission(database.sqlite, { id: "root", userId: "pioneer" });
+  insertSubmission(database.sqlite, { id: "reply", userId: "admin", parentId: "root", depth: 1 });
+  insertSubmission(database.sqlite, { id: "leaf", userId: "bot", parentId: "reply", depth: 2 });
+
+  const list = await request("/comments?markerId=marker-1");
+  const { items } = (await list.json()) as { items: { replies: { replies: unknown[] }[] }[] };
+  expect(items).toMatchObject([{ author: { role: "p" }, replies: [{ author: { role: "a" } }] }]);
+  expect(items[0].replies[0].replies[0]).not.toHaveProperty("author.role");
+  const context = await request("/comments/reply?markerId=marker-1");
+  expect(await context.json()).toMatchObject({
+    item: { path: [{ author: { role: "p" } }, { author: { role: "a" } }] },
+  });
+});
+
 it("preserves hidden connectors as placeholders in lists and every context entry point", async () => {
   for (const [id, parentId, depth, status] of [
     ["root", null, 0, "active"],

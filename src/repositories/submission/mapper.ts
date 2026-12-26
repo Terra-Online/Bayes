@@ -190,6 +190,9 @@ export function publicCommentFromRow(
         ? {
             nickname: submission.submitter.nickname,
             publicUid: submission.submitter.publicUid,
+            ...(submission.submitter.role === "p" || submission.submitter.role === "a"
+              ? { role: submission.submitter.role }
+              : {}),
             ...(submission.submitter.avatar !== null
               ? { avatar: submission.submitter.avatar }
               : {}),

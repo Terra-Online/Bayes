@@ -23,7 +23,7 @@ async function getPublicMarkerCommentCacheKey(
   markerId: string,
   includeReplies: boolean,
 ): Promise<string> {
-  const version = "v5";
+  const version = "v6";
   return `ugc:marker-comments:${version}:${namespace}:${includeReplies ? "tree" : "roots"}:${await sha256Hex(markerId)}`;
 }
 
