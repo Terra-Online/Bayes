@@ -119,6 +119,31 @@ are still read, and the next full write or successful maintenance flush
 incorporates them. Do not downgrade to a reader that only understands the
 boolean dirty flag while any pending counter records remain.
 
+## Point image deduplication (0054)
+
+Apply `0054_ugc_image_hashes.sql` before the Worker that uses these hashes.
+New submissions record the SHA-256 of the stored object in the same D1
+transaction as the image. Uploads also check legacy files of matching or
+unknown size for the same author, marker and production or test namespace.
+Deleted, rejected and unknown submissions do not block a new upload.
+
+To populate the historical production gallery before the new v4 image caches
+fill, generate a local SQL file from the public images with equal sizes for
+the same author and point. Run from the Bayes root.
+
+```sh
+mkdir -p .cache
+node scripts/prepare-image-hash-backfill.mjs --remote > .cache/ugc-image-hashes.sql
+```
+
+The generator only reads production. Inspect the generated file before
+applying it to the same database. It adds missing hashes for unchanged,
+still-public snapshots. Run it before switching traffic. If run after rollout,
+invalidate the affected markers in both KV and Workers Cache. The gallery
+keeps the earliest available copy. All submission IDs, direct links, votes
+and review histories remain independent. Rolling back to the previous Worker
+can leave the additive table in place.
+
 ## UGC query migration
 
 1. Deploy the dual routes and allow `/ugc/v1` in the WAF on both API hosts

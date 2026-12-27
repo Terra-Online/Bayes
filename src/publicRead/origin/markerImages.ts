@@ -21,7 +21,7 @@ function getPublicMarkerImageCacheKey(
   namespace: PublicImageCacheNamespace,
   markerHash: string,
 ): string {
-  const version = "v3";
+  const version = "v4";
   return `ugc:marker-images:${version}:${namespace}:${markerHash}`;
 }
 

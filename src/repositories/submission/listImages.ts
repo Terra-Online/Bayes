@@ -33,6 +33,19 @@ function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, (character) => `\\${character}`);
 }
 
+// Only the earliest still-public copy takes a gallery slot. Direct links,
+// votes, moderation history and private revisions keep their original IDs.
+// Probe the file key first so unhashed legacy rows need no other reads.
+const distinctImage = `NOT EXISTS (
+  SELECT 1 FROM ugc_image_hashes h
+  CROSS JOIN ugc_image_hashes same ON same.sha256=h.sha256
+  CROSS JOIN v_ugc_public_submissions original ON original.file_path=same.file_path
+  WHERE h.file_path=gallery.file_path AND original.kind='image'
+    AND original.user_id=gallery.user_id AND original.poi_id=gallery.poi_id
+    AND (substr(original.file_path,1,6)='_test/')=(substr(gallery.file_path,1,6)='_test/')
+    AND (original.created_at,original.id)<(gallery.created_at,gallery.id)
+)`;
+
 // Point details and per-marker cache fills need only the first matching rows.
 // With one point, equality on the indexed prefix lets SQLite stop at the limit.
 // A multi-point read still ranks each partition independently.
@@ -50,9 +63,12 @@ function imagePage(
   if (owner) {
     filters.push("user_id = ?1");
   }
+  filters.push(
+    owner ? `(snapshot_id IS NOT public_snapshot_id OR ${distinctImage})` : distinctImage,
+  );
   const columns = `id, poi_id, user_id, snapshot_id, content,
                    file_path, created_at, ${owner ? "poi_hash, poi_type, status, public_snapshot_id" : "'active' AS status"}`;
-  const from = `FROM ${owner ? ownerImageListSelection : "v_ugc_public_submissions"}
+  const from = `FROM ${owner ? ownerImageListSelection : "v_ugc_public_submissions"} gallery
                 WHERE ${filters.join(" AND ")}`;
   if (single) {
     // All outer joins use unique user or (submission, user) keys. Keeping

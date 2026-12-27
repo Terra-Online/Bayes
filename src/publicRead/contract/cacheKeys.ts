@@ -1,13 +1,14 @@
 import { sha256Hex } from "@/lib/crypto";
 
 import type { PublicReadMarkerKind } from "./markers";
-import { PUBLIC_READ_COMMENTS_PATH } from "./requests";
+import { PUBLIC_READ_COMMENTS_PATH, PUBLIC_READ_IMAGES_PATH } from "./requests";
 
 export function buildPublicReadCacheKey(
   path: string,
   searchParams: URLSearchParams | string,
 ): string {
-  const version = path === PUBLIC_READ_COMMENTS_PATH ? "v4" : "v3";
+  const version =
+    path === PUBLIC_READ_COMMENTS_PATH || path === PUBLIC_READ_IMAGES_PATH ? "v4" : "v3";
   const search = searchParams.toString();
   const versionedPath = `/${version}${path}`;
   return search ? `${versionedPath}?${search}` : versionedPath;

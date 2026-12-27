@@ -221,6 +221,58 @@ describe("public read SQL under D1 limits", () => {
     ).toEqual([{ markerId: "marker-1", imageCount: 2 }]);
   });
 
+  it("collapses verified copies before paging and restores the next eligible copy on deletion", async () => {
+    for (const [id, userId, markerId, filePath] of [
+      ["original", "viewer", "m", "a.webp"],
+      ["copy", "viewer", "m", "b.webp"],
+      ["another", "other-user", "m", "c.webp"],
+      ["other-point", "viewer", "other", "d.webp"],
+      ["test", "viewer", "m", "_test/e.webp"],
+    ] as const) {
+      insertImageSnapshot(connection.sqlite, {
+        id,
+        userId,
+        markerId,
+        filePath,
+        createdAt: id === "copy" ? "2026-11-11" : "2026-11-09",
+      });
+      connection.sqlite
+        .prepare("INSERT INTO ugc_image_hashes VALUES (?,?)")
+        .run(filePath, "f".repeat(64));
+    }
+    const page = {
+      markerId: "m",
+      userId: "viewer",
+      assetBaseUrl: "https://assets.example",
+      privateAssetBaseUrl: "https://private.example",
+      excludePathPrefix: "_test",
+      limit: 2,
+    };
+    const { db } = connection;
+    expect(await listActiveImagesByMarker(db, page)).toMatchObject([
+      { id: "original" },
+      { id: "another" },
+    ]);
+    expect(await listUserImagesByMarker(db, page)).toMatchObject([{ id: "original" }]);
+    expect(
+      await listActiveImagesByMarker(db, { ...page, markerIds: ["m", "other"] }),
+    ).toMatchObject([{ id: "original" }, { id: "another" }, { id: "other-point" }]);
+    expect(
+      await listActiveImagesByMarker(db, {
+        markerId: "m",
+        assetBaseUrl: page.assetBaseUrl,
+        pathPrefix: "_test",
+      }),
+    ).toMatchObject([{ id: "test" }]);
+    connection.sqlite.exec(
+      "UPDATE ugc_submissions SET deleted_at=CURRENT_TIMESTAMP WHERE id='original'",
+    );
+    expect(await listActiveImagesByMarker(db, page)).toMatchObject([
+      { id: "copy" },
+      { id: "another" },
+    ]);
+  });
+
   it("applies visibility and scope before each point's image limit, even with tied timestamps", async () => {
     for (const marker of ["left", "right"]) {
       for (const suffix of ["a", "b", "c", "d", "e"]) {

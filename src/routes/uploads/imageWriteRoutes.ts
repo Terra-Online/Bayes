@@ -41,7 +41,7 @@ export function createRoutes() {
         },
         response: docs.imageCreatedSchema,
         description:
-          "Active user and unlocked uploads required. Let the HTTP client set the multipart boundary. Acceptance does not imply publication.",
+          "Active user and unlocked uploads required. Let the HTTP client set the multipart boundary. Identical stored files by this author at this marker reuse the existing pending or public submission. Acceptance does not imply publication.",
       }),
       requireActiveUser,
       requireUploadsEnabled,
@@ -71,7 +71,7 @@ export function createRoutes() {
         }
 
         const config = getUgcReadConfig(c.env);
-        const { submission, duplicatePoi } = await submitImage(c.env, {
+        const { submission, duplicatePoi, reused } = await submitImage(c.env, {
           actor: user,
           file,
           ...parsed.data,
@@ -84,6 +84,7 @@ export function createRoutes() {
         return c.json({
           ok: true,
           submission,
+          ...(reused ? { reused: true } : {}),
           duplicatePoi: duplicatePoi
             ? {
                 ...duplicatePoi,

@@ -266,10 +266,11 @@ export const commentEditedSchema = commentCreatedSchema.extend({
 });
 export const imageCreatedSchema = z.object({
   ok: z.literal(true),
+  reused: z.literal(true).optional(),
   submission: z.object({
     id: z.string(),
     markerId: z.string(),
-    status: z.literal("pending_openai"),
+    status: z.enum(["pending_openai", "pending_audit", "active", "flagged"]),
     filePath: z.string(),
     snapshotId: z.string(),
   }),

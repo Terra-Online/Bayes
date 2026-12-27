@@ -248,7 +248,7 @@ async function importDatabase(images) {
 async function clearLocalKv(images) {
   const keys = images.flatMap((image) =>
     ["default", "test", "prod"].map(
-      (namespace) => `ugc:marker-images:v3:${namespace}:${sha256(image.markerId)}`,
+      (namespace) => `ugc:marker-images:v4:${namespace}:${sha256(image.markerId)}`,
     ),
   );
   await fs.writeFile(KV_DELETE_FILE, `${JSON.stringify(keys)}\n`);

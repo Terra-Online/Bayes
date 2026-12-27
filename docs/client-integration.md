@@ -214,7 +214,13 @@ one selection per successfully read marker. Send no credentials. Both
 only in `failedMarkerIds`, even on 200. Keep these summaries separate from
 full gallery data and honor the response cache policy.
 
-After submitting content, show that it is awaiting moderation and track it in
+When `POST /uploads/v1/images` returns `reused: true`, the submission belongs
+to an earlier upload by this author at this point in the same environment.
+Use its returned status and ID. A published image needs no further review.
+Matching uses the stored image bytes after processing. Changing the caption or
+filename does not update an existing submission or create a new one.
+
+After submitting new content, show that it is awaiting moderation and track it in
 the author's contributions. Submission acceptance and visibility to the author
 do not establish publication. Keep the public view separate from the author's
 view when showing moderation state.

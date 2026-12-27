@@ -1,6 +1,8 @@
 import { nanoid } from "nanoid";
 
+import { sha256Hex } from "@/lib/crypto";
 import { ApiError } from "@/lib/errors";
+import { invalidateUploadCaches } from "@/publicRead/client/invalidate";
 import { enqueueAutoModeration } from "@/queues/client/autoModeration";
 import { getDuplicateImageMarkerSummary } from "@/repositories/submission-duplicates";
 import {
@@ -11,7 +13,11 @@ import {
 } from "@/repositories/submission/createComment";
 import {
   createPendingImage,
+  lookupImage,
   markImageModerationQueued,
+  recordImageHashes,
+  type ImageReceipt,
+  type NewImageSubmission,
 } from "@/repositories/submission/createImage";
 import { publicAttachments } from "@/services/ugc/contract/commentAttachment";
 import { UGC_PUBLIC_IMAGE_CACHE_CONTROL } from "@/services/ugc/contract/imageDelivery";
@@ -151,6 +157,40 @@ interface SubmitImageInput {
   requestId?: string;
 }
 
+async function existingImage(bindings: Bindings, image: NewImageSubmission, signal: AbortSignal) {
+  const { existing, paths } = await lookupImage(bindings.DB, image);
+  if (existing || !paths.length) {
+    return existing;
+  }
+
+  // Only compare plausible legacy matches. Recheck visibility after the R2 reads.
+  const files = [];
+  for (const path of paths) {
+    signal.throwIfAborted();
+    const object = await bindings.UGC_BUCKET.get(path);
+    if (!object) {
+      continue;
+    }
+    if (object.size !== image.sizeBytes) {
+      await object.body.cancel();
+      continue;
+    }
+    files.push({ path, hash: await sha256Hex(await object.arrayBuffer()) });
+  }
+  if (!files.length) {
+    return undefined;
+  }
+  const match = await recordImageHashes(bindings.DB, image, files);
+  if (new Set(files.map((file) => file.hash)).size < files.length) {
+    await invalidateUploadCaches({
+      kind: "image",
+      markerId: image.markerId,
+      kv: bindings.OEM_KV,
+    }).catch((error: unknown) => console.warn("Legacy image cache invalidation failed", error));
+  }
+  return match;
+}
+
 export async function submitImage(bindings: Bindings, input: SubmitImageInput) {
   const preparedImage = await prepareImage(bindings, input.file, input.signal, input.requestId);
   const submissionId = nanoid(18);
@@ -165,9 +205,34 @@ export async function submitImage(bindings: Bindings, input: SubmitImageInput) {
     prefix: input.uploadPrefix,
   });
 
+  const image: NewImageSubmission = {
+    id: submissionId,
+    markerId: input.markerId,
+    poiHash,
+    poiType,
+    snapshotId,
+    userId: input.actor.uid,
+    content: input.content,
+    filePath: objectKey,
+    mimeType: preparedImage.mimeType,
+    sizeBytes: preparedImage.sizeBytes,
+    sha256: await sha256Hex(preparedImage.body),
+  };
+  const receipt = async (submission: ImageReceipt, reused: boolean) => ({
+    submission,
+    reused,
+    duplicatePoi: await getDuplicateImageMarkerSummary(bindings.DB, {
+      markerId: input.markerId,
+      ...input.scope,
+    }),
+  });
   input.signal.throwIfAborted();
-  // Preserve the existing storage -> database -> queue order. Later failures do
-  // not roll back earlier writes; this extraction does not add compensation.
+  const existing = await existingImage(bindings, image, input.signal);
+  if (existing) {
+    return receipt(existing, true);
+  }
+
+  input.signal.throwIfAborted();
   await bindings.UGC_BUCKET.put(objectKey, preparedImage.body, {
     httpMetadata: {
       contentType: preparedImage.mimeType,
@@ -179,18 +244,17 @@ export async function submitImage(bindings: Bindings, input: SubmitImageInput) {
     },
   });
 
-  await createPendingImage(bindings.DB, {
-    id: submissionId,
-    markerId: input.markerId,
-    poiHash,
-    poiType,
-    snapshotId,
-    userId: input.actor.uid,
-    content: input.content,
-    filePath: objectKey,
-    mimeType: preparedImage.mimeType,
-    sizeBytes: preparedImage.sizeBytes,
-  });
+  const winner = await createPendingImage(bindings.DB, image);
+  if (winner) {
+    // Only a confirmed lost race leaves our new key unreferenced. A database
+    // timeout or queue failure can still have a committed snapshot.
+    if (winner.filePath !== objectKey) {
+      await bindings.UGC_BUCKET.delete(objectKey).catch((error: unknown) => {
+        console.warn("Duplicate image cleanup failed", snapshotId, error);
+      });
+    }
+    return receipt(winner, true);
+  }
   const queuedAt = new Date().toISOString();
   await bindings.OEM_MODERATION_Q.send({
     type: "moderation",
@@ -207,20 +271,14 @@ export async function submitImage(bindings: Bindings, input: SubmitImageInput) {
       });
     },
   );
-  const duplicatePoi = await getDuplicateImageMarkerSummary(bindings.DB, {
-    markerId: input.markerId,
-    pathPrefix: input.scope.pathPrefix,
-    excludePathPrefix: input.scope.excludePathPrefix,
-  });
-
-  return {
-    submission: {
+  return receipt(
+    {
       id: submissionId,
       markerId: input.markerId,
-      status: "pending_openai" as const,
+      status: "pending_openai",
       filePath: objectKey,
       snapshotId,
     },
-    duplicatePoi,
-  };
+    false,
+  );
 }

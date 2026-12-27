@@ -57,7 +57,7 @@ describe("public image cache responses", () => {
     ];
     expect(
       mocks.fetch.mock.calls.map(([request, init]) => [request.url, init?.cf?.cacheKey]),
-    ).toEqual(paths.map((path) => ["https://public-read-cache.internal" + path, "/v3" + path]));
+    ).toEqual(paths.map((path) => ["https://public-read-cache.internal" + path, "/v4" + path]));
   });
 
   it("rejects a malformed successful cache reply and allows a later read to succeed", async () => {

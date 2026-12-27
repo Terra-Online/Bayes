@@ -108,6 +108,8 @@ describe("snapshot image HTTP paths", () => {
     const { database, env, request, moderation } = setup();
     vi.spyOn(console, "error").mockImplementation(() => {});
     const put = vi.fn().mockResolvedValue(null);
+    // The seeded pre-hash snapshot has no size and its original file is unavailable.
+    env.UGC_BUCKET.get = vi.fn().mockResolvedValue(null);
     env.UGC_BUCKET.put = put;
     database.sqlite.exec(`CREATE TRIGGER fail_image_snapshot BEFORE INSERT ON ugc_snapshots
       BEGIN SELECT RAISE(ABORT,'snapshot write unavailable'); END;`);
@@ -121,6 +123,8 @@ describe("snapshot image HTTP paths", () => {
       { id: "photo" },
     ]);
     expect(database.sqlite.prepare("SELECT id FROM ugc_snapshots").all()).toEqual([{ id: "A" }]);
+    expect(database.sqlite.prepare("SELECT file_path FROM ugc_image_hashes").all()).toEqual([]);
+    expect(env.UGC_BUCKET.get).toHaveBeenCalledExactlyOnceWith("images/A.webp");
     expect(put).toHaveBeenCalledOnce();
     expect(moderation).toEqual([]);
   });
@@ -168,6 +172,7 @@ describe("snapshot image HTTP paths", () => {
 
   it("creates an image snapshot and delivers its exact identity after commit", async () => {
     const { database, request, moderation, env } = setup();
+    env.UGC_BUCKET.get = vi.fn().mockResolvedValue(null);
     env.UGC_BUCKET.put = vi.fn().mockResolvedValue(null);
     const form = new FormData();
     form.set("file", new File([lossyWebp], "image.webp", { type: "image/webp" }));
@@ -182,6 +187,9 @@ describe("snapshot image HTTP paths", () => {
     expect(
       database.sqlite.prepare("SELECT revision FROM ugc_submissions WHERE id=?").get(submission.id),
     ).toEqual({ revision: 1 });
+    expect(database.sqlite.prepare("SELECT file_path FROM ugc_image_hashes").all()).toEqual([
+      { file_path: submission.filePath },
+    ]);
     expect(
       database.sqlite
         .prepare(

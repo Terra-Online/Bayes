@@ -116,6 +116,122 @@ describe("image submission through HTTP", () => {
     expect(mocks.autoModerationQueue.send).not.toHaveBeenCalled();
   }
 
+  it("reuses the same stored bytes for the same author, marker and namespace only", async () => {
+    configureUploadPersistence(lossyWebp.length);
+    const send = (fields?: Record<string, string>) => request(undefined, "image/webp", { fields });
+    const first = (await (await send()).json()) as { submission: { id: string } };
+    const retry = await send({ poiHash: "renamed", content: "different caption" });
+    expect(await retry.json()).toMatchObject({ reused: true, submission: first.submission });
+    database.sqlite.exec("UPDATE ugc_snapshots SET review_status='approved'");
+    expect(await (await send()).json()).toMatchObject({
+      reused: true,
+      submission: { id: first.submission.id, status: "active" },
+    });
+    expect(mocks.ugcBucket.put).toHaveBeenCalledOnce();
+    expect(mocks.autoModerationQueue.send).toHaveBeenCalledOnce();
+    expect(mocks.ugcBucket.get).not.toHaveBeenCalled();
+
+    expect((await send({ markerId: "43" })).status).toBe(200);
+    const original = sessionHeaders;
+    sessionHeaders = insertAuthenticatedUser(database.sqlite, { uid: "other" }).headers;
+    expect((await send()).status).toBe(200);
+    sessionHeaders = original;
+    env.UGC_UPLOAD_TEST_PREFIX = "prod";
+    expect((await send()).status).toBe(200);
+    expect(mocks.ugcBucket.put).toHaveBeenCalledTimes(4);
+    expect(mocks.autoModerationQueue.send).toHaveBeenCalledTimes(4);
+  });
+
+  it("compares processed content, not file size or original format, including legacy files", async () => {
+    configureUploadPersistence(2);
+    insertImageSnapshot(database.sqlite, {
+      userId: "u",
+      id: "legacy",
+      markerId: "42",
+      filePath: "_test/legacy.webp",
+    });
+    const file = new Response(new Uint8Array([4, 5]));
+    mocks.ugcBucket.get.mockResolvedValue(
+      Object.assign(
+        file,
+        createMockR2Object({
+          key: "_test/legacy.webp",
+          size: 2,
+        }),
+      ) as unknown as R2ObjectBody,
+    );
+    for (const bytes of [
+      [4, 5],
+      [5, 4],
+      [5, 4],
+    ]) {
+      mocks.imageTranscoder.fetch.mockResolvedValueOnce(
+        new Response(new Uint8Array(bytes), { headers: { "content-type": "image/webp" } }),
+      );
+    }
+    expect(await (await request()).json()).toMatchObject({
+      reused: true,
+      submission: { id: "legacy", status: "active" },
+    });
+    const fresh = (await (await request()).json()) as { submission: { id: string } };
+    expect(fresh.submission.id).not.toBe("legacy");
+    expect(await (await request(undefined, "image/jpeg")).json()).toMatchObject({
+      reused: true,
+      submission: fresh.submission,
+    });
+    expect(mocks.ugcBucket.get).toHaveBeenCalledOnce();
+    expect(mocks.ugcBucket.put).toHaveBeenCalledOnce();
+    expect(mocks.autoModerationQueue.send).toHaveBeenCalledOnce();
+  });
+
+  it("serializes overlapping uploads and removes only the losing unreferenced object", async () => {
+    configureUploadPersistence(lossyWebp.length);
+    const puts: string[] = [];
+    let ready!: () => void;
+    const bothPutting = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    mocks.ugcBucket.put.mockImplementation(async (key) => {
+      puts.push(key);
+      if (puts.length === 2) {
+        ready();
+      }
+      await bothPutting;
+      return createMockR2Object({ key, size: lossyWebp.length });
+    });
+    mocks.ugcBucket.delete.mockResolvedValue(undefined);
+    const receipts = await Promise.all(
+      [1, 2].map(async () => {
+        const response = await request(undefined, "image/webp");
+        expect(response.status).toBe(200);
+        return (await response.json()) as {
+          submission: { id: string; filePath: string };
+          reused?: boolean;
+        };
+      }),
+    );
+    expect(receipts[0]!.submission.id).toBe(receipts[1]!.submission.id);
+    expect(receipts.filter((r) => r.reused)).toHaveLength(1);
+    expect(database.sqlite.prepare("SELECT id FROM ugc_submissions").all()).toHaveLength(1);
+    expect(database.sqlite.prepare("SELECT id FROM ugc_snapshots").all()).toHaveLength(1);
+    expect(mocks.autoModerationQueue.send).toHaveBeenCalledOnce();
+    expect(mocks.ugcBucket.delete).toHaveBeenCalledExactlyOnceWith(
+      puts.find((path) => path !== receipts[0]!.submission.filePath),
+    );
+  });
+
+  it.each(["rejected", "unknown", "deleted"])("allows resubmission after %s", async (status) => {
+    configureUploadPersistence(lossyWebp.length);
+    expect((await request(undefined, "image/webp")).status).toBe(200);
+    if (status === "deleted") {
+      database.sqlite.exec("UPDATE ugc_submissions SET deleted_at=CURRENT_TIMESTAMP");
+    } else {
+      database.sqlite.prepare("UPDATE ugc_snapshots SET review_status=?").run(status);
+    }
+    expect((await request(undefined, "image/webp")).status).toBe(200);
+    expect(mocks.autoModerationQueue.send).toHaveBeenCalledTimes(2);
+  });
+
   it("accepts a camera image with generic MIME using its filename and stores the processed format", async () => {
     configureUploadPersistence(2);
     mocks.imageTranscoder.fetch.mockResolvedValue(
