@@ -6,6 +6,7 @@ import { ApiError } from "@/lib/errors";
 import { rateLimit } from "@/middleware/rate-limit";
 import { readPublicPreviewsFromWorkersCache } from "@/publicRead/client/client";
 import { resolvePublicImageCacheNamespace } from "@/publicRead/client/scope";
+import { PREVIEW_CANDIDATES } from "@/publicRead/contract/markers";
 import { operation } from "@/routes/openapi/operation";
 import { previewsQuery, previewsResponse } from "@/routes/schema/ugc";
 import { requireMarkerIds } from "@/routes/uploads/helpers";
@@ -21,8 +22,7 @@ export function createRoutes() {
       query: previewsQuery,
       response: previewsResponse,
       errors: [429, 502, 503],
-      description:
-        "Ignores credentials. Among the first six public images, prefer most upvotes, then earliest creation, then original order. Empty markers have null imageId and url. Failed markers appear only in failedMarkerIds. Only complete results are publicly cacheable.",
+      description: `Ignores credentials. Among the latest ${PREVIEW_CANDIDATES} public images, prefer most upvotes, then earliest creation, then original order. Empty markers have null imageId and url. Failed markers appear only in failedMarkerIds. Only complete results are publicly cacheable.`,
     }),
     rateLimit("public"),
     async (c) => {

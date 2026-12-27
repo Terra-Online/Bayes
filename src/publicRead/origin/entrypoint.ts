@@ -10,6 +10,7 @@ import {
 import {
   parsePublicReadNamespace,
   PREVIEW_CANDIDATES,
+  PUBLIC_MARKER_IMAGE_CACHE_LIMIT,
   resolveScopeFromPublicReadNamespace,
   type PublicReadMarkerKind,
 } from "@/publicRead/contract/markers";
@@ -130,7 +131,11 @@ export class PublicReadCache extends WorkerEntrypoint<Bindings> {
       0,
       100,
     );
-    const limit = parsePublicReadInteger(url.searchParams.get("limit"), 1, 24);
+    const limit = parsePublicReadInteger(
+      url.searchParams.get("limit"),
+      1,
+      PUBLIC_MARKER_IMAGE_CACHE_LIMIT,
+    );
     const namespace = parsePublicReadNamespace(url.searchParams.get("namespace"));
     const assetBaseUrl = url.searchParams.get("assetBaseUrl")?.trim();
     const preview = url.searchParams.get("preview") === "1";

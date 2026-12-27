@@ -188,6 +188,18 @@ and `view=detail` to read current visibility. Signed-in clients can add
 `includeMine=1` for their pending images. Exclude stale owner entries from the
 gallery. UserHub can still preview those images through the contribution archive.
 
+Image lists and detail sections default to the 10 most recent images per marker
+and section. Set `limit` on image lists or `imageLimit` on combined detail reads
+to request 1–24 images. Hover previews choose the most upvoted of the latest
+10 public images, preferring the oldest for ties. To open a particular public
+image even when it falls outside that page, include `imageId` in the point link.
+
+Atlos requests up to 24 image records for an open detail gallery. It displays
+the latest 10 public images and finishes any series crossing that boundary.
+Consecutive images by the same public UID with gaps of at most 15 minutes
+play in upload order. The gallery keeps pending images first and reserves
+space for a linked image within the 24-image cap.
+
 When both sections are needed together, `GET /ugc/v1/detail?markerId=abc&scope=prod`
 returns `images` and `comments`. Add `includeMine=1` for the active user's
 `mine` image section. The entire response is private. On 207 keep every

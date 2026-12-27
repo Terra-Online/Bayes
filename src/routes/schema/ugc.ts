@@ -16,7 +16,7 @@ export const detailQuery = z.strictObject({
     .enum(["0", "1"])
     .optional()
     .describe("1 requires an active user and adds the mine section."),
-  imageLimit: imagesQuerySchema.shape.limit.describe("Images per section. Defaults to 6."),
+  imageLimit: imagesQuerySchema.shape.limit,
   commentLimit: commentsQuerySchema.shape.limit.describe("Root comments. Defaults to 20."),
   replyLimit: commentsQuerySchema.shape.replyLimit.describe("Replies per parent. Defaults to 10."),
 });

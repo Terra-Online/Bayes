@@ -296,7 +296,32 @@ describe("UGC query migration", () => {
     expect(unavailable.headers.get("retry-after")).toBe("5");
   });
 
-  it("returns only the winning public preview from the first six and separates empty and failed markers", async () => {
+  it("includes an older popular image in the latest ten across galleries and previews", async () => {
+    const ids = Array.from({ length: 11 }, (_, i) => "photo-" + i);
+    ids.forEach((id, i) =>
+      insertImageSnapshot(database.sqlite, {
+        id,
+        userId: "viewer",
+        createdAt: `2026-11-${21 - i} 00:00:00`,
+      }),
+    );
+    database.sqlite.exec(`
+      INSERT INTO ugc_submission_upvotes (submission_id, user_id, active)
+      VALUES ('photo-6', 'other', 1), ('photo-10', 'other', 1)
+    `);
+    const page = ids.slice(0, 10).map((id) => ({ id }));
+    const query = "?markerId=marker-1&scope=prod";
+    const gallery = await request("/images" + query + "&view=detail");
+    expect(await gallery.json()).toMatchObject({ items: page });
+    const combined = await request("/detail" + query + "&includeMine=1", viewerHeaders, "ugc");
+    expect(await combined.json()).toMatchObject({ images: { items: page }, mine: { items: page } });
+    const preview = await request("/previews?markerIds=marker-1&scope=prod", undefined, "ugc");
+    expect(await preview.json()).toMatchObject({ items: [{ imageId: "photo-6" }] });
+    const smaller = await request("/images" + query + "&limit=6", undefined, "ugc");
+    expect(await smaller.json()).toMatchObject({ items: page.slice(0, 6) });
+  });
+
+  it("returns only the winning public preview from the first ten and separates empty and failed markers", async () => {
     workersCache.fetch.mockImplementation(async (req) => {
       const markerId = new URL(req.url).searchParams.get("markerId");
       if (markerId === "failed") {
@@ -306,12 +331,12 @@ describe("UGC query migration", () => {
         return Response.json({ items: [] });
       }
       return Response.json({
-        items: [1, 2, 2, 1, 1, 1, 9].map((upvoteCount, i) => ({
+        items: [1, 2, 2, 1, 1, 1, 3, 1, 1, 3, 9].map((upvoteCount, i) => ({
           markerId,
           id: "photo-" + i,
           url: "https://assets.example/" + i,
           upvoteCount,
-          createdAt: "2026-12-0" + (7 - i) + " 00:00:00",
+          createdAt: "2026-12-" + (20 - i) + " 00:00:00",
         })),
       });
     });
@@ -320,7 +345,7 @@ describe("UGC query migration", () => {
     expect(complete.status).toBe(200);
     expect(complete.headers.get("cache-control")).toBe("public, max-age=30");
     const items = [
-      { markerId: "m", imageId: "photo-2", url: "https://assets.example/2" },
+      { markerId: "m", imageId: "photo-9", url: "https://assets.example/9" },
       { markerId: "empty", imageId: null, url: null },
     ];
     expect(await complete.json()).toEqual({ items });
@@ -598,7 +623,7 @@ describe("combined point image reads", () => {
       submissionQueries().find(({ sql }) =>
         /WITH ranked_images[\s\S]*frontier_snapshot_id/.test(sql),
       )!.values,
-    ).toEqual(["viewer", "m", "\\_test/%", 6]);
+    ).toEqual(["viewer", "m", "\\_test/%", 10]);
     expect(reactionQueries()[0]!.values).toEqual(["viewer", "m", "public", "\\_test/%"]);
     // Private selection and credentials must never enter the shared cache request.
     const cachedRequest = workersCache.fetch.mock.calls[0]![0] as Request;

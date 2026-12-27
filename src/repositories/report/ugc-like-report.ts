@@ -1,4 +1,4 @@
-import { buildPointShareUrlForMarker } from "@/lib/pointShare";
+import { buildSubmissionShareUrl } from "@/lib/pointShare";
 
 export interface UgcLikeReport {
   generatedAt: string;
@@ -194,10 +194,13 @@ export async function getUgcLikeReport(db: D1Database): Promise<UgcLikeReport> {
           filePath: String(topImageRow.file_path),
           likeCount: toCount(topImageRow.like_count),
           createdAt: String(topImageRow.created_at),
-          pointUrl: buildPointShareUrlForMarker(
-            String(topImageRow.poi_id),
-            String(topImageRow.poi_type),
-          ),
+          // The most liked image can be older than the marker's first page.
+          pointUrl: buildSubmissionShareUrl({
+            kind: "image",
+            id: String(topImageRow.id),
+            markerId: String(topImageRow.poi_id),
+            poiType: String(topImageRow.poi_type),
+          }),
         }
       : null,
     daily: (dailyRows.results ?? []).map((row) => ({

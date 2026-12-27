@@ -1,3 +1,8 @@
+import {
+  DEFAULT_MARKER_IMAGE_LIMIT,
+  MAX_MARKER_IMAGE_LIMIT,
+} from "@/services/ugc/contract/imageLimits";
+
 import { bindIdList, pageMarkerIds } from "./idList";
 import { ownerImageListSelection } from "./imageSelection";
 import { mapCountedImage, publicImageFromRow, toCount } from "./mapper";
@@ -96,6 +101,10 @@ type Gallery = ImagePage & { viewerUserId?: string };
 type OwnImages = ImagePage & { userId: string; privateAssetBaseUrl: string };
 type Row = Record<string, unknown>;
 
+function imageLimit(limit?: number) {
+  return Math.min(Math.max(limit ?? DEFAULT_MARKER_IMAGE_LIMIT, 1), MAX_MARKER_IMAGE_LIMIT);
+}
+
 export async function listActiveImagesByMarker(
   db: D1Database,
   payload: Gallery,
@@ -110,7 +119,7 @@ export async function listActiveImagesByMarker(
 }
 
 function prepareGallery(db: D1Database, payload: Gallery, markerIds: string[]) {
-  const limit = Math.min(Math.max(payload.limit ?? 6, 1), 24);
+  const limit = imageLimit(payload.limit);
   const scope = buildImageScopeFilters(payload, 1);
   const page = imagePage("public", markerIds, scope, limit);
   const viewerBindingOffset = 2 + scope.bindings.length;
@@ -157,7 +166,7 @@ export async function listUserImagesByMarker(
 }
 
 function prepareOwnImages(db: D1Database, payload: OwnImages, markerIds: string[]) {
-  const limit = Math.min(Math.max(payload.limit ?? 6, 1), 24);
+  const limit = imageLimit(payload.limit);
   const scope = buildImageScopeFilters(payload, 2);
   const page = imagePage("owner", markerIds, scope, limit);
 

@@ -283,6 +283,7 @@ describe("administrator reports HTTP", () => {
         markerId: "marker-newer-image",
         poiType: "poi",
         filePath: "images/newer-image.webp",
+        pointUrl: "https://oem.re/?p=marker-newer-image&type=poi&imageId=newer-image",
         likeCount: 2,
         createdAt: "2026-08-02T10:00:00.000Z",
       }),

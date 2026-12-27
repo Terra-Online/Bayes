@@ -13,6 +13,7 @@ import {
   resolvePrivateAssetBaseUrl,
   resolvePublicAssetBaseUrl,
 } from "@/routes/uploads/scope";
+import { DEFAULT_MARKER_IMAGE_LIMIT } from "@/services/ugc/contract/imageLimits";
 import { readPointDetail } from "@/services/ugc/read/detail";
 import type { AppEnv, AuthUser } from "@/types/app";
 
@@ -69,7 +70,7 @@ export function createRoutes() {
       const { images, comments, mine } = await readPointDetail(c.env, {
         markerId: query.markerId,
         scope: resolveImageScope(c.req.raw, config.ugcUploadPathPrefix, query.scope),
-        imageLimit: query.imageLimit ?? 6,
+        imageLimit: query.imageLimit ?? DEFAULT_MARKER_IMAGE_LIMIT,
         commentLimit: query.commentLimit ?? 20,
         replyLimit: query.replyLimit ?? 10,
         assetBaseUrl: resolvePublicAssetBaseUrl(c.req.url, config.ugcAssetBaseUrl),

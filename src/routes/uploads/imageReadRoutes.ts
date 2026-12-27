@@ -15,6 +15,7 @@ import { sessionSecurity, optionalSessionSecurity, jsonResponse } from "@/routes
 import * as docs from "@/routes/schema/uploads";
 import { imageQuerySchema, imagesQuerySchema } from "@/routes/schema/uploads";
 import { queryOperation, type QueryDomain } from "@/routes/ugc/queryOperation";
+import { DEFAULT_MARKER_IMAGE_LIMIT } from "@/services/ugc/contract/imageLimits";
 import { readImageViewerFeed } from "@/services/ugc/read/feeds";
 import { readImageSections } from "@/services/ugc/read/imageSections";
 import type { AppEnv } from "@/types/app";
@@ -68,7 +69,7 @@ export function createRoutes(domain: QueryDomain) {
             privateAssetBaseUrl: resolvePrivateAssetBaseUrl(c.req.url),
             pathPrefix: scope.pathPrefix,
             excludePathPrefix: scope.excludePathPrefix,
-            limit: parsed.data.limit ?? 6,
+            limit: parsed.data.limit,
           });
 
           const response = c.json({ items } satisfies z.output<typeof docs.userImageListSchema>);
@@ -170,7 +171,7 @@ export function createRoutes(domain: QueryDomain) {
           const ids = requireMarkerIds(parsed.data);
           const config = getUgcReadConfig(c.env);
           const scope = resolveImageScope(c.req.raw, config.ugcUploadPathPrefix, parsed.data.scope);
-          const limit = parsed.data.limit ?? 6;
+          const limit = parsed.data.limit ?? DEFAULT_MARKER_IMAGE_LIMIT;
           const assetBaseUrl = resolvePublicAssetBaseUrl(c.req.url, config.ugcAssetBaseUrl);
 
           if (access.kind === "includeMine") {

@@ -54,24 +54,24 @@ describe("bounded public reads", () => {
   it("caches only the preview winner separately and invalidates it with the full gallery", async () => {
     const origin = new PublicReadCache(context, createMockBindings({ DB: database.db }).bindings);
     insertUser(database.sqlite, { uid: "author" });
-    for (let i = 0; i < 7; i++) {
+    for (let i = 0; i < 11; i++) {
       insertImageSnapshot(database.sqlite, {
         id: "i" + i,
         markerId: "m",
         userId: "author",
-        createdAt: `2026-11-0${i + 1} 00:00:00`,
+        createdAt: `2026-11-${i + 10} 00:00:00`,
       });
     }
     const base =
       "https://public-read-cache.internal/images?markerId=m&namespace=prod&assetBaseUrl=https://assets.example";
-    const preview = await origin.fetch(new Request(base + "&limit=6&preview=1"));
+    const preview = await origin.fetch(new Request(base + "&limit=10&preview=1"));
     const gallery = await origin.fetch(new Request(base + "&limit=24"));
     expect(preview.headers.get("cache-tag")).toMatch(/^ugc-image:/);
     expect(preview.headers.get("cache-tag")).toBe(gallery.headers.get("cache-tag"));
     expect(await preview.json()).toEqual({
       items: [{ id: "i1", markerId: "m", url: "https://assets.example/images/i1.webp" }],
     });
-    expect(((await gallery.json()) as { items: unknown[] }).items).toHaveLength(7);
+    expect(((await gallery.json()) as { items: unknown[] }).items).toHaveLength(11);
   });
   it("retains exact numeric cache tags across calls without sharing marker content", async () => {
     const origin = new PublicReadCache(context, createMockBindings({ DB: database.db }).bindings);

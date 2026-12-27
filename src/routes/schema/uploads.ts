@@ -4,12 +4,22 @@ import type { PublicCommentNode, PublicSubmissionImage } from "@/repositories/su
 import { MAX_ATTACHMENTS } from "@/services/ugc/contract/attachmentLimits";
 import { attachmentSchema } from "@/services/ugc/contract/commentAttachment";
 import { commentContentSchema } from "@/services/ugc/contract/commentContent";
+import {
+  DEFAULT_MARKER_IMAGE_LIMIT,
+  MAX_MARKER_IMAGE_LIMIT,
+} from "@/services/ugc/contract/imageLimits";
 
 export const imagesQuerySchema = z.object({
   markerId: z.string().min(1).max(128).optional(),
   markerIds: z.string().max(4000).optional(),
   scope: z.enum(["test", "prod"]).optional(),
-  limit: z.coerce.number().int().min(1).max(24).optional(),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_MARKER_IMAGE_LIMIT)
+    .optional()
+    .describe(`Images per marker per section. Defaults to ${DEFAULT_MARKER_IMAGE_LIMIT}.`),
   publicOnly: z.enum(["1"]).optional(),
 });
 
