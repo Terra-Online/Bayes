@@ -225,6 +225,44 @@ export function getImageUploadConfig(
   };
 }
 
+export type TranslationLookupConfig = Pick<
+  RuntimeConfig["googleTranslate"],
+  "glossary" | "glossaryVersion" | "glossaryLanguages" | "allowedLanguages"
+>;
+
+export function getTranslationLookupConfig(env: Bindings): TranslationLookupConfig {
+  return {
+    glossary: env.GOOGLE_TRANSLATE_GLOSSARY?.trim() || undefined,
+    glossaryVersion: normalizeCacheVersion(
+      env.GOOGLE_TRANSLATE_GLOSSARY_VERSION,
+      DEFAULT_GOOGLE_TRANSLATE_GLOSSARY_VERSION,
+    ),
+    glossaryLanguages: parseCsvSet(
+      env.GOOGLE_TRANSLATE_GLOSSARY_LANGUAGES,
+      DEFAULT_GOOGLE_TRANSLATE_GLOSSARY_LANGUAGES,
+    ),
+    allowedLanguages: parseCsvSet(
+      env.GOOGLE_TRANSLATE_ALLOWED_LANGUAGES,
+      DEFAULT_GOOGLE_TRANSLATE_ALLOWED_LANGUAGES,
+    ),
+  };
+}
+
+export function getGoogleTranslateConfig(env: Bindings): RuntimeConfig["googleTranslate"] {
+  return {
+    clientEmail: env.GOOGLE_TRANSLATE_CLIENT_EMAIL?.trim() || undefined,
+    privateKey: normalizePrivateKey(env.GOOGLE_TRANSLATE_PRIVATE_KEY),
+    projectId: env.GOOGLE_TRANSLATE_PROJECT_ID?.trim() || undefined,
+    location: env.GOOGLE_TRANSLATE_LOCATION?.trim() || DEFAULT_GOOGLE_TRANSLATE_LOCATION,
+    ...getTranslationLookupConfig(env),
+    fetchProxyUrl: normalizeLocalProxyUrl(env.GOOGLE_TRANSLATE_FETCH_PROXY_URL),
+  };
+}
+
+export function isCommentTranslationPrewarmEnabled(env: Bindings): boolean {
+  return parseBoolean(env.ENABLE_COMMENT_TRANSLATION_PREWARM, false);
+}
+
 export function getRuntimeConfig(env: Bindings): RuntimeConfig {
   const localAutoApprove = (env.LOCAL_UPLOAD_AUTO_APPROVE ?? "").trim().toLowerCase();
 
@@ -248,26 +286,7 @@ export function getRuntimeConfig(env: Bindings): RuntimeConfig {
       env.SURGE_BACKOFF_MULTIPLIER,
       DEFAULT_SURGE_BACKOFF_MULTIPLIER,
     ),
-    commentTranslationPrewarmEnabled: parseBoolean(env.ENABLE_COMMENT_TRANSLATION_PREWARM, false),
-    googleTranslate: {
-      clientEmail: env.GOOGLE_TRANSLATE_CLIENT_EMAIL?.trim() || undefined,
-      privateKey: normalizePrivateKey(env.GOOGLE_TRANSLATE_PRIVATE_KEY),
-      projectId: env.GOOGLE_TRANSLATE_PROJECT_ID?.trim() || undefined,
-      location: env.GOOGLE_TRANSLATE_LOCATION?.trim() || DEFAULT_GOOGLE_TRANSLATE_LOCATION,
-      glossary: env.GOOGLE_TRANSLATE_GLOSSARY?.trim() || undefined,
-      glossaryVersion: normalizeCacheVersion(
-        env.GOOGLE_TRANSLATE_GLOSSARY_VERSION,
-        DEFAULT_GOOGLE_TRANSLATE_GLOSSARY_VERSION,
-      ),
-      glossaryLanguages: parseCsvSet(
-        env.GOOGLE_TRANSLATE_GLOSSARY_LANGUAGES,
-        DEFAULT_GOOGLE_TRANSLATE_GLOSSARY_LANGUAGES,
-      ),
-      allowedLanguages: parseCsvSet(
-        env.GOOGLE_TRANSLATE_ALLOWED_LANGUAGES,
-        DEFAULT_GOOGLE_TRANSLATE_ALLOWED_LANGUAGES,
-      ),
-      fetchProxyUrl: normalizeLocalProxyUrl(env.GOOGLE_TRANSLATE_FETCH_PROXY_URL),
-    },
+    commentTranslationPrewarmEnabled: isCommentTranslationPrewarmEnabled(env),
+    googleTranslate: getGoogleTranslateConfig(env),
   };
 }

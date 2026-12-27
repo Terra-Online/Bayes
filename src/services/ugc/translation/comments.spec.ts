@@ -106,6 +106,107 @@ function translate(
 }
 
 describe("translation reuse across glossary revisions", () => {
+  it("serves cached-only reads without looking up provider credentials", async () => {
+    insertCachedTranslation();
+    Object.defineProperty(env, "GOOGLE_TRANSLATE_PRIVATE_KEY", {
+      get() {
+        throw new Error("Unexpected provider credential read");
+      },
+    });
+    const stored = await translate(undefined, true);
+    expect(stored.items[0]).toMatchObject({
+      translatedContent: "Historical translation",
+      cached: true,
+    });
+    expect(await translate(undefined, true)).toEqual(stored);
+    expect(providerFetch).not.toHaveBeenCalled();
+  });
+  it("finishes both KV repairs before looking up the next distinct visible text", async () => {
+    const key = insertCachedTranslation();
+    const duplicate = insertSubmission(database.sqlite, {
+      id: "duplicate",
+      userId: "author",
+      content,
+    });
+    insertSubmission(database.sqlite, { id: "uncached", userId: "author" });
+    const events: string[] = [];
+    database.hooks.beforeQuery = (sql) => {
+      events.push(sql.includes("ugc_text_translations") ? "translation" : "visibility");
+    };
+    const originalGet = env.OEM_KV!.get;
+    const originalPut = env.OEM_KV!.put;
+    env.OEM_KV = {
+      get: async (cacheKey: string) => {
+        events.push("read");
+        return originalGet(cacheKey);
+      },
+      put: async (cacheKey: string, value: string) => {
+        await originalPut(cacheKey, value);
+        events.push(cacheKey === key ? "translation written" : "pointer written");
+      },
+    } as unknown as KVNamespace;
+    const { items } = await translateVisibleComments(env, {
+      commentIds: [" duplicate ", "missing", "uncached", "", "comment", "duplicate"],
+      targetLanguage: "en-US",
+      cachedOnly: true,
+    });
+    expect(events).toEqual([
+      "visibility",
+      "read",
+      "translation",
+      "translation written",
+      "pointer written",
+      "read",
+      "translation",
+      "read",
+      "translation",
+    ]);
+    expect(items.map(({ commentId }) => commentId)).toEqual([
+      "duplicate",
+      "missing",
+      "uncached",
+      "comment",
+    ]);
+    expect(items[0]).toMatchObject({ cached: true, snapshotId: duplicate.snapshotId });
+    expect(items[1]).toMatchObject({ error: "COMMENT_NOT_TRANSLATABLE" });
+    expect(items[1]).not.toHaveProperty("snapshotId");
+    expect(items[2]).toMatchObject({ error: "TRANSLATION_CACHE_MISS" });
+    items[0]!.translatedContent = "edited locally";
+    expect(items[3]).toMatchObject({
+      translatedContent: "Historical translation",
+      snapshotId: "snapshot-comment",
+    });
+    expect(providerFetch).not.toHaveBeenCalled();
+  });
+
+  it("stops later group lookups when an earlier D1 read fails", async () => {
+    insertSubmission(database.sqlite, { id: "later", userId: "author" });
+    database.hooks.beforeQuery = (sql) => {
+      if (sql.includes("ugc_text_translations")) {
+        throw new Error("unavailable");
+      }
+    };
+    await expect(
+      translateVisibleComments(env, { commentIds: ["comment", "later"], targetLanguage: "en" }),
+    ).rejects.toThrow("unavailable");
+    expect(env.OEM_KV!.get).toHaveBeenCalledTimes(1);
+    expect(providerFetch).not.toHaveBeenCalled();
+  });
+
+  it("checks visibility and returns results for the same first 100 distinct nonempty IDs", async () => {
+    const ids = Array.from({ length: 100 }, (_, index) => "missing-" + index);
+    const { items } = await translateVisibleComments(env, {
+      commentIds: [" ", " missing-0 ", ...ids, "comment"],
+      targetLanguage: "en",
+      cachedOnly: true,
+    });
+    expect(items.map(({ commentId }) => commentId)).toEqual(ids);
+    expect(database.queries).toHaveLength(1);
+    expect(database.queries[0]!.values).toEqual(ids);
+    expect(env.OEM_KV!.get).not.toHaveBeenCalled();
+    expect(providerFetch).not.toHaveBeenCalled();
+  });
+
   it.each([
     [undefined, false],
     [undefined, true],

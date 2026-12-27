@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 
-import { getRuntimeConfig, getUgcReadConfig } from "@/lib/config";
+import { getUgcReadConfig } from "@/lib/config";
 import { ApiError } from "@/lib/errors";
 import { rateLimit } from "@/middleware/rate-limit";
 import { readPublicImagesFromWorkersCache } from "@/publicRead/client/client";
@@ -11,14 +11,10 @@ import {
   listActiveImagesByMarker,
   listUserImagesByMarker,
 } from "@/repositories/submission/listImages";
-import {
-  operation,
-  sessionSecurity,
-  optionalSessionSecurity,
-  jsonResponse,
-} from "@/routes/openapi/operation";
+import { sessionSecurity, optionalSessionSecurity, jsonResponse } from "@/routes/openapi/operation";
 import * as docs from "@/routes/schema/uploads";
 import { imageQuerySchema, imagesQuerySchema } from "@/routes/schema/uploads";
+import { queryOperation, type QueryDomain } from "@/routes/ugc/queryOperation";
 import { readImageViewerFeed } from "@/services/ugc/read/feeds";
 import { readImageSections } from "@/services/ugc/read/imageSections";
 import type { AppEnv } from "@/types/app";
@@ -28,12 +24,13 @@ import { imageListRateLimit, parseImageListAccess, requireActiveUser } from "./m
 import { imageSectionsResponse, publicReadResponse, viewerReadResponse } from "./responses";
 import { resolveImageScope, resolvePrivateAssetBaseUrl, resolvePublicAssetBaseUrl } from "./scope";
 
-export function createRoutes() {
+export function createRoutes(domain: QueryDomain) {
+  const read = queryOperation(domain);
   return (
     new Hono<AppEnv<{ requestId: string }>>()
       .get(
         "/images/mine",
-        operation("listMyImages", "Images", "List own images by marker", {
+        read("images/mine", "listMyImages", "Images", "List own images by marker", {
           errors: [429, 503],
           security: sessionSecurity,
           query: docs.imagesQuerySchema,
@@ -82,7 +79,7 @@ export function createRoutes() {
       // Keep after /images/mine so "mine" is not treated as an image ID.
       .get(
         "/images/:id",
-        operation("getImage", "Images", "Read a public image", {
+        read("images/{id}", "getImage", "Images", "Read a public image", {
           errors: [404, 429, 503],
           security: optionalSessionSecurity,
           query: docs.imageQuerySchema,
@@ -105,7 +102,7 @@ export function createRoutes() {
             );
           }
 
-          const config = getRuntimeConfig(c.env);
+          const config = getUgcReadConfig(c.env);
           const scope = resolveImageScope(c.req.raw, config.ugcUploadPathPrefix, parsed.data.scope);
           const identity = await getOptionalAuthIdentity(c.env, {
             cookie: c.req.header("cookie"),
@@ -128,7 +125,7 @@ export function createRoutes() {
       )
       .get(
         "/images",
-        operation("listImages", "Images", "List images by marker", {
+        read("images", "listImages", "Images", "List images by marker", {
           errors: [401, 403, 429, 503],
           security: optionalSessionSecurity,
           query: docs.imageListQuerySchema,
@@ -189,10 +186,13 @@ export function createRoutes() {
             return imageSectionsResponse(result, c.get("requestId"));
           }
 
-          const credentials = {
-            cookie: c.req.header("cookie"),
-            authorization: c.req.header("authorization"),
-          };
+          const publicOnly = parsed.data.publicOnly === "1";
+          const credentials = publicOnly
+            ? {}
+            : {
+                cookie: c.req.header("cookie"),
+                authorization: c.req.header("authorization"),
+              };
           if (detail) {
             const identity = await getOptionalAuthIdentity(c.env, credentials);
             const items = await listActiveImagesByMarker(c.env.DB, {
@@ -213,7 +213,6 @@ export function createRoutes() {
             assetBaseUrl,
           });
 
-          const publicOnly = parsed.data.publicOnly === "1";
           if (publicOnly || !hasAuthCredentials(credentials)) {
             return publicReadResponse(await publicResponsePromise, publicOnly);
           }

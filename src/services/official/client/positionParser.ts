@@ -101,12 +101,13 @@ export function normalizeEndfieldPositionData(value: unknown): EndfieldPositionD
   }
   const candidate = value as Partial<EndfieldPositionData>;
   const pos = candidate.pos;
-  const x = normalizeCoordinate((pos as { x?: unknown } | undefined)?.x);
-  const y = normalizeCoordinate((pos as { y?: unknown } | undefined)?.y, 0);
-  const z = normalizeCoordinate((pos as { z?: unknown } | undefined)?.z);
+  if (!pos || typeof pos !== "object") {
+    return null;
+  }
+  const x = normalizeCoordinate(pos.x);
+  const y = normalizeCoordinate(pos.y, 0);
+  const z = normalizeCoordinate(pos.z);
   if (
-    !pos ||
-    typeof pos !== "object" ||
     x === null ||
     y === null ||
     z === null ||

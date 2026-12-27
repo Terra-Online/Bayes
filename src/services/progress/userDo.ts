@@ -1,7 +1,6 @@
 import { sha256Hex } from "@/lib/crypto";
 import { ApiError } from "@/lib/errors";
 import { toApiError } from "@/middleware/error-handler";
-import { getUserByUid } from "@/repositories/users";
 
 import { loadArchiveProgressManifest, type RegisteredArchiveManifest } from "./archiveManifest";
 import {
@@ -43,7 +42,7 @@ import {
   type PublicProgressState,
 } from "./model";
 import { drainUserProgressStatsOutbox } from "./outbox";
-import { commitProgressSync, readProgressSyncInput } from "./repository";
+import { commitProgressSync, readProgressSyncInput, readUserProgress } from "./repository";
 import { errorResponse, jsonResponse } from "./responses";
 
 type NormalizedSyncPatch = {
@@ -271,7 +270,7 @@ export class OEMUserDO {
           readHistory(
             this.env,
             uid,
-            await getUserByUid(this.env.DB, uid),
+            await readUserProgress(this.env.DB, uid),
             url.searchParams.get("version"),
           ),
         );
@@ -397,7 +396,7 @@ export class OEMUserDO {
 
     const bytes = normalizeBitmapBytes(progress.marker, manifest.pointCount, manifest.bitsPerPoint);
     const pointIds = pointIdsFromBitmap(bytes, manifest);
-    if (!activeManifest) {
+    if (!activeManifest || activeManifest === manifest) {
       return publicProgressState(progress, pointIds, [...retained]);
     }
 
@@ -415,7 +414,7 @@ export class OEMUserDO {
   }
 
   private async handleState(uid: string, manifest: RegisteredManifest): Promise<Response> {
-    const user = await this.runExclusive(() => getUserByUid(this.env.DB, uid));
+    const user = await this.runExclusive(() => readUserProgress(this.env.DB, uid));
     const progress = progressStateFromUser(user);
     return jsonResponse({
       progress: await this.publicProgress(progress, manifest, user?.progressRetainedPointIds),
@@ -427,13 +426,13 @@ export class OEMUserDO {
     retainedPointIds: string[],
     targetManifest: RegisteredManifest,
   ): Promise<PreparedProgress> {
-    const retained = new Set(normalizeRetainedPointIds(retainedPointIds));
-
+    // mapUserProgress already normalized retained IDs. Only migration needs
+    // to merge retired IDs into that list.
     if (isEmptyProgress(progress)) {
       return {
         progress,
         bytes: emptyBitmapBytes(targetManifest.pointCount, targetManifest.bitsPerPoint),
-        retainedPointIds: [...retained],
+        retainedPointIds,
         migrated: false,
       };
     }
@@ -452,11 +451,12 @@ export class OEMUserDO {
           targetManifest.pointCount,
           targetManifest.bitsPerPoint,
         ),
-        retainedPointIds: [...retained],
+        retainedPointIds,
         migrated: false,
       };
     }
 
+    const retained = new Set(retainedPointIds);
     const sourceManifest = await loadProgressManifest(this.env, progress.markerIndexHash);
     if (!sourceManifest) {
       throw new ApiError(
@@ -630,14 +630,15 @@ export class OEMUserDO {
       pointCount: manifest.pointCount,
     });
 
-    const nextRetainedPointIds = normalizeRetainedPointIds([...retainedPointIds]);
-    const retainedChanged = !areStringArraysEqual(
-      normalizeRetainedPointIds(user.progressRetainedPointIds),
-      nextRetainedPointIds,
-    );
+    const nextRetainedPointIds = retainedPointIds.size
+      ? normalizeRetainedPointIds([...retainedPointIds])
+      : [];
     const progressChanged = prepared.migrated || prepared.progress.checksum !== computedChecksum;
 
-    if (!progressChanged && !retainedChanged) {
+    if (
+      !progressChanged &&
+      areStringArraysEqual(user.progressRetainedPointIds, nextRetainedPointIds)
+    ) {
       const responseJson = JSON.stringify({
         ok: true,
         progress: await this.publicProgress(prepared.progress, manifest, nextRetainedPointIds),
@@ -710,7 +711,7 @@ export class OEMUserDO {
       nextRetainedPointIds,
       manifest,
     );
-    await commitProgressSync(this.env.DB, {
+    const committedHead = await commitProgressSync(this.env.DB, {
       history: {
         previous: current,
         previousRetained: user.progressRetainedPointIds,
@@ -745,7 +746,7 @@ export class OEMUserDO {
       },
       statsEvent,
     });
-    this.state.waitUntil(drainUserProgressStatsOutbox(this.env, uid));
+    this.state.waitUntil(drainUserProgressStatsOutbox(this.env, uid, undefined, committedHead));
     return new Response(responseJson, {
       headers: { "content-type": "application/json; charset=utf-8" },
     });

@@ -16,7 +16,11 @@ function partialReadHeaders<T>(result: PublicReadSuccess<T>): Record<string, str
     : {};
 }
 
-export function publicReadResponse<T>(result: PublicReadResult<T>, publicOnly = false): Response {
+export function publicReadResponse<T>(
+  result: PublicReadResult<T>,
+  publicOnly = false,
+  hasItems = result.ok && result.payload.items.length > 0,
+): Response {
   if (!result.ok) {
     const { code, message, status } = result.error;
     return new Response(JSON.stringify({ code, message }), {
@@ -28,7 +32,6 @@ export function publicReadResponse<T>(result: PublicReadResult<T>, publicOnly = 
       },
     });
   }
-  const hasItems = result.payload.items.length > 0;
   let cacheControl = "private, no-store";
   if (publicOnly && !result.payload.partial) {
     if (result.kind === "image") {

@@ -46,6 +46,16 @@ describe("frozen heatmap grid", () => {
     expect(cellObservation({ ...position, pos: { ...position.pos, x: -10_000 } })).toBeUndefined();
   });
 
+  it("resolves outdoor overlap before checking the map and the selected level bounds", () => {
+    const observe = (x: number, z: number) =>
+      cellObservation({ mapId: "map02", levelId: "", isOnline: true, pos: { x, y: 400, z } });
+    // Level 11 beats level 4 on clearance. The next point belongs to three polygons.
+    expect(observe(-1880, -1500)?.cell).toEqual({ scene: "map02_lv011", cx: -940, cz: -750 });
+    expect(observe(-670, -950)?.cell).toEqual({ scene: "map02_lv001", cx: -335, cz: -475 });
+    // The only matching polygon is indie_dg016, which needs an explicit level.
+    expect(observe(360, 680)).toBeUndefined();
+  });
+
   it("keeps the same XZ on the separate authored tiers of Si’s Painting", () => {
     const position = {
       mapId: "map02",
@@ -54,6 +64,7 @@ describe("frozen heatmap grid", () => {
       pos: { x: 910, y: 297, z: 1138 },
     };
     expect(cellObservation(position)?.cell).toEqual({ scene: "map02_lv010.f2", cx: 455, cz: 569 });
+    expect(cellObservation({ ...position, levelId: "" })).toEqual(cellObservation(position));
     expect(cellObservation({ ...position, pos: { ...position.pos, y: 269 } })?.cell).toEqual({
       scene: "map02_lv010.f1",
       cx: 455,

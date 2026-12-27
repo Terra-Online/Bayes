@@ -704,6 +704,36 @@ it("discards a fresh position and ticket if the active role changes during ticke
   expect(gameFetch).toHaveBeenCalledOnce();
 });
 
+it("rechecks the active role without rereading credentials or caching position refusals", async () => {
+  database.queries.length = 0;
+  gameFetch
+    .mockResolvedValueOnce(Response.json({ code: 1006 }))
+    .mockResolvedValueOnce(Response.json({ code: 0, data: position }));
+  const refused = await request("?binding=1&socket_ticket=1");
+  expect(refused.status).toBe(401);
+  expect(await refused.json()).toMatchObject({
+    code: "ENDFIELD_POSITION_UNAVAILABLE",
+    details: { upstreamCode: 1006 },
+  });
+  expect(gameFetch).toHaveBeenCalledTimes(1);
+  const retry = await request("?binding=1&socket_ticket=1");
+  expect(retry.status).toBe(200);
+  expect(await retry.json()).toMatchObject({
+    data: position,
+    binding: { enabled: true, nickname: "Explorer", serverName: "Talos", bindingVersion: 1 },
+    socketTicket: expect.any(String),
+  });
+  expect(gameFetch).toHaveBeenCalledTimes(2);
+  // One selection check on rejection, then before and after issuing the ticket.
+  const checks = database.queries.filter(({ sql }) =>
+    sql.trim().endsWith("FROM endfield_bindings WHERE uid = ?1"),
+  );
+  expect(checks).toHaveLength(3);
+  for (const { sql } of checks) {
+    expect(sql).not.toMatch(/\*|_enc\b|device_profile/);
+  }
+});
+
 it("reports a binding mismatch when the old role's terminal 401 arrives after a switch", async () => {
   gameFetch.mockImplementationOnce(async () => {
     await replaceActiveBinding();
@@ -1075,7 +1105,7 @@ it("preserves caller abort over a late missing-binding mismatch", async () => {
   let intercepted = false;
   vi.spyOn(env.DB, "prepare").mockImplementation((sql) => {
     const stmt = prepare(sql);
-    if (!intercepted && sql.trim() === "SELECT * FROM endfield_bindings WHERE uid = ?1") {
+    if (!intercepted && sql.trim().endsWith("FROM endfield_bindings WHERE uid = ?1")) {
       intercepted = true;
       const originalBind = stmt.bind.bind(stmt);
       stmt.bind = (...values: unknown[]) => {

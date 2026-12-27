@@ -148,7 +148,9 @@ export function mapUserProgress(row: Record<string, unknown>): UserProgressRecor
   };
 }
 
-function mapUser(row: Record<string, unknown>): UserRecord {
+type SessionProfile = Omit<UserRecord, keyof UserProgressRecord>;
+
+function mapProfile(row: Record<string, unknown>): SessionProfile {
   const role = normalizeRole(row.role);
   const points = Number(row.points ?? 0);
   const karmaFromDb = Number(row.karma);
@@ -163,12 +165,15 @@ function mapUser(row: Record<string, unknown>): UserRecord {
     avt: Number(row.avt ?? 0),
     nickname: String(row.nickname),
     nicknameConfirmed: Number(row.nickname_confirmed ?? 0) === 1,
-    ...mapUserProgress(row),
     points,
     karma,
     createdAt: String(row.created_at),
     lastActive: String(row.last_active),
   };
+}
+
+function mapUser(row: Record<string, unknown>): UserRecord {
+  return { ...mapProfile(row), ...mapUserProgress(row) };
 }
 
 export async function getUserByUid(db: D1Database, uid: string): Promise<UserRecord | null> {
@@ -247,15 +252,20 @@ export async function createUser(db: D1Database, input: CreateUserInput): Promis
   throw new Error("Unable to allocate a unique default nickname.");
 }
 
-export async function readSessionUser(db: D1Database, id: string): Promise<UserRecord> {
-  const user = await getUserByUid(db, id);
-  if (!user) {
+// Keep the business read after session verification. It must observe role changes
+// and update activity, but never needs the progress bitmap or retained point IDs.
+const profileColumns =
+  "id, uid_number, uid_suffix, email, role, avt, nickname, nickname_confirmed, points, karma, created_at, last_active";
+
+export async function readSessionUser(db: D1Database, id: string): Promise<SessionProfile> {
+  const profile = await db
+    .prepare(`SELECT ${profileColumns} FROM users WHERE id = ?1 LIMIT 1`)
+    .bind(id)
+    .first<Record<string, unknown>>();
+  if (!profile) {
     throw new Error("Authenticated user is missing from users.");
   }
-  return refreshUserActivity(db, user);
-}
-
-async function refreshUserActivity(db: D1Database, user: UserRecord): Promise<UserRecord> {
+  const user = mapProfile(profile);
   const lastActive = Date.parse(
     user.lastActive.includes("T") ? user.lastActive : `${user.lastActive.replace(" ", "T")}Z`,
   );
@@ -265,10 +275,10 @@ async function refreshUserActivity(db: D1Database, user: UserRecord): Promise<Us
   const row = await db
     .prepare(`UPDATE users SET last_active = CURRENT_TIMESTAMP
     WHERE id = ?1 AND (datetime(last_active) IS NULL OR datetime(last_active) <= datetime('now', '-1 hour'))
-    RETURNING *`)
+    RETURNING ${profileColumns}`)
     .bind(user.uid)
     .first<Record<string, unknown>>();
-  return row ? mapUser(row) : user;
+  return row ? mapProfile(row) : user;
 }
 
 export async function saveUserProfile(

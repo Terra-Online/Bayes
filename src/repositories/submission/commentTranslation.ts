@@ -21,7 +21,8 @@ export async function getPublicTranslationTarget(
   snapshotId?: string,
 ): Promise<PublicTranslationTarget | null> {
   const row = await db
-    .prepare(`SELECT s.*, u.id AS submitter_uid,
+    .prepare(`SELECT s.id, s.kind, s.poi_id, s.poi_hash, s.poi_type, s.snapshot_id,
+    s.user_id, s.content, u.id AS submitter_uid,
     u.uid_number AS user_uid_number, u.uid_suffix AS user_uid_suffix,
     u.role AS user_role, u.karma AS user_karma, u.nickname AS user_nickname, u.avt AS user_avt
     FROM v_ugc_public_submissions s JOIN users u ON u.id=s.user_id
@@ -55,11 +56,25 @@ export async function getPublicTranslationTarget(
   };
 }
 
+export function normalizeTranslationCommentIds(ids: string[]): string[] {
+  const uniqueIds = new Set<string>();
+  for (const raw of ids) {
+    const id = raw.trim();
+    if (id) {
+      uniqueIds.add(id);
+      if (uniqueIds.size === 100) {
+        break;
+      }
+    }
+  }
+  return [...uniqueIds];
+}
+
 export async function getVisibleCommentsByIds(
   db: D1Database,
   ids: string[],
 ): Promise<Array<Pick<SubmissionRecord, "id" | "snapshotId" | "content">>> {
-  const uniqueIds = [...new Set(ids.map((id) => id.trim()).filter(Boolean))].slice(0, 100);
+  const uniqueIds = normalizeTranslationCommentIds(ids);
   if (uniqueIds.length === 0) {
     return [];
   }

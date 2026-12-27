@@ -2,10 +2,11 @@ import { Buffer } from "node:buffer";
 
 import type { CollectionAccount } from "@/repositories/progressCollection";
 import {
-  checksumProgressBitmap,
+  createProgressBitmapChecksum,
   expectedBitmapBytes,
   getBitmapBit,
 } from "@/services/progress/bitmap";
+import { indexManifestIds } from "@/services/progress/manifestIndex";
 
 export const DAY_MS = 86_400_000;
 export const PUBLIC_COHORT = "region-family-v1";
@@ -69,31 +70,43 @@ export function collectionIndex(groups: CollectionGroup[]) {
   return { ids, bands, bandCount: bandIndex.size, families, familyCount: familyIndex.size };
 }
 
-export function projectCollection(ids: string[], source: string[]) {
-  const positions = new Map(source.map((id, i) => [id, i]));
-  return Int32Array.from(ids, (id) => positions.get(id) ?? -1);
+export function projectCollection(
+  ids: readonly string[],
+  source: readonly string[] | ReadonlyMap<string, number>,
+) {
+  const positions = "get" in source ? source : indexManifestIds(source);
+  const projection = new Int32Array(ids.length);
+  for (let i = 0; i < ids.length; i++) {
+    projection[i] = positions.get(ids[i]) ?? -1;
+  }
+  return projection;
 }
 
-export async function checkedBitmap(row: CollectionAccount, size: number) {
-  const bytes = Buffer.from(row.marker, "base64");
+export function createCollectionBitmapReader(hash: string, size: number) {
+  const checksum = createProgressBitmapChecksum({
+    markerIndexHash: hash,
+    pointCount: size,
+    formatVersion: 1,
+    bitsPerPoint: 1,
+  });
   const padding = size % 8;
-  if (
-    row.bits !== 1 ||
-    row.format !== 1 ||
-    row.size !== size ||
-    bytes.length !== expectedBitmapBytes(size, 1) ||
-    bytes.toString("base64") !== row.marker ||
-    (padding && bytes[bytes.length - 1] >> padding) ||
-    (await checksumProgressBitmap(bytes, {
-      markerIndexHash: row.hash,
-      pointCount: size,
-      formatVersion: 1,
-      bitsPerPoint: 1,
-    })) !== row.checksum
-  ) {
-    throw new Error("Inconsistent collection source bitmap");
-  }
-  return bytes;
+  const length = expectedBitmapBytes(size, 1);
+  return async (row: Omit<CollectionAccount, "marker">, marker: string) => {
+    const bytes = Buffer.from(marker, "base64");
+    if (
+      row.hash !== hash ||
+      row.bits !== 1 ||
+      row.format !== 1 ||
+      row.size !== size ||
+      bytes.length !== length ||
+      bytes.toString("base64") !== marker ||
+      (padding && bytes[bytes.length - 1] >> padding) ||
+      (await checksum(bytes)) !== row.checksum
+    ) {
+      throw new Error("Inconsistent collection source bitmap");
+    }
+    return bytes;
+  };
 }
 
 export function createCollectionAccumulator(groups: CollectionGroup[], asOf: number) {
@@ -102,43 +115,99 @@ export function createCollectionAccumulator(groups: CollectionGroup[], asOf: num
   const counts = (): Counts => ({ marked: empty(), eligible: empty() });
   const cohorts: Cohorts = { all: counts(), recent: counts(), peers: counts(), regional: counts() };
   const { all, recent, peers, regional } = cohorts;
-  const selected = new Uint8Array(ids.length);
+  // Once a group passes its threshold all of its marked points qualify.
+  // Remember only the first few targets in case the account stops at the threshold.
+  const firstInFamily = new Uint32Array(familyCount);
+  const firstInBand = new Uint32Array(bandCount * 3);
   const totals = new Uint32Array(bandCount);
   const familyTotals = new Uint32Array(familyCount);
   const segments = { empty: 0, archivesOnly: 0, otherOnly: 0, mixed: 0 };
   const archives = groups.flatMap((g) => g.pointIds.map(() => g.category === "archives"));
+  // Every account on a manifest has the same set of possible observations.
+  // Accumulate eligibility once per band/family, then expand it at publication.
+  const manifests = new Map<Int32Array, ReturnType<typeof newManifest>>();
+  const loneFamilyMarks = empty();
+  const belowPeerThreshold = empty();
+  const atPeerThreshold = empty();
+  // Client manifests can be much larger than the publication catalog. Bound
+  // the extra reverse indices across the whole scan, even with many versions.
+  let remainingIndexBytes = 2 * 1024 * 1024;
+  function newManifest(projection: Int32Array, byteLength: number) {
+    const slots = byteLength * 8;
+    let targets: Int32Array | undefined;
+    if (slots <= 4 * ids.length && slots * Int32Array.BYTES_PER_ELEMENT <= remainingIndexBytes) {
+      targets = new Int32Array(slots).fill(-1);
+      remainingIndexBytes -= targets.byteLength;
+      for (let i = 0; i < ids.length; i++) {
+        if (projection[i] >= 0) {
+          targets[projection[i]] = i;
+        }
+      }
+    }
+    return {
+      targets,
+      accounts: 0,
+      recent: 0,
+      bands: Array<number>(bandCount).fill(0),
+      families: Array<number>(familyCount).fill(0),
+    };
+  }
   let accounts = 0,
     recentAccounts = 0;
   function observe(projection: Int32Array, bytes: Uint8Array, lastAt: number | null) {
+    let manifest = manifests.get(projection);
+    if (!manifest) {
+      manifest = newManifest(projection, bytes.length);
+      manifests.set(projection, manifest);
+    }
     const active = lastAt !== null && lastAt >= asOf - 30 * DAY_MS && lastAt <= asOf;
     accounts++;
+    manifest.accounts++;
     if (active) {
       recentAccounts++;
+      manifest.recent++;
     }
     totals.fill(0);
     familyTotals.fill(0);
     let hasArchive = false,
       hasOther = false;
-    for (let i = 0; i < ids.length; i++) {
-      const index = projection[i];
-      if (index < 0) {
-        continue;
-      }
-      const marked = Number(getBitmapBit(bytes, index));
-      selected[i] = marked;
-      all.eligible[i]++;
-      all.marked[i] += marked;
+    const { targets, families: eligibleFamilies } = manifest;
+    function mark(i: number) {
+      all.marked[i]++;
       if (active) {
-        recent.eligible[i]++;
-        recent.marked[i] += marked;
+        recent.marked[i]++;
       }
-      if (marked) {
-        totals[bands[i]]++;
-        familyTotals[families[i]]++;
-        if (archives[i]) {
-          hasArchive = true;
-        } else {
-          hasOther = true;
+      const band = bands[i],
+        family = families[i];
+      const total = ++totals[band];
+      if (total <= 3) {
+        firstInBand[band * 3 + total - 1] = i;
+      }
+      if (++familyTotals[family] === 1) {
+        firstInFamily[family] = i;
+        eligibleFamilies[family]++;
+      }
+      if (archives[i]) {
+        hasArchive = true;
+      } else {
+        hasOther = true;
+      }
+    }
+    if (targets) {
+      // Visit set bits only. A source point outside this catalog cannot qualify a peer.
+      for (let byte = 0; byte < bytes.length; byte++) {
+        for (let bits = bytes[byte]; bits; bits &= bits - 1) {
+          const bit = 31 - Math.clz32(bits & -bits);
+          const i = targets[byte * 8 + bit];
+          if (i >= 0) {
+            mark(i);
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < ids.length; i++) {
+        if (projection[i] >= 0 && getBitmapBit(bytes, projection[i])) {
+          mark(i);
         }
       }
     }
@@ -153,27 +222,49 @@ export function createCollectionAccumulator(groups: CollectionGroup[], asOf: num
     } else {
       segments.empty++;
     }
-    // Subtract the target before testing either cohort. A lone mark is
-    // evidence for its siblings but never for its own denominator.
-    for (let i = 0; i < ids.length; i++) {
-      if (projection[i] < 0) {
-        continue;
+    // At exactly one family mark or three band marks, only the unmarked
+    // siblings qualify. Remove each marked target from its own denominator.
+    for (let family = 0; family < familyCount; family++) {
+      if (familyTotals[family] === 1) {
+        loneFamilyMarks[firstInFamily[family]]++;
       }
-      if (familyTotals[families[i]] > selected[i]) {
-        regional.eligible[i]++;
-        regional.marked[i] += selected[i];
+    }
+    for (let band = 0; band < bandCount; band++) {
+      const total = totals[band];
+      if (total >= 3) {
+        manifest.bands[band]++;
       }
-      if (totals[bands[i]] - selected[i] >= 3) {
-        peers.eligible[i]++;
-        peers.marked[i] += selected[i];
+      if (total <= 3) {
+        const excluded = total === 3 ? atPeerThreshold : belowPeerThreshold;
+        for (let j = 0; j < total; j++) {
+          excluded[firstInBand[band * 3 + j]]++;
+        }
       }
     }
   }
   function finish() {
     const points: [string, number, number][] = [];
+    for (const cohort of [all, recent, peers, regional]) {
+      cohort.eligible.fill(0);
+    }
+    for (const [projection, manifest] of manifests) {
+      for (let i = 0; i < ids.length; i++) {
+        if (projection[i] >= 0) {
+          all.eligible[i] += manifest.accounts;
+          recent.eligible[i] += manifest.recent;
+          peers.eligible[i] += manifest.bands[bands[i]];
+          regional.eligible[i] += manifest.families[families[i]];
+        }
+      }
+    }
     for (let i = 0; i < ids.length; i++) {
+      regional.eligible[i] -= loneFamilyMarks[i];
+      regional.marked[i] = all.marked[i] - loneFamilyMarks[i];
+      peers.eligible[i] -= atPeerThreshold[i];
+      peers.marked[i] = all.marked[i] - atPeerThreshold[i] - belowPeerThreshold[i];
       for (const cohort of [all, recent, peers, regional]) {
         if (
+          cohort.marked[i] < 0 ||
           cohort.marked[i] > cohort.eligible[i] ||
           cohort.eligible[i] > all.eligible[i] ||
           all.eligible[i] > accounts

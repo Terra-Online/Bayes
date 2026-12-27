@@ -1,6 +1,6 @@
-import type { EndfieldBindingRow } from "@/repositories/binding/types";
+import type { BindingSummaryRow } from "@/repositories/binding/types";
 
-export function publicBinding(row: EndfieldBindingRow | null) {
+export function publicBinding(row: BindingSummaryRow | null) {
   if (!row) {
     return {
       bound: false as const,
@@ -11,7 +11,7 @@ export function publicBinding(row: EndfieldBindingRow | null) {
   return boundPublicBinding(row);
 }
 
-export function boundPublicBinding(row: EndfieldBindingRow) {
+export function boundPublicBinding(row: BindingSummaryRow) {
   return {
     bound: true as const,
     enabled: row.status === "enabled",

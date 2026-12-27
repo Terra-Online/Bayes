@@ -53,7 +53,7 @@ export async function getPublicCommentContextById(
          (SELECT COUNT(*) FROM ugc_submission_flags WHERE submission_id = path.id AND active = 1) AS flag_count,
          COALESCE((
            SELECT SUM(value)
-           FROM ugc_submission_votes
+           FROM ugc_submission_votes INDEXED BY sqlite_autoindex_ugc_submission_votes_1
            WHERE submission_id = path.id AND active = 1
          ), 0) AS score,
          (SELECT COUNT(*)
@@ -157,7 +157,7 @@ export async function getPublicCommentContextById(
          meta.depth_truncated,
          COALESCE((
            SELECT SUM(value)
-           FROM ugc_submission_votes
+           FROM ugc_submission_votes INDEXED BY sqlite_autoindex_ugc_submission_votes_1
            WHERE submission_id = reply.id AND active = 1
          ), 0) AS score,
          (SELECT COUNT(*)

@@ -5,6 +5,7 @@ import { publicReadResponse } from "@/routes/uploads/responses";
 import { createMockBindings } from "@/test/bindings";
 import { createTestDatabase, type TestDatabase } from "@/test/database/createTestDatabase";
 import { insertCommentSnapshot } from "@/test/fixtures/commentSnapshots";
+import { insertImageSnapshot } from "@/test/fixtures/imageSnapshots";
 import { insertSubmission } from "@/test/fixtures/submissions";
 import { insertUser } from "@/test/fixtures/users";
 import type { Bindings } from "@/types/app";
@@ -50,6 +51,48 @@ afterEach(async () => {
 });
 
 describe("bounded public reads", () => {
+  it("caches only the preview winner separately and invalidates it with the full gallery", async () => {
+    const origin = new PublicReadCache(context, createMockBindings({ DB: database.db }).bindings);
+    insertUser(database.sqlite, { uid: "author" });
+    for (let i = 0; i < 7; i++) {
+      insertImageSnapshot(database.sqlite, {
+        id: "i" + i,
+        markerId: "m",
+        userId: "author",
+        createdAt: `2026-11-0${i + 1} 00:00:00`,
+      });
+    }
+    const base =
+      "https://public-read-cache.internal/images?markerId=m&namespace=prod&assetBaseUrl=https://assets.example";
+    const preview = await origin.fetch(new Request(base + "&limit=6&preview=1"));
+    const gallery = await origin.fetch(new Request(base + "&limit=24"));
+    expect(preview.headers.get("cache-tag")).toMatch(/^ugc-image:/);
+    expect(preview.headers.get("cache-tag")).toBe(gallery.headers.get("cache-tag"));
+    expect(await preview.json()).toEqual({
+      items: [{ id: "i1", markerId: "m", url: "https://assets.example/images/i1.webp" }],
+    });
+    expect(((await gallery.json()) as { items: unknown[] }).items).toHaveLength(7);
+  });
+  it("retains exact numeric cache tags across calls without sharing marker content", async () => {
+    const origin = new PublicReadCache(context, createMockBindings({ DB: database.db }).bindings);
+    const read = (id: string) =>
+      origin.fetch(
+        new Request(
+          `https://public-read-cache.internal/comments?markerId=${id}&limit=6&replyLimit=3&namespace=prod`,
+        ),
+      );
+    const first = await read("0123");
+    expect(await first.json()).toEqual({ items: [] });
+    insertUser(database.sqlite, { uid: "author" });
+    insertCommentSnapshot(database.sqlite, { id: "published", markerId: "0123", userId: "author" });
+    const second = await read("0123");
+    const distinct = await read("123");
+    expect(await second.json()).toMatchObject({ items: [{ id: "published" }] });
+    expect(await distinct.json()).toEqual({ items: [] });
+    expect(second.headers.get("cache-tag")).toEqual(first.headers.get("cache-tag"));
+    expect(second.headers.get("cache-tag")).not.toEqual(distinct.headers.get("cache-tag"));
+  });
+
   it.each(["images"])("trims unused %s entries before other marker bodies finish", async (kind) => {
     let finishSlow!: () => void;
     const firstItems = [
@@ -219,7 +262,11 @@ describe("bounded public reads", () => {
         replies: [{ id: "hidden-connector", replies: [{ id: "grandchild-1" }] }],
       },
     ]);
-    expect((await read(9))[0]?.replies).toHaveLength(9);
+    const nine = await read(9);
+    expect(nine[0]?.replies).toHaveLength(9);
+    expect(nine[0]).not.toBe(tree[0]);
+    expect(nine[0]?.replies[0]).toBe(tree[0]?.replies[0]);
+    expect(tree[0]?.replies).toHaveLength(10);
     expect((await read(0))[0]).toBe(rootsOnly[0]);
     expect((await read(10))[0]).toBe(tree[0]);
     expect([...cache.keys()]).toEqual([0, 10]);
@@ -241,6 +288,19 @@ describe("bounded public reads", () => {
       partial: true,
       failedMarkerIds: ["broken"],
     });
+  });
+
+  it("keeps malformed reply trees out of successful public responses", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    mocks.fetch.mockResolvedValueOnce(Response.json({ items: [{ id: "broken", replies: {} }] }));
+    const response = await fetchPublicCommentsFromWorkersCache({
+      markerIds: ["broken"],
+      limit: 20,
+      replyLimit: 3,
+      cacheNamespace: "prod",
+    });
+    expect(response.status).toBe(502);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
   });
 
   it("limits fanout until response bodies are consumed and preserves marker order", async () => {

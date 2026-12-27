@@ -66,6 +66,7 @@ export interface Bindings {
   OPENAI_API_KEY?: string;
   SESSION_TTL_SECONDS?: string;
   PROGRESS_CACHE_TTL_SECONDS?: string;
+  PROGRESS_STATS_DELTA_WRITES?: string;
   UPLOAD_URL_TTL_SECONDS?: string;
   ALLOWED_UPLOAD_MIME?: string;
   MAX_UPLOAD_BYTES?: string;

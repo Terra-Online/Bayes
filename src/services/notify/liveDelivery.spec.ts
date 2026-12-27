@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { expect, it, vi } from "vitest";
 
 import { onAppError } from "@/middleware/error-handler";
-import { getNotificationById } from "@/repositories/notifications";
+import { getLiveNotification, getNotificationById } from "@/repositories/notifications";
 import { createRoutes } from "@/routes/notify/createRoutes";
 import { handleNotificationLiveUpgrade } from "@/routes/notify/liveUpgrade";
 import { createMockBindings } from "@/test/bindings";
@@ -15,6 +15,28 @@ import type { AppEnv } from "@/types/app";
 // notification hydration, inbox HTTP route and authentication all execute normally.
 vi.mock("cloudflare:workers", () => ({ DurableObject: class {} }));
 import { publishNotificationsCreated } from "./live";
+
+it("keeps the notification when its recipient has no counter and never borrows a neighbor's badge", async () => {
+  const database = createTestDatabase();
+  try {
+    for (const uid of ["owner", "neighbor"]) {
+      insertAuthenticatedUser(database.sqlite, { uid });
+      insertNotification(database.sqlite, { id: uid, recipientUserId: uid });
+    }
+    database.sqlite.exec("DELETE FROM notification_counters WHERE user_id = 'owner'");
+    expect(await getLiveNotification(database.db, "owner")).toMatchObject({
+      notification: { id: "owner", recipientUserId: "owner" },
+      unread: { system: 0, community: 0, total: 0 },
+    });
+    expect(await getLiveNotification(database.db, "neighbor")).toMatchObject({
+      notification: { id: "neighbor" },
+      unread: { system: 1, community: 0, total: 1 },
+    });
+    expect(await getLiveNotification(database.db, "missing")).toBeNull();
+  } finally {
+    database.close();
+  }
+});
 
 it("rate-limits an authenticated live upgrade before opening recipient sockets", async () => {
   const database = createTestDatabase();

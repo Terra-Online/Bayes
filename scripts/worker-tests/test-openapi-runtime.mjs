@@ -43,6 +43,13 @@ try {
           const spec = await specResponse.json();
           assert.equal(spec.openapi, "3.1.0");
           assert.ok(spec.paths["/uploads/v1/comments"].post.requestBody);
+          assert.equal(spec.paths["/uploads/v1/comments"].get.deprecated, true);
+          assert.deepEqual(
+            spec.paths["/ugc/v1/comments"].get.responses,
+            spec.paths["/uploads/v1/comments"].get.responses,
+          );
+          assert.ok(spec.paths["/ugc/v1/detail"].get.responses[207]);
+          assert.deepEqual(spec.paths["/ugc/v1/previews"].get.security, []);
           assert.deepEqual(spec.paths["/auth/v1/native/authorize"].get.responses[302].headers, {
             Location: { schema: { type: "string" } },
           });

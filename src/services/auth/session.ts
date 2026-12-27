@@ -5,10 +5,10 @@ import { ApiError } from "@/lib/errors";
 import { readSessionUser, formatPublicUid } from "@/repositories/users";
 import {
   buildSessionCredentialHeaders,
-  createAuth,
   hasSessionCookie,
   hasSessionCredentials,
   sameAuthCacheEnvironment,
+  withSessionReader,
 } from "@/services/auth/betterAuth";
 import {
   getLegacyCookieExpirations,
@@ -111,49 +111,53 @@ export async function readSession(
     if (!hasSessionCredentials(env, credentials)) {
       throw new ApiError(401, "SESSION_REQUIRED", "Session is required.");
     }
-    const auth = createAuth(env);
-    const authHeaders = buildSessionCredentialHeaders(credentials);
-    const browserSession = resolveBrowserSessionHeaders(auth, authHeaders);
-    // This direct API call allows renewal. Ordinary authentication uses disableRefresh.
-    const { response: session, headers } = await auth.api.getSession({
-      headers: browserSession.headers,
-      returnHeaders: true,
-    });
-    cookies.push(...headers.getSetCookie());
-    if (!session) {
-      invalidateSessionCache(env, credentials);
-      if (resolveAuthorization(credentials)?.trim().toLowerCase().startsWith("bearer ")) {
-        throw new ApiError(401, "TOKEN_EXPIRED", "Token is expired, missing, or invalid.");
-      }
-      throw new ApiError(401, "SESSION_REQUIRED", "Session is required.");
-    }
-
-    // Use the freshly verified identity so a warm cache cannot authenticate a revoked session.
+    // A sign-out can commit while getSession is in flight. Keep its original
+    // cache generation, but start the profile's TTL only after verification.
     const lookup = beginAuthLookup(env, credentials);
-    const cachedUser = readCached(lookup, lookup.cache.users);
-    const user =
-      cachedUser && cachedUser.uid === session.user.id
-        ? cachedUser
-        : await loadAuthUser(
-            {
-              uid: session.user.id,
-              email: session.user.email,
-              displayName: session.user.name,
-            },
-            lookup,
-          );
-    if (browserSession.migrating) {
-      cookies.push(await serializeBrowserSessionCookie(auth, session.session));
-    } else if (authHeaders.get("cookie")?.includes("better-auth.")) {
-      // Expire legacy cookies when this request does not need legacy-cookie aliasing.
-      cookies.push(...getLegacyCookieExpirations(auth));
-    }
-    return {
-      ok: true,
-      user,
-      cookies,
-      requiresCookieConfirmation: browserSession.migrating,
-    };
+    return await withSessionReader<ReadSessionResult>(env, async (auth, getSession) => {
+      const authHeaders = buildSessionCredentialHeaders(credentials);
+      const browserSession = resolveBrowserSessionHeaders(auth, authHeaders);
+      // This direct API call allows renewal. Ordinary authentication uses disableRefresh.
+      const { response: session, headers } = await getSession({
+        headers: browserSession.headers,
+        returnHeaders: true,
+      });
+      cookies.push(...headers.getSetCookie());
+      if (!session) {
+        invalidateSessionCache(env, credentials);
+        if (resolveAuthorization(credentials)?.trim().toLowerCase().startsWith("bearer ")) {
+          throw new ApiError(401, "TOKEN_EXPIRED", "Token is expired, missing, or invalid.");
+        }
+        throw new ApiError(401, "SESSION_REQUIRED", "Session is required.");
+      }
+
+      // Use the freshly verified identity so a warm cache cannot authenticate a revoked session.
+      lookup.now = Date.now();
+      const cachedUser = readCached(lookup, lookup.cache.users);
+      const user =
+        cachedUser && cachedUser.uid === session.user.id
+          ? cachedUser
+          : await loadAuthUser(
+              {
+                uid: session.user.id,
+                email: session.user.email,
+                displayName: session.user.name,
+              },
+              lookup,
+            );
+      if (browserSession.migrating) {
+        cookies.push(await serializeBrowserSessionCookie(auth, session.session));
+      } else if (authHeaders.get("cookie")?.includes("better-auth.")) {
+        // Expire legacy cookies when this request does not need legacy-cookie aliasing.
+        cookies.push(...getLegacyCookieExpirations(auth));
+      }
+      return {
+        ok: true,
+        user,
+        cookies,
+        requiresCookieConfirmation: browserSession.migrating,
+      };
+    });
   } catch (error) {
     return { ok: false, error, cookies };
   }
@@ -238,13 +242,14 @@ async function resolveIdentity(
   if (!hasSessionCredentials(env, credentials)) {
     throw new ApiError(401, "SESSION_REQUIRED", "Session is required.");
   }
-  const auth = createAuth(env);
-  const headers = buildSessionCredentialHeaders(credentials);
-  const browserSession = resolveBrowserSessionHeaders(auth, headers);
-  // Ordinary authentication reads identity without extending the session lifetime.
-  const session = await auth.api.getSession({
-    headers: browserSession.headers,
-    query: { disableRefresh: true },
+  const session = await withSessionReader(env, (auth, getSession) => {
+    const headers = buildSessionCredentialHeaders(credentials);
+    const browserSession = resolveBrowserSessionHeaders(auth, headers);
+    // Ordinary authentication reads identity without extending the session lifetime.
+    return getSession({
+      headers: browserSession.headers,
+      query: { disableRefresh: true },
+    });
   });
   if (!session) {
     const authorization = resolveAuthorization(credentials)?.trim() ?? "";

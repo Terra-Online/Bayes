@@ -30,21 +30,23 @@ describe("request-owned auth lookups", () => {
   const sessionReads = () =>
     fixture.database.queries.filter((q) => /from "auth_sessions"/i.test(q.sql));
   const profileReads = () =>
-    fixture.database.queries.filter((q) => /^SELECT \* FROM users WHERE id =/i.test(q.sql));
+    fixture.database.queries.filter((q) =>
+      /^SELECT id, uid_number, .+ FROM users WHERE id =/i.test(q.sql),
+    );
 
   it.each([undefined, "analytics=abc; cf_clearance=xyz"])(
     "avoids auth initialization without credentials (%s)",
     async (cookie) => {
       const requestHeaders = new Headers(cookie ? { cookie } : undefined);
       // Observational spy: construction is itself the precheck contract.
-      const createAuth = vi.spyOn(authFactory, "createAuth");
+      const read = vi.spyOn(authFactory, "withSessionReader");
       await expect(
         resolveAuthIdentity(fixture.external.bindings, { cookie }),
       ).rejects.toMatchObject({ code: "SESSION_REQUIRED" });
       const response = await fixture.request(overview, requestHeaders);
       expect(response.status).toBe(401);
       expect(await response.json()).toMatchObject({ code: "SESSION_REQUIRED" });
-      expect(createAuth).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
       expect(fixture.database.queries).toHaveLength(0);
     },
   );
@@ -235,19 +237,29 @@ describe("request-owned auth lookups", () => {
     });
   });
 
-  it("does not repopulate a revoked cache from an older pending lookup", async () => {
-    const gate = fixture.pauseRead("auth_sessions");
-    const first = fixture.request(status, owner.headers);
-    await gate.entered;
-    const revoked = await fixture.request("/auth/v1/sign-out", owner.headers, "POST");
-    expect(revoked.status).toBe(200);
-    expect(fixture.database.sqlite.prepare("SELECT id FROM auth_sessions").all()).toEqual([]);
-    const readsAfterSignOut = sessionReads().length;
-    gate.release();
-    expect((await first).status).toBe(200);
-    const response = await fixture.request(status, owner.headers);
-    expect(response.status).toBe(401);
-    expect(await response.json()).toMatchObject({ code: "TOKEN_EXPIRED" });
-    expect(sessionReads()).toHaveLength(readsAfterSignOut + 1);
-  });
+  it.each([status, "/auth/v1/session"])(
+    "does not repopulate a revoked cache from a pending %s lookup",
+    async (path) => {
+      // A freshly issued session needs no renewal. Otherwise the deleted row
+      // makes renewal fail before the profile cache write this race exercises.
+      if (path === "/auth/v1/session") {
+        fixture.database.sqlite.exec(
+          "UPDATE auth_sessions SET expiresAt = datetime('now', '+180 days')",
+        );
+      }
+      const gate = fixture.pauseRead("auth_sessions");
+      const first = fixture.request(path, owner.headers);
+      await gate.entered;
+      const revoked = await fixture.request("/auth/v1/sign-out", owner.headers, "POST");
+      expect(revoked.status).toBe(200);
+      expect(fixture.database.sqlite.prepare("SELECT id FROM auth_sessions").all()).toEqual([]);
+      const readsAfterSignOut = sessionReads().length;
+      gate.release();
+      expect((await first).status).toBe(200);
+      const response = await fixture.request(status, owner.headers);
+      expect(response.status).toBe(401);
+      expect(await response.json()).toMatchObject({ code: "TOKEN_EXPIRED" });
+      expect(sessionReads()).toHaveLength(readsAfterSignOut + 1);
+    },
+  );
 });

@@ -64,4 +64,18 @@ describe("completed locator caches", () => {
     expect(readPositionCache(bindings, "0")).toBeUndefined();
     expect(readPositionCache(bindings, "1000")?.refreshedAt).toBe(0);
   });
+
+  it("refreshes the latest frame and moves an active stream past older streams on eviction", () => {
+    const bindings = env();
+    writePositionCache(bindings, "active", { data: position, refreshedAt: 1 });
+    writePositionCache(bindings, "active", { data: position, refreshedAt: 2 });
+    expect(readPositionCache(bindings, "active")?.refreshedAt).toBe(2);
+    writePositionCache(bindings, "idle", { data: position, refreshedAt: 3 });
+    writePositionCache(bindings, "active", { data: position, refreshedAt: 4 });
+    for (let index = 0; index < 999; index++) {
+      writePositionCache(bindings, String(index), { data: position, refreshedAt: 5 });
+    }
+    expect(readPositionCache(bindings, "idle")).toBeUndefined();
+    expect(readPositionCache(bindings, "active")?.refreshedAt).toBe(4);
+  });
 });

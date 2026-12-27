@@ -84,7 +84,7 @@ async function runtime() {
         `
         CREATE TABLE users (
           id TEXT PRIMARY KEY, email TEXT UNIQUE, name TEXT NOT NULL DEFAULT '', email_verified INTEGER NOT NULL DEFAULT 0, image TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, role TEXT DEFAULT 'n',
-          karma INTEGER DEFAULT 0, avt INTEGER DEFAULT 1, nickname TEXT UNIQUE, nickname_confirmed INTEGER DEFAULT 1,
+          karma INTEGER DEFAULT 0, points INTEGER DEFAULT 0, avt INTEGER DEFAULT 1, nickname TEXT UNIQUE, nickname_confirmed INTEGER DEFAULT 1,
           uid_number INTEGER DEFAULT 100001, uid_suffix TEXT DEFAULT 'AA',
           created_at TEXT DEFAULT CURRENT_TIMESTAMP, last_active TEXT DEFAULT CURRENT_TIMESTAMP
         );
@@ -129,18 +129,31 @@ try {
           let second;
           try {
             second = await within(request("/init"));
+            // The paused request will inspect the same four models with a
+            // larger catalog. Its D1 reads must not grow with unrelated tables.
+            const db = await worker.getD1Database("DB");
+            await db.batch(
+              Array.from({ length: 32 }, (_, i) =>
+                db.prepare(`CREATE TABLE unrelated_${i} (id INTEGER PRIMARY KEY)`),
+              ),
+            );
           } finally {
             current.release();
           }
           const responses = [await within(first), second];
+          const rows = responses.map((r) => Number(r.headers.get("x-test-schema-rows")));
+          assert.ok(rows[1] > 0);
+          assert.equal(rows[0], rows[1]);
           for (const response of responses) {
             assert.equal(response.status, 200, await response.text());
             assert.equal(response.headers.get("x-test-schema-lists"), "1");
-            assert.equal(response.headers.get("x-test-schema-columns"), "4");
+            assert.equal(response.headers.get("x-test-schema-columns"), "1");
+            assert.equal(response.headers.get("x-test-db-statements"), "1");
           }
           const warm = await request("/init");
           assert.equal(warm.status, 200);
           assert.equal(warm.headers.get("x-test-schema-lists"), "0");
+          assert.equal(warm.headers.get("x-test-schema-rows"), "0");
           assert.equal(warm.headers.get("x-test-db-statements"), "0");
           current.resetGate();
         },
@@ -150,6 +163,7 @@ try {
         assert.equal(first.status, 200, await first.clone().text());
         assert.equal(first.headers.get("x-test-session-reads"), "1");
         assert.equal(first.headers.get("x-test-schema-lists"), "0");
+        assert.equal(first.headers.get("x-test-db-statements"), "2");
         const identities = await Promise.all([request("/identity"), request("/identity?second")]);
         assert.deepEqual(
           await Promise.all(
@@ -158,6 +172,42 @@ try {
           ["DB-user", "DB_SECOND-user"],
         );
       });
+      await t.test(
+        "a busy session reader cannot block or authenticate a different user",
+        async () => {
+          const db = await worker.getD1Database("DB");
+          await sql(
+            db,
+            `
+          INSERT INTO users (id, email, nickname, uid_number)
+          VALUES ('other-user', 'other@example.test', 'Other', 100002);
+          INSERT INTO auth_sessions (id, expiresAt, token, userId)
+          VALUES ('other-session', datetime('now', '+180 days'), 'other-local-token', 'other-user');
+        `,
+          );
+          const blocked = request("/auth/v1/session", { "x-test-block": "1" });
+          try {
+            await within(current.blocked());
+            const other = await within(
+              request("/auth/v1/session", { authorization: "Bearer other-local-token" }),
+            );
+            assert.equal(other.status, 200, await other.clone().text());
+            assert.equal((await other.json()).user.email, "other@example.test");
+            assert.equal(other.headers.get("set-cookie"), null);
+            assert.equal(other.headers.get("x-test-db-statements"), "2");
+          } finally {
+            current.release();
+            await sql(
+              db,
+              "DELETE FROM auth_sessions WHERE id='other-session'; DELETE FROM users WHERE id='other-user';",
+            );
+          }
+          assert.equal((await within(blocked)).status, 500);
+          current.resetGate();
+          const next = await request("/auth/v1/session");
+          assert.equal((await next.json()).user.email, "db@example.test");
+        },
+      );
       await t.test(
         "concurrent first nickname confirmations finalize the UID once on native D1",
         async () => {

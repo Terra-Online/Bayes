@@ -16,6 +16,36 @@ describe("validated D1 metadata isolation", () => {
     return database;
   }
 
+  it("preserves actual view and table columns while rejecting absent or differently named models", async () => {
+    const database = setup();
+    database.sqlite.exec("CREATE VIEW auth_view AS SELECT id, email FROM users");
+    const models = new Set(["users", "auth_view", "AUTH_SESSIONS", "missing"]);
+    const cold = wrapDatabaseWithSchemaCache(database.db, undefined, () => models);
+    const catalog = await cold.db
+      .prepare(
+        'select "name", "type" from "sqlite_master" where "type" in (?, ?) and "name" not like ? and "name" not like ? and "name" != ? and "name" != ?',
+      )
+      .bind("table", "view", "sqlite_%", "_cf_%", "kysely_migration", "kysely_migration_lock")
+      .all();
+    expect(catalog.results).toEqual(
+      expect.arrayContaining([
+        { name: "users", type: "table" },
+        { name: "auth_view", type: "view" },
+      ]),
+    );
+    expect(catalog.results).toHaveLength(2);
+    const columns = await cold.db.batch(
+      ["users", "auth_view"].map((model) =>
+        cold.db.prepare("SELECT * FROM pragma_table_info(?)").bind(model),
+      ),
+    );
+    expect(columns.map((result) => result.results)).toEqual([
+      database.sqlite.prepare("PRAGMA table_info(users)").all(),
+      database.sqlite.prepare("PRAGMA table_info(auth_view)").all(),
+    ]);
+    expect(database.queries).toHaveLength(1);
+  });
+
   it("shares only plain completed schema results, without exposing mutable cached rows", async () => {
     const database = setup();
     const cold = wrapDatabaseWithSchemaCache(database.db);

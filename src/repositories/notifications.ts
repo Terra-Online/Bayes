@@ -179,6 +179,20 @@ export async function getNotificationById(
   return mapNotification(row);
 }
 
+// A delayed fanout must read the current notification and badge together.
+// A missing counter is the same zero count as a standalone inbox read.
+export async function getLiveNotification(db: D1Database, id: string) {
+  const row = await db
+    .prepare(
+      `SELECT n.*, c.system_unread, c.community_unread
+       FROM (SELECT ${NOTIFICATION_SELECT_COLUMNS} FROM notifications WHERE id = ?1 LIMIT 1) n
+       LEFT JOIN notification_counters c ON c.user_id = n.recipient_user_id`,
+    )
+    .bind(id)
+    .first<Record<string, unknown>>();
+  return row ? { notification: mapNotification(row), unread: mapUnreadCounts(row) } : null;
+}
+
 export async function createFeedbackReplyNotification(
   db: D1Database,
   recipientUserId: string,
@@ -308,6 +322,10 @@ export async function getNotificationUnreadCounts(
     )
     .bind(userId)
     .first<{ system_unread: number | string; community_unread: number | string }>();
+  return mapUnreadCounts(row);
+}
+
+function mapUnreadCounts(row: Record<string, unknown> | null): NotificationUnreadCounts {
   const system = normalizeCount(row?.system_unread);
   const community = normalizeCount(row?.community_unread);
   return { system, community, total: system + community };

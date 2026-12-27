@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 
 import { ApiError } from "@/lib/errors";
 import {
-  getNotificationById,
+  getLiveNotification,
   getNotificationUnreadCounts,
   serializeNotificationItem,
   type NotificationRecord,
@@ -56,24 +56,24 @@ export async function publishNotificationCreated(
   env: Bindings,
   notification: NotificationRecord,
 ): Promise<void> {
-  const hydrated = await getNotificationById(env.DB, notification.id);
+  const hydrated = await getLiveNotification(env.DB, notification.id);
   if (!hydrated) {
     return;
   }
-  const unread = await getNotificationUnreadCounts(env.DB, hydrated.recipientUserId);
+  const { recipientUserId } = hydrated.notification;
   const envelope: NotificationLiveEnvelope = {
     event: "notification.upserted",
-    notification: serializeNotificationItem(hydrated),
-    unread,
+    notification: serializeNotificationItem(hydrated.notification),
+    unread: hydrated.unread,
   };
 
-  const objectId = env.OEM_NOTIFICATION_DO.idFromName(hydrated.recipientUserId);
+  const objectId = env.OEM_NOTIFICATION_DO.idFromName(recipientUserId);
   const stub = env.OEM_NOTIFICATION_DO.get(objectId);
   const response = await stub.fetch(makeInternalUrl("/fanout"), {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      "x-oem-notify-user": hydrated.recipientUserId,
+      "x-oem-notify-user": recipientUserId,
     },
     body: JSON.stringify(envelope),
   });
@@ -289,17 +289,21 @@ export class OEMNotificationDO extends DurableObject<Bindings> {
     }
 
     // An earlier queued creation may reach this object after its read update.
-    const current = await getNotificationById(this.env.DB, envelope.notification.id);
-    if (!current || current.recipientUserId !== uid) {
+    const current = await getLiveNotification(this.env.DB, envelope.notification.id);
+    if (!current || current.notification.recipientUserId !== uid) {
+      return jsonResponse({ ok: true, delivered: 0 });
+    }
+    const sockets = this.ctx.getWebSockets();
+    if (!sockets.length) {
       return jsonResponse({ ok: true, delivered: 0 });
     }
     const body = JSON.stringify({
       event: "notification.upserted",
-      notification: serializeNotificationItem(current),
-      unread: await getNotificationUnreadCounts(this.env.DB, uid),
+      notification: serializeNotificationItem(current.notification),
+      unread: current.unread,
     } satisfies NotificationLiveEnvelope);
     let delivered = 0;
-    for (const socket of this.ctx.getWebSockets()) {
+    for (const socket of sockets) {
       try {
         socket.send(body);
         delivered += 1;
@@ -328,22 +332,21 @@ export class OEMNotificationDO extends DurableObject<Bindings> {
     ) {
       return jsonResponse({ code: "VALIDATION_ERROR" }, { status: 422 });
     }
-    const sockets = this.ctx
-      .getWebSockets()
-      .map((socket) => ({
-        socket,
-        attachment: socket.deserializeAttachment() as WebSocketAttachment | null,
-      }))
-      .filter(({ attachment }) => attachment?.uid === uid)
-      .sort((a, b) => Date.parse(b.attachment!.connectedAt) - Date.parse(a.attachment!.connectedAt))
-      .slice(0, MAX_READ_SYNC_CONNECTIONS);
+    const sockets: { socket: WebSocket; connectedAt: number }[] = [];
+    for (const socket of this.ctx.getWebSockets()) {
+      const attachment = socket.deserializeAttachment() as WebSocketAttachment | null;
+      if (attachment?.uid === uid) {
+        sockets.push({ socket, connectedAt: Date.parse(attachment.connectedAt) });
+      }
+    }
     if (sockets.length === 0) {
       return jsonResponse({ ok: true, delivered: 0 });
     }
     const unread = await getNotificationUnreadCounts(this.env.DB, uid);
     const body = JSON.stringify({ event: "notification.read", ...change, unread });
     let delivered = 0;
-    for (const { socket } of sockets) {
+    sockets.sort((a, b) => b.connectedAt - a.connectedAt);
+    for (const { socket } of sockets.slice(0, MAX_READ_SYNC_CONNECTIONS)) {
       try {
         socket.send(body);
         delivered++;

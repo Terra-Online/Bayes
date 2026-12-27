@@ -37,6 +37,29 @@ describe("public image cache responses", () => {
   });
   afterEach(() => vi.restoreAllMocks());
 
+  it("keeps the exact public cache key and request encoding for each normalized marker", async () => {
+    mocks.fetch.mockImplementation(async () => Response.json({ items: [] }));
+    const payload = {
+      markerIds: ["点位 + &", "a/#?", " 点位 + & ", "0123", "123", "*.-_"],
+      limit: 6,
+      cacheNamespace: "test" as const,
+      assetBaseUrl: "https://assets.example/path~a",
+    };
+    const result = await readPublicImagesFromWorkersCache(payload);
+    expect(result).toMatchObject({ ok: true, payload: { items: [] } });
+    const suffix = "&limit=24&namespace=test&assetBaseUrl=https%3A%2F%2Fassets.example%2Fpath%7Ea";
+    const paths = [
+      "/images?markerId=*.-_" + suffix,
+      "/images?markerId=0123" + suffix,
+      "/images?markerId=123" + suffix,
+      "/images?markerId=a%2F%23%3F" + suffix,
+      "/images?markerId=%E7%82%B9%E4%BD%8D+%2B+%26" + suffix,
+    ];
+    expect(
+      mocks.fetch.mock.calls.map(([request, init]) => [request.url, init?.cf?.cacheKey]),
+    ).toEqual(paths.map((path) => ["https://public-read-cache.internal" + path, "/v3" + path]));
+  });
+
   it("rejects a malformed successful cache reply and allows a later read to succeed", async () => {
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     mocks.fetch

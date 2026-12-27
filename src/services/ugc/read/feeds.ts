@@ -26,7 +26,9 @@ export async function readCommentViewerFeed(
   const collectIds = (comments: PublicCommentNode[]): void => {
     for (const comment of comments) {
       submissionIds.push(comment.id);
-      collectIds(comment.replies);
+      if (comment.replies.length) {
+        collectIds(comment.replies);
+      }
     }
   };
   collectIds(input.publicComments);
@@ -37,7 +39,10 @@ export async function readCommentViewerFeed(
     pendingLimit: 200,
   });
   const comments = applyCommentViewerReactions(input.publicComments, state.reactions);
-  return mergeViewerPendingComments(comments, state.pendingComments);
+  // Most reads have no pending revisions. Only index the tree when merging one.
+  return state.pendingComments.length
+    ? mergeViewerPendingComments(comments, state.pendingComments)
+    : comments;
 }
 export async function readImageViewerFeed(
   db: D1Database,
@@ -62,15 +67,18 @@ function applyCommentViewerReactions(
   reactions: Map<string, CommentViewerReaction>,
 ): PublicCommentNode[] {
   return comments.map((comment) => {
-    const reaction = reactions.get(comment.id);
+    const replies = comment.replies.length
+      ? applyCommentViewerReactions(comment.replies, reactions)
+      : [];
     if (comment.type === "placeholder") {
-      return { ...comment, replies: applyCommentViewerReactions(comment.replies, reactions) };
+      return { ...comment, replies };
     }
+    const reaction = reactions.get(comment.id);
     return {
       ...comment,
       viewerVote: reaction?.viewerVote ?? 0,
       flagged: reaction?.flagged ?? false,
-      replies: applyCommentViewerReactions(comment.replies, reactions),
+      replies,
     };
   });
 }
@@ -83,7 +91,9 @@ function mergeViewerPendingComments(
   const indexTree = (comments: PublicCommentNode[]): void => {
     comments.forEach((comment) => {
       commentById.set(comment.id, comment);
-      indexTree(comment.replies);
+      if (comment.replies.length) {
+        indexTree(comment.replies);
+      }
     });
   };
   indexTree(publicComments);

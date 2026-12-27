@@ -23,7 +23,7 @@ function generateNumericOtp(length: number): string {
   return otp;
 }
 
-export function createAuthConfiguration(env: Bindings) {
+export function createAuthConfiguration(env: Bindings, sessionOnly = false) {
   const sessionTtlSeconds = getSessionTtlSeconds(env);
 
   const cookies = authCookieOptions(env);
@@ -97,24 +97,28 @@ export function createAuthConfiguration(env: Bindings) {
         },
       },
     },
-    plugins: [
-      bearer(),
-      emailOTP({
-        overrideDefaultEmailVerification: true,
-        sendVerificationOnSignUp: false,
-        otpLength: 6,
-        expiresIn: 300,
-        allowedAttempts: 5,
-        resendStrategy: "rotate",
-        storeOTP: "hashed",
-        generateOTP: () => generateNumericOtp(6),
-        async sendVerificationOTP({ email, otp }, ctx) {
-          const request = pickRequestFromCtx(ctx);
-          const locale = resolvePreferredEmailLocale(env, null, request);
-          await sendAuthOtpEmail(env, { to: email, locale, otp });
-        },
-      }),
-    ],
+    // A dedicated getSession reader never dispatches sign-up or mail routes.
+    // Keep the Bearer hook, cookie policy and schema check on both paths.
+    plugins: sessionOnly
+      ? [bearer()]
+      : [
+          bearer(),
+          emailOTP({
+            overrideDefaultEmailVerification: true,
+            sendVerificationOnSignUp: false,
+            otpLength: 6,
+            expiresIn: 300,
+            allowedAttempts: 5,
+            resendStrategy: "rotate",
+            storeOTP: "hashed",
+            generateOTP: () => generateNumericOtp(6),
+            async sendVerificationOTP({ email, otp }, ctx) {
+              const request = pickRequestFromCtx(ctx);
+              const locale = resolvePreferredEmailLocale(env, null, request);
+              await sendAuthOtpEmail(env, { to: email, locale, otp });
+            },
+          }),
+        ],
     advanced: {
       ...cookies.advanced,
       ipAddress: {

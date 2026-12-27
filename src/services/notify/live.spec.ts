@@ -14,7 +14,7 @@ vi.mock("cloudflare:workers", () => ({
 }));
 vi.mock("@/repositories/notifications", () => ({
   getNotificationUnreadCounts: mocks.unread,
-  getNotificationById: mocks.notification,
+  getLiveNotification: mocks.notification,
   serializeNotificationItem: (notification: unknown) => notification,
 }));
 import { OEMNotificationDO, publishNotificationsCreated } from "./live";
@@ -159,8 +159,10 @@ describe("notification Durable Object lifecycle", () => {
     const socket = sockets[0]!;
     socket.send.mockClear();
     const readAt = "2026-11-11T00:00:00.000Z";
-    mocks.notification.mockResolvedValue({ id: "notice", recipientUserId: "user-1", readAt });
-    mocks.unread.mockResolvedValue({ system: 0, community: 0, total: 0 });
+    mocks.notification.mockResolvedValue({
+      notification: { id: "notice", recipientUserId: "user-1", readAt },
+      unread: { system: 0, community: 0, total: 0 },
+    });
     await object.fetch(
       new Request("https://notify.internal/fanout", {
         method: "POST",
@@ -281,9 +283,10 @@ describe("notification Durable Object lifecycle", () => {
     const notifications = ["first", "second"].map(
       (id) => ({ id, recipientUserId: "user-1" }) as NotificationRecord,
     );
-    mocks.notification.mockImplementation(async (_database: unknown, id: string) =>
-      notifications.find((item) => item.id === id),
-    );
+    mocks.notification.mockImplementation(async (_database: unknown, id: string) => ({
+      notification: notifications.find((item) => item.id === id),
+      unread: { system: 1, community: 0, total: 1 },
+    }));
     mocks.fanout
       .mockRejectedValueOnce(new Error("Durable Object reset because its code was updated."))
       .mockResolvedValueOnce(Response.json({ delivered: 1 }));

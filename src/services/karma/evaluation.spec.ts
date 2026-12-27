@@ -389,24 +389,36 @@ describe("12-hour resumable karma evaluation", () => {
     expect(await runManually(manual)).toMatchObject({ evaluated: false });
     // Permit only the real session middleware's schema discovery and identity
     // reads. Any other SQL while a lease is held violates the no-work guarantee.
+    const authTables = ["users", "auth_sessions", "auth_accounts", "auth_verifications"];
     const authQueries = [
       {
-        sql: 'select "name", "type" from "sqlite_master" where "type" in (?, ?) and "name" not like ? and "name" not like ? and "name" != ? and "name" != ?',
-        values: ["table", "view", "sqlite_%", "_cf_%", "kysely_migration", "kysely_migration_lock"],
+        sql: `SELECT t.name, t.type,
+        (SELECT json_group_array(json_array(cid,name,type,"notnull",dflt_value,pk))
+         FROM pragma_table_info(t.name)) AS columns_json
+        FROM json_each(?) AS model CROSS JOIN pragma_table_list(model.value) AS t
+        WHERE t.schema = 'main' AND t.name = model.value AND t.type IN (?, ?)
+          AND t.name NOT LIKE ? AND t.name NOT LIKE ? AND t.name != ? AND t.name != ?`,
+        values: [
+          JSON.stringify(authTables),
+          "table",
+          "view",
+          "sqlite_%",
+          "_cf_%",
+          "kysely_migration",
+          "kysely_migration_lock",
+        ],
       },
-      ...["users", "auth_sessions", "auth_accounts", "auth_verifications"].map((table) => ({
-        sql: "SELECT * FROM pragma_table_info(?)",
-        values: [table],
-      })),
       {
-        sql: 'select "primary".* from (select * from "auth_sessions" where "auth_sessions"."token" = ?) as "primary"',
+        sql: `SELECT s.id, s.token, s.userId, s.expiresAt, s.createdAt, s.updatedAt, s.ipAddress, s.userAgent,
+              u.name, u.email, u.email_verified, u.image, u.nickname, u.created_at, u.updated_at
+       FROM "auth_sessions" s JOIN users u ON u.id = s.userId
+       WHERE s.token = ?1 LIMIT 1`,
         values: [manual.headers.authorization.slice("Bearer ".length)],
       },
       {
-        sql: 'select "primary".* from (select * from "users" where "users"."id" = ?) as "primary"',
+        sql: "SELECT id, uid_number, uid_suffix, email, role, avt, nickname, nickname_confirmed, points, karma, created_at, last_active FROM users WHERE id = ?1 LIMIT 1",
         values: ["karma-admin"],
       },
-      { sql: "SELECT * FROM users WHERE id = ?1 LIMIT 1", values: ["karma-admin"] },
     ];
     expect(
       database.queries.filter(

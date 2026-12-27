@@ -9,12 +9,23 @@ export class ProgressTestStorage {
     return this.values.get(key) as T | undefined;
   }
 
-  async put<T>(key: string, value: T): Promise<void> {
-    this.values.set(key, value);
+  async put<T>(key: string, value: T): Promise<void>;
+  async put<T>(entries: Record<string, T>): Promise<void>;
+  async put<T>(key: string | Record<string, T>, value?: T): Promise<void> {
+    if (typeof key === "string") {
+      this.values.set(key, value);
+      return;
+    }
+    for (const [name, entry] of Object.entries(key)) {
+      this.values.set(name, entry);
+    }
   }
 
   async delete(keyOrKeys: string | string[]): Promise<boolean | number> {
     if (Array.isArray(keyOrKeys)) {
+      if (keyOrKeys.length > 128) {
+        throw new RangeError("Durable Object delete accepts at most 128 keys");
+      }
       let deleted = 0;
       keyOrKeys.forEach((key) => {
         if (this.values.delete(key)) {
@@ -26,9 +37,14 @@ export class ProgressTestStorage {
     return this.values.delete(keyOrKeys);
   }
 
-  async list<T>(options?: { prefix?: string; limit?: number }): Promise<Map<string, T>> {
+  async list<T>(options?: {
+    prefix?: string;
+    startAfter?: string;
+    limit?: number;
+  }): Promise<Map<string, T>> {
     const entries = [...this.values.entries()]
       .filter(([key]) => !options?.prefix || key.startsWith(options.prefix))
+      .filter(([key]) => !options?.startAfter || key > options.startAfter)
       .sort(([left], [right]) => left.localeCompare(right))
       .slice(0, options?.limit);
     return new Map(entries) as Map<string, T>;

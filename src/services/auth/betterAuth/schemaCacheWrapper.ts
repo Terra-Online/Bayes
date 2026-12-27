@@ -1,7 +1,13 @@
+import { readAuthCatalog } from "@/repositories/authSchema";
+
 // Better Auth's D1 introspector reads only schema metadata here. Never cache
 // business statements, sessions, prepared statements, or pending database I/O.
 export type SchemaQueryResult = D1Result<Record<string, unknown>>;
 export type SchemaQueryResults = ReadonlyMap<string, SchemaQueryResult>;
+
+const columnsSql = "SELECT * FROM pragma_table_info(?)";
+const catalogSql =
+  'select "name", "type" from "sqlite_master" where "type" in (?, ?) and "name" not like ? and "name" not like ? and "name" != ? and "name" != ?';
 
 // Cache only the SQLite introspection queries used by Better Auth/Kysely:
 // - SELECT ... FROM sqlite_master/sqlite_schema: table definitions.
@@ -24,8 +30,21 @@ function schemaQueryCacheKey(sql: string, parameters: unknown[]): string | undef
 }
 
 function copySchemaResult(result: SchemaQueryResult): SchemaQueryResult {
-  const copy = structuredClone(result);
-  return { ...copy, meta: { ...copy.meta, duration: 0, rows_read: 0, rows_written: 0 } };
+  // The catalog and table_info rows consist of SQLite scalar values.
+  // Keep nested metadata and any blobs isolated from the cached result.
+  return {
+    ...result,
+    results: result.results.map((row) => {
+      const copy = { ...row };
+      for (const field in copy) {
+        if (copy[field] !== null && typeof copy[field] === "object") {
+          copy[field] = structuredClone(copy[field]);
+        }
+      }
+      return copy;
+    }),
+    meta: { ...structuredClone(result.meta), duration: 0, rows_read: 0, rows_written: 0 },
+  };
 }
 
 export function wrapDatabaseWithSchemaCache(
@@ -34,6 +53,36 @@ export function wrapDatabaseWithSchemaCache(
   getTableNames?: () => ReadonlySet<string>,
 ) {
   const uncachedResults = new Map<string, SchemaQueryResult>();
+  async function readAuthSchema(
+    parameters: unknown[],
+    names: string[],
+  ): Promise<SchemaQueryResult> {
+    const catalog = await readAuthCatalog(database, names, parameters);
+    const tables: SchemaQueryResult = { ...catalog, results: [] };
+    for (const { name, type, columns_json } of catalog.results) {
+      tables.results.push({ name, type });
+      const columns = JSON.parse(columns_json) as [
+        number,
+        string,
+        string,
+        number,
+        string | null,
+        number,
+      ][];
+      uncachedResults.set(schemaQueryCacheKey(columnsSql, [name])!, {
+        ...catalog,
+        results: columns.map(([cid, name, type, notnull, dflt_value, pk]) => ({
+          cid,
+          name,
+          type,
+          notnull,
+          dflt_value,
+          pk,
+        })),
+      });
+    }
+    return tables;
+  }
   const statementSources = new WeakMap<
     D1PreparedStatement,
     { sourceStatement: D1PreparedStatement; cacheKey?: string }
@@ -51,10 +100,17 @@ export function wrapDatabaseWithSchemaCache(
       if (cachedResult) {
         return copySchemaResult(cachedResult);
       }
-      const result = await sourceStatement.all<Record<string, unknown>>();
+      const names = sql === catalogSql ? getTableNames?.() : undefined;
+      const result = names?.size
+        ? await readAuthSchema(parameters, [...names])
+        : await sourceStatement.all<Record<string, unknown>>();
       // Kysely enumerates every table before reading columns and indexes. Auth
       // validates only its configured models, including models added by plugins.
-      if (getTableNames && /^select "name", "type" from "sqlite_master" where /i.test(sql.trim())) {
+      if (
+        !names?.size &&
+        getTableNames &&
+        /^select "name", "type" from "sqlite_master" where /i.test(sql.trim())
+      ) {
         const allowedTableNames = getTableNames();
         result.results = result.results.filter((row) => allowedTableNames.has(String(row.name)));
       }
@@ -86,13 +142,13 @@ export function wrapDatabaseWithSchemaCache(
       if (property === "batch") {
         return async (batch: D1PreparedStatement[]) => {
           const sources = batch.map((statement) => statementSources.get(statement));
-          if (
-            batch.length &&
-            sources.every((source) => source?.cacheKey && cachedResults?.has(source.cacheKey))
-          ) {
-            return sources.map((source) =>
-              copySchemaResult(cachedResults!.get(source!.cacheKey!)!),
-            );
+          const metadata = sources.map((source) =>
+            source?.cacheKey
+              ? (cachedResults?.get(source.cacheKey) ?? uncachedResults.get(source.cacheKey))
+              : undefined,
+          );
+          if (batch.length && metadata.every((result) => result !== undefined)) {
+            return metadata.map(copySchemaResult);
           }
           const results = await database.batch<Record<string, unknown>>(
             batch.map((statement, index) => sources[index]?.sourceStatement ?? statement),

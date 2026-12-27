@@ -1,5 +1,6 @@
 import { raceAbort } from "@/lib/abort";
-import { getBinding } from "@/repositories/binding/repository";
+import { getBindingSummary } from "@/repositories/binding/repository";
+import type { BindingSummaryRow } from "@/repositories/binding/types";
 import { getHttpHeatmapSampler } from "@/services/heatmap/sampler";
 import {
   createCredentialRecoveryScope,
@@ -83,7 +84,7 @@ export async function readPosition(
   const requireActiveSelection = async () => {
     signal?.throwIfAborted();
     const startedAt = Date.now();
-    const current = await raceAbort(getBinding(env.DB, uid), signal).finally(() => {
+    const current = await raceAbort(getBindingSummary(env.DB, uid), signal).finally(() => {
       if (telemetry) {
         telemetry.stages.activeSelectionChecks += 1;
         telemetry.stages.activeSelectionMs =
@@ -119,7 +120,7 @@ export async function readPosition(
       isCurrent: () => !signal?.aborted,
     });
 
-  let binding = initial.binding;
+  let binding: BindingSummaryRow = initial.binding;
   let data: PositionCacheEntry["data"];
   let fresh: { entry: PositionCacheEntry; startedAt: number } | undefined;
   if (cached && cacheState !== "miss") {

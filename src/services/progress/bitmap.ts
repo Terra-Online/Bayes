@@ -1,14 +1,25 @@
 import { Buffer } from "node:buffer";
 
+import { sha256Hex } from "@/lib/crypto";
 import { ApiError } from "@/lib/errors";
 
 import { PROGRESS_MARKER_FORMAT } from "./model";
+
+// The bundled Worker supports the byte-array codecs. Keep the existing
+// fallback for Node runtimes that predate them and the ES2022 type target.
+const { fromBase64 } = Uint8Array as Uint8ArrayConstructor & {
+  fromBase64?: (value: string) => Uint8Array;
+};
+const { toBase64 } = Uint8Array.prototype as Uint8Array & { toBase64?: () => string };
 
 export function decodeBase64(value: string): Uint8Array {
   if (!value) {
     return new Uint8Array(0);
   }
   try {
+    if (fromBase64 && typeof value === "string") {
+      return fromBase64(value);
+    }
     const binary = atob(value);
     const bytes = new Uint8Array(binary.length);
     for (let index = 0; index < binary.length; index += 1) {
@@ -25,8 +36,9 @@ export function decodeBase64(value: string): Uint8Array {
 }
 
 export function encodeBase64(bytes: Uint8Array): string {
-  // Use the existing nodejs_compat runtime rather than building a temporary
-  // binary string byte by byte. Respect views into a larger backing buffer.
+  if (toBase64) {
+    return toBase64.call(bytes);
+  }
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
 }
 
@@ -111,17 +123,15 @@ export function diffOneBitBitmaps(
   return { increments, decrements };
 }
 
-export async function checksumProgressBitmap(
-  bytes: Uint8Array,
-  metadata: {
-    markerIndexHash: string;
-    formatVersion: number;
-    bitsPerPoint: number;
-    pointCount: number;
-  },
-): Promise<string> {
-  const encoder = new TextEncoder();
-  const prefix = encoder.encode(
+type ProgressChecksumMetadata = {
+  markerIndexHash: string;
+  formatVersion: number;
+  bitsPerPoint: number;
+  pointCount: number;
+};
+
+function checksumPrefix(metadata: ProgressChecksumMetadata) {
+  return new TextEncoder().encode(
     [
       PROGRESS_MARKER_FORMAT,
       metadata.formatVersion,
@@ -130,15 +140,37 @@ export async function checksumProgressBitmap(
       metadata.pointCount,
     ].join(":"),
   );
+}
+
+export async function checksumProgressBitmap(
+  bytes: Uint8Array,
+  metadata: ProgressChecksumMetadata,
+): Promise<string> {
+  const prefix = checksumPrefix(metadata);
   const input = new Uint8Array(prefix.length + bytes.length);
   input.set(prefix, 0);
   input.set(bytes, prefix.length);
-  const digest = await crypto.subtle.digest("SHA-256", input as unknown as BufferSource);
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return sha256Hex(input.buffer);
+}
+
+// Reuse the canonical header and one small buffer while scanning one manifest.
+// Scoped to one publication. The caller validates length and awaits each digest.
+export function createProgressBitmapChecksum(metadata: ProgressChecksumMetadata) {
+  const prefix = checksumPrefix(metadata);
+  const length = expectedBitmapBytes(metadata.pointCount, metadata.bitsPerPoint);
+  const input = length <= 2048 ? new Uint8Array(prefix.length + length) : null;
+  input?.set(prefix);
+  return (bytes: Uint8Array) => {
+    if (!input || bytes.length !== length) {
+      return checksumProgressBitmap(bytes, metadata);
+    }
+    input.set(bytes, prefix.length);
+    return sha256Hex(input.buffer);
+  };
 }
 
 export function buildStatsCountsBase64(counts: Uint32Array): string {
-  return encodeBase64(new Uint8Array(counts.buffer.slice(0)));
+  return encodeBase64(new Uint8Array(counts.buffer));
 }
 
 export function parseStatsCountsBase64(value: string, pointCount: number): Uint32Array {
@@ -146,11 +178,8 @@ export function parseStatsCountsBase64(value: string, pointCount: number): Uint3
   const expectedBytes = pointCount * Uint32Array.BYTES_PER_ELEMENT;
   const normalized =
     bytes.length === expectedBytes ? bytes : normalizeStatsBytes(bytes, expectedBytes);
-  const buffer = normalized.buffer.slice(
-    normalized.byteOffset,
-    normalized.byteOffset + normalized.byteLength,
-  );
-  return new Uint32Array(buffer);
+  // Both decodeBase64 and normalizeStatsBytes allocate a standalone byte array.
+  return new Uint32Array(normalized.buffer);
 }
 
 function normalizeStatsBytes(bytes: Uint8Array, expectedBytes: number): Uint8Array {

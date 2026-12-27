@@ -1,9 +1,9 @@
-import type { RuntimeConfig } from "@/lib/config";
+import type { TranslationLookupConfig } from "@/lib/config";
 
 import { hasTranslationLanguage } from "./languages";
 
 export function shouldUseGlossary(
-  config: RuntimeConfig["googleTranslate"],
+  config: TranslationLookupConfig,
   payload: {
     sourceLanguage: string;
     targetLanguage: string;
@@ -24,7 +24,7 @@ export function shouldUseGlossary(
 }
 
 export function shouldUseAutoDetectedGlossary(
-  config: RuntimeConfig["googleTranslate"],
+  config: TranslationLookupConfig,
   targetLanguage: string,
 ): boolean {
   return (

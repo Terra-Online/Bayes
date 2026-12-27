@@ -6,14 +6,16 @@ import {
   PUBLIC_MARKER_COMMENT_CACHE_LIMIT,
   PUBLIC_MARKER_COMMENT_REPLY_CACHE_LIMIT,
   PUBLIC_MARKER_IMAGE_CACHE_LIMIT,
+  PREVIEW_CANDIDATES,
   type PublicMarkerListResponse,
   type PublicReadCacheNamespace,
   type PublicReadMarkerKind,
 } from "@/publicRead/contract/markers";
 import {
+  buildMarkerSearch,
   buildProgressStatsSearchParams,
-  buildPublicCommentsSearchParams,
-  buildPublicImagesSearchParams,
+  buildPublicCommentOptions,
+  buildPublicImageOptions,
   normalizePublicReadMarkerIds,
   PUBLIC_READ_CACHE_ORIGIN,
   PUBLIC_READ_COMMENTS_PATH,
@@ -23,50 +25,29 @@ import {
 } from "@/publicRead/contract/requests";
 import type { PublicCommentNode, PublicSubmissionImage } from "@/repositories/submission/types";
 import { selectCommentBranches } from "@/services/ugc/read/commentTree";
+import { previewWinner, type PreviewImage } from "@/services/ugc/read/previews";
 
-function createPublicReadRequest(
-  path: string,
-  searchParams: URLSearchParams,
-): {
-  request: Request;
-  cacheKey: string;
-} {
-  const url = new URL(path, PUBLIC_READ_CACHE_ORIGIN);
-  url.search = searchParams.toString();
-  return {
-    request: new Request(url, { method: "GET" }),
-    cacheKey: buildPublicReadCacheKey(path, searchParams),
-  };
-}
-
-async function fetchPublicRead(request: Request, cacheKey: string): Promise<Response> {
-  return workerExports.PublicReadCache.fetch(request, {
-    cf: { cacheKey },
+async function fetchPublicRead(path: string, search: string): Promise<Response> {
+  // Keep request and cache key byte-identical, including form escaping.
+  const url = PUBLIC_READ_CACHE_ORIGIN + path + (search ? `?${search}` : "");
+  return workerExports.PublicReadCache.fetch(new Request(url), {
+    cf: { cacheKey: buildPublicReadCacheKey(path, search) },
   });
-}
-
-async function fetchSingleMarker(path: string, searchParams: URLSearchParams): Promise<Response> {
-  const { request, cacheKey } = createPublicReadRequest(path, searchParams);
-  return fetchPublicRead(request, cacheKey);
 }
 
 function readFailure(status: number, message: string): PublicReadFailure {
   return { ok: false, error: { code: "PUBLIC_CACHE_READ_FAILED", status, message } };
 }
 
-type MarkerItemsResult<T> = {
-  ok: true;
-  failedCount: number;
-  failedMarkerIds: string[];
-  items: T[][];
-};
-
 async function readItems<T>(
   markerIds: string[],
   request: (markerId: string) => Promise<Response>,
   kind: PublicReadMarkerKind,
   selectItems: (items: T[]) => T[],
-): Promise<MarkerItemsResult<T> | PublicReadFailure> {
+): Promise<PublicReadResult<T>> {
+  if (markerIds.length === 1) {
+    return readSingleItem(() => request(markerIds[0]!), kind, selectItems);
+  }
   let nextIndex = 0;
   const results: Array<T[] | undefined> = new Array(markerIds.length);
   let failureStatus: number | undefined;
@@ -113,25 +94,26 @@ async function readItems<T>(
       }
     }),
   );
-  const items: T[][] = [];
-  let failedCount = 0;
+  const items: T[] = [];
   const failedMarkerIds: string[] = [];
 
   for (const [index, result] of results.entries()) {
     if (result === undefined) {
-      failedCount += 1;
       failedMarkerIds.push(markerIds[index]!);
       continue;
     }
 
-    items.push(result);
+    for (const item of result) {
+      items.push(item);
+    }
   }
 
+  const failedCount = failedMarkerIds.length;
+  // An empty marker is still a successful read and can accompany a partial list.
+  const allFailed = failedCount > 0 && failedCount === markerIds.length;
   if (failedCount > 0) {
     console.error(
-      items.length > 0
-        ? "[public-read] partial marker response"
-        : "[public-read] all marker reads failed",
+      allFailed ? "[public-read] all marker reads failed" : "[public-read] partial marker response",
       {
         kind,
         failedMarkerCount: failedCount,
@@ -140,17 +122,17 @@ async function readItems<T>(
       },
     );
   }
-  if (items.length === 0 && failedCount > 0) {
+  if (allFailed) {
     return readFailure(failureStatus ?? 502, "Public cache reads failed.");
   }
-  return { ok: true, failedCount, failedMarkerIds, items };
+  return combinedResult(items, kind, failedMarkerIds);
 }
 
 async function readSingleItem<T>(
   request: () => Promise<Response>,
   kind: PublicReadMarkerKind,
   selectItems: (items: T[]) => T[],
-): Promise<MarkerItemsResult<T> | PublicReadFailure> {
+): Promise<PublicReadResult<T>> {
   const startedAt = Date.now();
   let stage: "fetch" | "body" = "fetch";
   let upstreamStatus: number | undefined;
@@ -166,7 +148,7 @@ async function readSingleItem<T>(
     if (!Array.isArray(payload.items)) {
       throw new Error("Public cache response did not contain an items array.");
     }
-    return { ok: true, failedCount: 0, failedMarkerIds: [], items: [selectItems(payload.items)] };
+    return combinedResult(selectItems(payload.items), kind);
   } catch (reason) {
     const transient = Boolean(transientDependencyError(reason));
     console.error("[public-read] single marker read failed", {
@@ -202,12 +184,11 @@ export type PublicReadResult<T> = PublicReadSuccess<T> | PublicReadFailure;
 function combinedResult<T>(
   items: T[],
   kind: PublicReadMarkerKind,
-  failedCount = 0,
   failedMarkerIds: string[] = [],
 ): PublicReadSuccess<T> {
   return {
     ok: true,
-    payload: failedCount > 0 ? { items, partial: true, failedMarkerIds } : { items },
+    payload: failedMarkerIds.length > 0 ? { items, partial: true, failedMarkerIds } : { items },
     kind,
   };
 }
@@ -219,32 +200,36 @@ export async function readPublicImagesFromWorkersCache(payload: {
   assetBaseUrl: string;
 }): Promise<PublicReadResult<PublicSubmissionImage>> {
   const markerIds = normalizePublicReadMarkerIds(payload.markerIds);
+  const options = buildPublicImageOptions({
+    limit: PUBLIC_MARKER_IMAGE_CACHE_LIMIT,
+    cacheNamespace: payload.cacheNamespace,
+    assetBaseUrl: payload.assetBaseUrl,
+  });
   const request = (markerId: string) =>
-    fetchSingleMarker(
-      PUBLIC_READ_IMAGES_PATH,
-      buildPublicImagesSearchParams({
-        markerIds: [markerId],
-        limit: PUBLIC_MARKER_IMAGE_CACHE_LIMIT,
-        cacheNamespace: payload.cacheNamespace,
-        assetBaseUrl: payload.assetBaseUrl,
-      }),
-    );
-  const markerItems =
-    markerIds.length === 1
-      ? await readSingleItem<PublicSubmissionImage>(
-          () => request(markerIds[0]!),
-          "image",
-          (images) => images.slice(0, payload.limit),
-        )
-      : await readItems<PublicSubmissionImage>(markerIds, request, "image", (images) =>
-          images.slice(0, payload.limit),
-        );
-  if (!markerItems.ok) {
-    return markerItems;
-  }
+    fetchPublicRead(PUBLIC_READ_IMAGES_PATH, buildMarkerSearch(markerId, options));
+  return readItems<PublicSubmissionImage>(markerIds, request, "image", (images) =>
+    images.slice(0, payload.limit),
+  );
+}
 
-  const items = markerItems.items.flat();
-  return combinedResult(items, "image", markerItems.failedCount, markerItems.failedMarkerIds);
+export function readPublicPreviewsFromWorkersCache(payload: {
+  markerIds: string[];
+  cacheNamespace: PublicReadCacheNamespace;
+  assetBaseUrl: string;
+}): Promise<PublicReadResult<PreviewImage>> {
+  const options =
+    buildPublicImageOptions({
+      limit: PREVIEW_CANDIDATES,
+      cacheNamespace: payload.cacheNamespace,
+      assetBaseUrl: payload.assetBaseUrl,
+    }) + "&preview=1";
+  return readItems<PreviewImage>(
+    normalizePublicReadMarkerIds(payload.markerIds),
+    (markerId) => fetchPublicRead(PUBLIC_READ_IMAGES_PATH, buildMarkerSearch(markerId, options)),
+    "image",
+    // An older origin can return the full page during a rolling update.
+    (items) => (items.length <= 1 ? items : previewWinner(items.slice(0, PREVIEW_CANDIDATES))),
+  );
 }
 
 export async function readPublicCommentsFromWorkersCache(payload: {
@@ -255,54 +240,30 @@ export async function readPublicCommentsFromWorkersCache(payload: {
 }): Promise<PublicReadResult<PublicCommentNode>> {
   const markerIds = normalizePublicReadMarkerIds(payload.markerIds);
   const canonicalReplyLimit = payload.replyLimit > 0 ? PUBLIC_MARKER_COMMENT_REPLY_CACHE_LIMIT : 0;
+  const options = buildPublicCommentOptions({
+    limit: PUBLIC_MARKER_COMMENT_CACHE_LIMIT,
+    replyLimit: canonicalReplyLimit,
+    cacheNamespace: payload.cacheNamespace,
+  });
   const request = (markerId: string) =>
-    fetchSingleMarker(
-      PUBLIC_READ_COMMENTS_PATH,
-      buildPublicCommentsSearchParams({
-        markerIds: [markerId],
-        limit: PUBLIC_MARKER_COMMENT_CACHE_LIMIT,
-        replyLimit: canonicalReplyLimit,
-        cacheNamespace: payload.cacheNamespace,
-      }),
-    );
+    fetchPublicRead(PUBLIC_READ_COMMENTS_PATH, buildMarkerSearch(markerId, options));
   // The origin already applies the canonical branch limit to cached trees.
   const selectComments = (comments: PublicCommentNode[]) =>
     payload.replyLimit === canonicalReplyLimit
       ? comments.slice(0, payload.limit)
       : selectCommentBranches(comments, payload.limit, payload.replyLimit);
-  const markerItems =
-    markerIds.length === 1
-      ? await readSingleItem<PublicCommentNode>(
-          () => request(markerIds[0]!),
-          "comment",
-          selectComments,
-        )
-      : await readItems<PublicCommentNode>(markerIds, request, "comment", selectComments);
-  if (!markerItems.ok) {
-    return markerItems;
-  }
-
-  const items = markerItems.items.flat();
-  return combinedResult(items, "comment", markerItems.failedCount, markerItems.failedMarkerIds);
+  return readItems(markerIds, request, "comment", selectComments);
 }
 
 export function fetchCollectionRatesFromWorkersCache(): Promise<Response> {
-  const { request, cacheKey } = createPublicReadRequest(
-    PUBLIC_READ_COLLECTION_PATH,
-    new URLSearchParams(),
-  );
-  return fetchPublicRead(request, cacheKey);
+  return fetchPublicRead(PUBLIC_READ_COLLECTION_PATH, "");
 }
 
 export async function fetchProgressStatsFromWorkersCache(
   markerIndexHash: string,
 ): Promise<Response> {
   const searchParams = buildProgressStatsSearchParams(markerIndexHash);
-  const { request, cacheKey } = createPublicReadRequest(
-    PUBLIC_READ_PROGRESS_STATS_PATH,
-    searchParams,
-  );
-  return fetchPublicRead(request, cacheKey);
+  return fetchPublicRead(PUBLIC_READ_PROGRESS_STATS_PATH, searchParams.toString());
 }
 
 export async function purgePublicMarkerResponseCache(

@@ -69,6 +69,9 @@ export function operation(
     ...(body || query || description.requestBody ? [422] : []),
     ...errors,
   ]);
+  // JSON Schema conversion and required-field probes are only needed when
+  // the OpenAPI generator reads this operation, never on ordinary requests.
+  let parameters: Description["parameters"];
   return describeRoute({
     operationId,
     tags: [tag],
@@ -76,9 +79,12 @@ export function operation(
     security: [],
     ...(body ? { requestBody: jsonBody(body) } : {}),
     ...description,
-    ...(query
-      ? { parameters: [...queryParameters(query), ...(description.parameters ?? [])] }
-      : {}),
+    get parameters() {
+      if (!query) {
+        return description.parameters;
+      }
+      return (parameters ??= [...queryParameters(query), ...(description.parameters ?? [])]);
+    },
     responses: {
       ...(response ? { 200: jsonResponse(response) } : {}),
       ...Object.fromEntries(

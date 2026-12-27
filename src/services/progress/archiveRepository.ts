@@ -11,6 +11,21 @@ export type ArchiveProgressSyncMutationRecord = {
   resultVersion: number;
 };
 
+type ArchiveRow = {
+  version: number;
+  marker: string;
+  checksum: string;
+  archive_index_hash: string;
+  format_version: number;
+  bits_per_archive: number;
+  archive_count: number;
+  retained_archive_ids: string;
+  updated_at: number | null;
+};
+
+const archiveColumns = `p.version, p.marker, p.checksum, p.archive_index_hash, p.format_version,
+                       p.bits_per_archive, p.archive_count, p.retained_archive_ids, p.updated_at`;
+
 type CommitArchiveProgressSyncOptions = {
   uid: string;
   mutationId: string;
@@ -40,29 +55,13 @@ export async function getUserArchiveProgress(
   uid: string,
 ): Promise<ArchiveProgressState> {
   const row = await db
-    .prepare(
-      `SELECT version, marker, checksum, archive_index_hash, format_version,
-            bits_per_archive, archive_count, retained_archive_ids, updated_at
-     FROM user_archive_progress
-     WHERE uid = ?1
-     LIMIT 1`,
-    )
+    .prepare(`SELECT ${archiveColumns} FROM user_archive_progress p WHERE uid = ?1 LIMIT 1`)
     .bind(uid)
-    .first<{
-      version: number;
-      marker: string;
-      checksum: string;
-      archive_index_hash: string;
-      format_version: number;
-      bits_per_archive: number;
-      archive_count: number;
-      retained_archive_ids: string;
-      updated_at: number | null;
-    }>();
-  if (!row) {
-    return emptyArchiveProgressState();
-  }
+    .first<ArchiveRow>();
+  return row ? archiveState(row) : emptyArchiveProgressState();
+}
 
+function archiveState(row: ArchiveRow): ArchiveProgressState {
   const checksum = String(row.checksum ?? "");
   return {
     version: Math.max(0, Number(row.version) || 0),
@@ -78,31 +77,53 @@ export async function getUserArchiveProgress(
   };
 }
 
-export async function getArchiveProgressSyncMutation(
+// Match map sync: a durable replay wins, a missing owner is distinct from
+// an existing owner with no archive bitmap.
+export async function readArchiveProgressSyncInput(
   db: D1Database,
   uid: string,
   mutationId: string,
-): Promise<ArchiveProgressSyncMutationRecord | null> {
+): Promise<
+  | { mutation: ArchiveProgressSyncMutationRecord; progress: null }
+  | { mutation: null; progress: ArchiveProgressState | null }
+> {
   const row = await db
     .prepare(
-      `SELECT request_hash, response_json, result_version
-     FROM archive_progress_sync_mutations
-     WHERE uid = ?1 AND mutation_id = ?2
-     LIMIT 1`,
+      `SELECT r.uid AS receipt_uid, r.request_hash, r.response_json, r.result_version,
+              u.id AS owner_id, p.uid AS archive_uid, ${archiveColumns}
+       FROM (SELECT 1) AS anchor
+       LEFT JOIN archive_progress_sync_mutations r ON r.uid = ?1 AND r.mutation_id = ?2
+       LEFT JOIN users u ON u.id = CASE WHEN r.uid IS NULL THEN ?1 END
+       LEFT JOIN user_archive_progress p ON p.uid = u.id`,
     )
     .bind(uid, mutationId)
-    .first<{
-      request_hash: string;
-      response_json: string;
-      result_version: number;
-    }>();
-  return row
-    ? {
+    .first<
+      ArchiveRow & {
+        receipt_uid: string | null;
+        owner_id: string | null;
+        archive_uid: string | null;
+        request_hash: string;
+        response_json: string;
+        result_version: number;
+      }
+    >();
+  if (row?.receipt_uid != null) {
+    return {
+      mutation: {
         requestHash: row.request_hash,
         responseJson: row.response_json,
         resultVersion: Number(row.result_version),
-      }
-    : null;
+      },
+      progress: null,
+    };
+  }
+  if (row?.owner_id == null) {
+    return { mutation: null, progress: null };
+  }
+  return {
+    mutation: null,
+    progress: row.archive_uid == null ? emptyArchiveProgressState() : archiveState(row),
+  };
 }
 
 export async function commitArchiveProgressSync(

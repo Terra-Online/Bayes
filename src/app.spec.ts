@@ -48,6 +48,38 @@ afterEach(() => {
 });
 
 describe("browser cross-origin access", () => {
+  it("drops cached origins when a deployment changes the allowlist or loopback policy", async () => {
+    const app = createApp();
+    database = createTestDatabase();
+    const env = {
+      ...createMockBindings({ DB: database.db }).bindings,
+      BETTER_AUTH_URL: "http://localhost:8787",
+      CORS_ORIGINS: "https://first.example",
+      FRONTEND_ORIGIN_ADDITIONS: "https://extra.example",
+    };
+    const allowed = async (origin: string) => {
+      const response = await app.request(
+        "/auth/v1/session",
+        {
+          method: "OPTIONS",
+          headers: { origin, "access-control-request-method": "GET" },
+        },
+        env,
+      );
+      return response.headers.get("access-control-allow-origin");
+    };
+    expect(await allowed("http://localhost:5100")).toBe("http://localhost:5100");
+    env.BETTER_AUTH_URL = "https://api.opendfieldmap.org";
+    expect(await allowed("http://localhost:5100")).toBeNull();
+    expect(await allowed("https://extra.example")).toBe("https://extra.example");
+    env.FRONTEND_ORIGIN_ADDITIONS = "";
+    expect(await allowed("https://extra.example")).toBeNull();
+    expect(await allowed("https://first.example")).toBe("https://first.example");
+    env.CORS_ORIGINS = "https://second.example";
+    expect(await allowed("https://first.example")).toBeNull();
+    expect(await allowed("https://second.example")).toBe("https://second.example");
+  });
+
   it.each(["https://world.opendfieldmap.org", "https://world.oem.re"])(
     "limits %s to feedback submission",
     async (origin) => {

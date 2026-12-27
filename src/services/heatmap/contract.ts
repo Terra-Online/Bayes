@@ -17,7 +17,7 @@ export type HeatmapWindow = (typeof windows)[number];
 type Vector = [number, number, number];
 type Point = [number, number];
 type Footprint = readonly Point[];
-type FloorShape = { center: Vector; axes: Point[] } & (
+type FloorShape = { center: Vector; axes?: Point[] } & (
   | { kind: "box"; half: Vector }
   | { kind: "sphere"; radius: number }
   | { kind: "polygon"; halfHeight: number; ring: Footprint }
@@ -43,7 +43,10 @@ export type HourBlock = { start: number; hours: number };
 // Source-authored floor volumes use the same inverse Unity ZXY rotation as Atlos Layers.
 function floorShape([kind, center, degrees, size, outline]: SourceShape): FloorShape {
   const [pitch, yaw, roll] = degrees.map((value) => (value * Math.PI) / 180);
-  const axes = [yaw, pitch, roll].map((angle): Point => [Math.cos(angle), Math.sin(angle)]);
+  const axes =
+    yaw !== 0 || pitch !== 0 || roll !== 0
+      ? [yaw, pitch, roll].map((angle): Point => [Math.cos(angle), Math.sin(angle)])
+      : undefined;
   if (kind === 2) {
     return { kind: "sphere", center, radius: outline as number, axes };
   }
@@ -75,7 +78,33 @@ const levels = new Map<string, Level>(
   ]),
 );
 
-const outdoor = new Map(Object.entries(registry.outdoor));
+// Outdoor membership uses projected polygon coordinates. Level bounds are
+// applied only after overlap resolution and cannot replace this broad phase.
+const outdoorEdgeTolerance = 1e-7;
+function outdoorArea(levelId: string, polygon: Footprint) {
+  const xs = polygon.map(([x]) => x);
+  const zs = polygon.map(([, z]) => z);
+  return {
+    levelId,
+    polygon,
+    minX: Math.min(...xs) - outdoorEdgeTolerance,
+    maxX: Math.max(...xs) + outdoorEdgeTolerance,
+    minZ: Math.min(...zs) - outdoorEdgeTolerance,
+    maxZ: Math.max(...zs) + outdoorEdgeTolerance,
+  };
+}
+const outdoor = new Map(
+  Object.entries(registry.outdoor).map(([id, region]) => [
+    id,
+    {
+      transform: region.transform,
+      scale: 2 ** region.zoom,
+      areas: Object.entries(region.areas).map(([levelId, polygon]) =>
+        outdoorArea(levelId, polygon as Point[]),
+      ),
+    },
+  ]),
+);
 
 function sceneId(levelId: string, floor: number): string {
   return floor === 0 ? levelId : `${levelId}.f${floor}`;
@@ -98,8 +127,10 @@ export function getHeatmapScene(scene: string): HeatmapScene | undefined {
 function ringContains(ring: Footprint, x: number, z: number, edgeTolerance = 0): boolean {
   let inside = false;
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const [ax, az] = ring[j];
-    const [bx, bz] = ring[i];
+    const ax = ring[j][0],
+      az = ring[j][1];
+    const bx = ring[i][0],
+      bz = ring[i][1];
     const cross = (x - ax) * (bz - az) - (z - az) * (bx - ax);
     if (
       Math.abs(cross) <= 1e-7 &&
@@ -124,13 +155,23 @@ function containsFloor(shape: FloorShape, pos: EndfieldPositionData["pos"]): boo
   if (shape.kind === "sphere") {
     return Math.hypot(x, y, z) <= shape.radius;
   }
-  const [[cy, sy], [cp, sp], [cr, sr]] = shape.axes;
-  [x, z] = [x * cy - z * sy, x * sy + z * cy];
-  [y, z] = [y * cp + z * sp, -y * sp + z * cp];
-  [x, y] = [x * cr + y * sr, -x * sr + y * cr];
+  if (shape.axes) {
+    // Preserve the inverse ZXY rotation order without allocating temporary
+    // vectors for every volume on every position frame.
+    const yaw = shape.axes[0],
+      pitch = shape.axes[1],
+      roll = shape.axes[2];
+    const yawX = x * yaw[0] - z * yaw[1];
+    const yawZ = x * yaw[1] + z * yaw[0];
+    const pitchY = y * pitch[0] + yawZ * pitch[1];
+    z = -y * pitch[1] + yawZ * pitch[0];
+    x = yawX * roll[0] + pitchY * roll[1];
+    y = -yawX * roll[1] + pitchY * roll[0];
+  }
   if (shape.kind === "box") {
-    const [hx, hy, hz] = shape.half;
-    return Math.abs(x) <= hx && Math.abs(y) <= hy && Math.abs(z) <= hz;
+    return (
+      Math.abs(x) <= shape.half[0] && Math.abs(y) <= shape.half[1] && Math.abs(z) <= shape.half[2]
+    );
   }
   return Math.abs(y) <= shape.halfHeight && ringContains(shape.ring, x, z);
 }
@@ -155,17 +196,27 @@ function outdoorLevel(id: string, x: number, z: number): string | undefined {
     return undefined;
   }
   const [sx, sz, ox, oz] = region.transform;
-  const scale = 2 ** region.zoom;
-  const px = (x * sx + ox) * scale;
-  const pz = -(z * sz + oz) * scale;
-  const candidates = Object.entries(region.areas)
-    .map(([levelId, polygon]) => ({ levelId, polygon: polygon as Point[] }))
-    .filter(({ polygon }) => ringContains(polygon, px, pz, 1e-7))
-    .map(({ levelId, polygon }) => ({
-      levelId,
-      subregion: levels.get(levelId)!.subregion,
-      distance: clearance(polygon, px, pz),
-    }));
+  const px = (x * sx + ox) * region.scale;
+  const pz = -(z * sz + oz) * region.scale;
+  const matches: ReturnType<typeof outdoorArea>[] = [];
+  for (const area of region.areas) {
+    if (px < area.minX || px > area.maxX || pz < area.minZ || pz > area.maxZ) {
+      continue;
+    }
+    if (ringContains(area.polygon, px, pz, outdoorEdgeTolerance)) {
+      matches.push(area);
+    }
+  }
+  // Clearance only distinguishes overlapping outdoor polygons.
+  if (matches.length <= 1) {
+    const levelId = matches[0]?.levelId;
+    return levelId && levels.get(levelId)?.mapId === id ? levelId : undefined;
+  }
+  const candidates = matches.map(({ levelId, polygon }) => ({
+    levelId,
+    subregion: levels.get(levelId)!.subregion,
+    distance: clearance(polygon, px, pz),
+  }));
   // Atlos resolves overlapping polygons by clearance, then the authored subregion ID.
   const ranked = candidates.map((candidate) => {
     let wins = 0;
@@ -217,7 +268,12 @@ function resolveLevel(position: EndfieldPositionData): string | undefined {
 
 export function cellObservation(position: EndfieldPositionData): CellObservation | undefined {
   const { x, y, z } = position.pos;
-  if (position.isOnline !== true || ![x, y, z].every(Number.isFinite)) {
+  if (
+    position.isOnline !== true ||
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(z)
+  ) {
     return undefined;
   }
   const levelId = resolveLevel(position);

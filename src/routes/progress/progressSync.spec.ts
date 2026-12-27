@@ -559,6 +559,42 @@ describe("progress HTTP access and manifests", () => {
     ).toEqual({ progress_version: 0, progress_cloud_synced: 0 });
   });
 
+  it.each(["map", "archive"] as const)(
+    "rechecks the %s index after a KV repair, miss or failed read on a warm object",
+    async (kind) => {
+      const hash = await fixture.registerManifest(kind);
+      const archive = kind === "archive";
+      const key = [...fixture.kv.keys()].find((key) => key.endsWith(hash))!;
+      const original = fixture.kv.get(key)!;
+      const ids = archive ? "archiveIds" : "pointIds";
+      await fixture.expectAcceptedSync(
+        await fixture.syncProgress(
+          hash,
+          "before-repair",
+          archive ? { setArchiveIds: ["p1"] } : { setPointIds: ["p1"] },
+          kind,
+        ),
+      );
+      await fixture.drainStatsDeliveries();
+      fixture.kv.set(key, "{");
+      expect(await fixture.readProgress(hash, kind)).toMatchObject({ [ids]: ["p1"] });
+      expect(fixture.kv.get(key)).toEqual(original);
+      expect(await fixture.readProgress(hash, kind)).toMatchObject({ [ids]: ["p1"] });
+
+      const table = archive ? "archive_progress_manifests" : "progress_marker_manifests";
+      fixture.database.sqlite.exec(`DELETE FROM ${table}`);
+      const path = archive
+        ? `/archive/state?archiveIndexHash=${hash}`
+        : `/state?markerIndexHash=${hash}`;
+      vi.spyOn(fixture.env.OEM_KV!, "get").mockRejectedValueOnce(new Error("KV unavailable"));
+      expect((await fixture.request(path)).status).toBe(409);
+      fixture.kv.delete(key);
+      expect((await fixture.request(path)).status).toBe(409);
+      await fixture.registerManifest(kind);
+      expect(await fixture.readProgress(hash, kind)).toMatchObject({ [ids]: ["p1"] });
+    },
+  );
+
   it("keeps map, archive and public stats unavailable while stabilization is locked, including by default", async () => {
     for (const flag of [undefined, "true"]) {
       fixture.env.LOCK_PROGRESS_ENDPOINTS = flag;

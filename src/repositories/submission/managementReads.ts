@@ -95,7 +95,6 @@ const snapshot = (
 const candidates = `candidates AS (SELECT
   s.id,s.kind,s.poi_type AS poiType,s.user_id AS userId,s.created_at AS createdAt,
   s.deleted_at AS deletedAt,s.deleted_by AS deletedBy,f.review_status AS reviewStatus,
-  EXISTS (SELECT 1 FROM ugc_submission_flags g WHERE g.submission_id=s.id AND g.active=1) AS hasFlags,
   CASE WHEN s.deleted_at IS NOT NULL
     OR f.review_status IN ('rejected','unknown') THEN 'stale'
     WHEN f.review_status IN ('pending_openai','pending_audit') THEN f.review_status
@@ -155,7 +154,9 @@ export async function listManagementSubmissions(
   if (input.submissionId) {
     add("id =", input.submissionId);
   } else if (input.mode === "reports") {
-    clauses.push("hasFlags = 1");
+    // Drive the report queue from the much smaller set of reported IDs.
+    // IN also keeps a submission with several reporters on one page row.
+    clauses.push("id IN (SELECT submission_id FROM ugc_submission_flags WHERE active=1)");
   } else {
     if (input.reviewStatus) {
       add("reviewStatus =", input.reviewStatus);
@@ -177,7 +178,15 @@ export async function listManagementSubmissions(
         bindings.push(status);
         return `?${bindings.length}`;
       });
-      clauses.push(`status IN (${params.join(",")})`);
+      // For live pending revisions, the derived status is exactly reviewStatus.
+      // Let SQLite use the snapshot queue index before evaluating the page.
+      if (
+        input.statuses.every((status) => status === "pending_openai" || status === "pending_audit")
+      ) {
+        clauses.push(`deletedAt IS NULL AND reviewStatus IN (${params.join(",")})`);
+      } else {
+        clauses.push(`status IN (${params.join(",")})`);
+      }
     }
     if (input.createdFrom) {
       bindings.push(input.createdFrom);

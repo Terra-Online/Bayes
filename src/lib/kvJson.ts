@@ -5,11 +5,11 @@ type KvJsonReadOptions = {
   cacheTtl?: number;
 };
 
-export async function getJsonFromKv<T>(
+export async function getTextFromKv(
   kv: KVNamespace | undefined,
   key: string,
   options?: KvJsonReadOptions,
-): Promise<T | null> {
+): Promise<string | null> {
   if (!kv) {
     return null;
   }
@@ -18,13 +18,25 @@ export async function getJsonFromKv<T>(
     options?.cacheTtl === undefined
       ? undefined
       : Math.max(options.cacheTtl, DEFAULT_KV_READ_CACHE_TTL_SECONDS);
-  let raw: string | null;
   try {
-    raw =
-      cacheTtl === undefined ? await kv.get(key) : await kv.get(key, { type: "text", cacheTtl });
+    return cacheTtl === undefined
+      ? await kv.get(key)
+      : await kv.get(key, { type: "text", cacheTtl });
   } catch {
     return null;
   }
+}
+
+export async function getJsonFromKv<T>(
+  kv: KVNamespace | undefined,
+  key: string,
+  options?: KvJsonReadOptions,
+): Promise<T | null> {
+  const raw = await getTextFromKv(kv, key, options);
+  return parseKvJson<T>(raw);
+}
+
+export function parseKvJson<T>(raw: string | null): T | null {
   if (!raw) {
     return null;
   }

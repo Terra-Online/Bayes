@@ -55,11 +55,9 @@ export function bridgePositionStream(
             requestId: options.requestId,
           };
         } else if (event.type === "position") {
-          payload = {
-            type: "position",
-            data: event.data,
-            ...(options.includeBinding ? { binding: event.binding } : {}),
-          };
+          payload = options.includeBinding
+            ? { type: "position", data: event.data, binding: event.binding }
+            : { type: "position", data: event.data };
         }
         server.send(JSON.stringify(payload));
         if (event.type === "status" && event.status === "connected") {

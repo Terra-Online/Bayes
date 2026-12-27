@@ -1,3 +1,5 @@
+import { Buffer } from "node:buffer";
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -7,14 +9,6 @@ type SecretAesKeySlot = {
 };
 
 const secretAesKeySlots = new WeakMap<SubtleCrypto, SecretAesKeySlot>();
-
-function toBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (const b of bytes) {
-    binary += String.fromCharCode(b);
-  }
-  return btoa(binary);
-}
 
 function fromBase64(value: string): Uint8Array {
   const binary = atob(value);
@@ -34,7 +28,7 @@ function fromBase64Url(value: string): Uint8Array {
 }
 
 function toBase64Url(bytes: Uint8Array): string {
-  return toBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64url");
 }
 
 export function createToken(size = 32): string {
@@ -103,5 +97,5 @@ export async function sha256Hex(value: string | ArrayBuffer): Promise<string> {
     "SHA-256",
     typeof value === "string" ? encoder.encode(value) : value,
   );
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return Buffer.from(digest).toString("hex");
 }

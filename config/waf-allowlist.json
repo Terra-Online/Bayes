@@ -16,6 +16,7 @@
     "/openapi.json",
     "/progress/v1",
     "/sync/v1",
+    "/ugc/v1",
     "/uploads/v1"
   ]
 }

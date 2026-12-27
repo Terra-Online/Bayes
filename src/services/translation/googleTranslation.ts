@@ -356,10 +356,12 @@ export async function translateText(
     if (isSameTranslationLanguage(googleLanguage, payload.targetLanguage)) {
       return;
     }
-    indexesBySourceLanguage.set(googleLanguage, [
-      ...(indexesBySourceLanguage.get(googleLanguage) ?? []),
-      index,
-    ]);
+    const indexes = indexesBySourceLanguage.get(googleLanguage);
+    if (indexes) {
+      indexes.push(index);
+    } else {
+      indexesBySourceLanguage.set(googleLanguage, [index]);
+    }
   });
 
   await Promise.all(

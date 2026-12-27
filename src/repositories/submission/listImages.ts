@@ -1,5 +1,6 @@
-import { publicImageSelection, ownerImageSelection } from "./imageSelection";
-import { mapSubmission, publicImageFromRow, toCount } from "./mapper";
+import { bindIdList, pageMarkerIds } from "./idList";
+import { ownerImageListSelection } from "./imageSelection";
+import { mapCountedImage, publicImageFromRow, toCount } from "./mapper";
 import type { PublicSubmissionImage, UserSubmissionImage } from "./types";
 
 export function buildImageScopeFilters(
@@ -27,33 +28,92 @@ function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, (character) => `\\${character}`);
 }
 
+// Point details and per-marker cache fills need only the first matching rows.
+// With one point, equality on the indexed prefix lets SQLite stop at the limit.
+// A multi-point read still ranks each partition independently.
+function imagePage(
+  source: "public" | "owner",
+  markerIds: string[],
+  scope: ReturnType<typeof buildImageScopeFilters>,
+  limit: number,
+) {
+  const owner = source === "owner";
+  const markers = bindIdList(markerIds, owner ? "?2" : "?1");
+  const limitParam = `?${(owner ? 3 : 2) + scope.bindings.length}`;
+  const single = markerIds.length === 1 && Number.isInteger(limit);
+  const filters = ["kind = 'image'", `poi_id IN (${markers.members})`, ...scope.clauses];
+  if (owner) {
+    filters.push("user_id = ?1");
+  }
+  const columns = `id, poi_id, user_id, snapshot_id, content,
+                   file_path, created_at, ${owner ? "poi_hash, poi_type, status, public_snapshot_id" : "'active' AS status"}`;
+  const from = `FROM ${owner ? ownerImageListSelection : "v_ugc_public_submissions"}
+                WHERE ${filters.join(" AND ")}`;
+  if (single) {
+    // All outer joins use unique user or (submission, user) keys. Keeping
+    // the limit on the final query avoids a second sort of the same page.
+    return {
+      markerValue: markers.value,
+      ranked: `ranked_images AS (SELECT ${columns} ${from})`,
+      order: `ORDER BY s.created_at DESC, s.id DESC LIMIT ${limitParam}`,
+    };
+  }
+  return {
+    markerValue: markers.value,
+    ranked: `ranked_images AS (
+      SELECT * FROM (
+        SELECT ${columns},
+          ROW_NUMBER() OVER (PARTITION BY poi_id ORDER BY created_at DESC, id DESC) AS poi_rank
+        ${from}
+      ) WHERE poi_rank <= ${limitParam}
+    )`,
+    order: "ORDER BY s.poi_id ASC, s.created_at DESC, s.id DESC",
+  };
+}
+
+// Both counts are indexed lookups on the selected page. Avoid materializing the
+// whole candidate set again for two separate aggregate joins.
+const imageListColumns = `s.id, s.poi_id, s.snapshot_id, s.content, s.file_path, s.created_at, s.status,
+  (SELECT COUNT(*) FROM ugc_submission_upvotes INDEXED BY sqlite_autoindex_ugc_submission_upvotes_1
+   WHERE submission_id = s.id AND active = 1) AS upvote_count,
+  (SELECT COUNT(*) FROM ugc_submission_flags
+   WHERE submission_id = s.id AND active = 1) AS flag_count,
+  u.id AS submitter_uid,
+  u.uid_number AS user_uid_number,
+  u.uid_suffix AS user_uid_suffix,
+  u.nickname AS user_nickname`;
+
+type ImagePage = {
+  markerId?: string;
+  markerIds?: string[];
+  assetBaseUrl: string;
+  limit?: number;
+  pathPrefix?: string;
+  excludePathPrefix?: string;
+};
+
+type Gallery = ImagePage & { viewerUserId?: string };
+type OwnImages = ImagePage & { userId: string; privateAssetBaseUrl: string };
+type Row = Record<string, unknown>;
+
 export async function listActiveImagesByMarker(
   db: D1Database,
-  payload: {
-    markerId?: string;
-    markerIds?: string[];
-    assetBaseUrl: string;
-    limit?: number;
-    pathPrefix?: string;
-    excludePathPrefix?: string;
-    viewerUserId?: string;
-  },
+  payload: Gallery,
 ): Promise<PublicSubmissionImage[]> {
-  const requestedIds = payload.markerIds ?? (payload.markerId ? [payload.markerId] : []);
-  const markerIds = [...new Set(requestedIds.map((item) => item.trim()).filter(Boolean))].slice(
-    0,
-    100,
-  );
+  const markerIds = pageMarkerIds(payload);
   if (markerIds.length === 0) {
     return [];
   }
 
+  const result = await prepareGallery(db, payload, markerIds).all<Row>();
+  return mapGallery(result, payload);
+}
+
+function prepareGallery(db: D1Database, payload: Gallery, markerIds: string[]) {
   const limit = Math.min(Math.max(payload.limit ?? 6, 1), 24);
-  const filters: string[] = ["poi_id IN (SELECT value FROM json_each(?1))", "kind = 'image'"];
   const scope = buildImageScopeFilters(payload, 1);
-  filters.push(...scope.clauses);
-  const limitBindingOffset = 1 + scope.bindings.length;
-  const viewerBindingOffset = limitBindingOffset + 1;
+  const page = imagePage("public", markerIds, scope, limit);
+  const viewerBindingOffset = 2 + scope.bindings.length;
   const viewerSelect = payload.viewerUserId
     ? `,
          CASE WHEN uv.user_id IS NULL THEN 0 ELSE 1 END AS viewer_upvoted,
@@ -65,55 +125,19 @@ export async function listActiveImagesByMarker(
        LEFT JOIN ugc_submission_flags uf ON uf.submission_id = s.id AND uf.user_id = ?${viewerBindingOffset + 2} AND uf.active = 1`
     : "";
   const viewerBindings = payload.viewerUserId ? [payload.viewerUserId, payload.viewerUserId] : [];
-  const result = await db
+  return db
     .prepare(
-      `WITH ranked_images AS (
-         SELECT
-           *,
-           ROW_NUMBER() OVER (PARTITION BY poi_id ORDER BY created_at DESC, id DESC) AS poi_rank
-         FROM ${publicImageSelection}
-         WHERE ${filters.join(" AND ")}
-       ),
-       selected_images AS (
-         SELECT *
-         FROM ranked_images
-         WHERE poi_rank <= ?${limitBindingOffset + 1}
-       ),
-       upvote_counts AS (
-         SELECT submission_id, COUNT(*) AS upvote_count
-         FROM ugc_submission_upvotes INDEXED BY sqlite_autoindex_ugc_submission_upvotes_1
-         WHERE active = 1
-           AND submission_id IN (SELECT id FROM selected_images)
-         GROUP BY submission_id
-       ),
-       flag_counts AS (
-         SELECT submission_id, COUNT(*) AS flag_count
-         FROM ugc_submission_flags
-         WHERE active = 1
-           AND submission_id IN (SELECT id FROM selected_images)
-         GROUP BY submission_id
-       )
-       SELECT
-         s.*,
-         COALESCE(v.upvote_count, 0) AS upvote_count,
-         COALESCE(f.flag_count, 0) AS flag_count,
-         u.id AS submitter_uid,
-         u.uid_number AS user_uid_number,
-         u.uid_suffix AS user_uid_suffix,
-         u.role AS user_role,
-         u.karma AS user_karma,
-         u.nickname AS user_nickname
-         ${viewerSelect}
-       FROM selected_images s
-       LEFT JOIN upvote_counts v ON v.submission_id = s.id
-       LEFT JOIN flag_counts f ON f.submission_id = s.id
+      `WITH ${page.ranked}
+       SELECT ${imageListColumns}${viewerSelect}
+       FROM ranked_images s
        ${viewerJoin}
        LEFT JOIN users u ON u.id = s.user_id
-       ORDER BY s.poi_id ASC, s.created_at DESC, s.id DESC`,
+       ${page.order}`,
     )
-    .bind(JSON.stringify(markerIds), ...scope.bindings, limit, ...viewerBindings)
-    .all<Record<string, unknown>>();
+    .bind(page.markerValue, ...scope.bindings, limit, ...viewerBindings);
+}
 
+function mapGallery(result: D1Result<Row>, payload: Gallery) {
   return (result.results ?? []).map((row) =>
     publicImageFromRow(row, payload.assetBaseUrl, payload.viewerUserId),
   );
@@ -121,86 +145,36 @@ export async function listActiveImagesByMarker(
 
 export async function listUserImagesByMarker(
   db: D1Database,
-  payload: {
-    userId: string;
-    markerId?: string;
-    markerIds?: string[];
-    assetBaseUrl: string;
-    privateAssetBaseUrl: string;
-    limit?: number;
-    pathPrefix?: string;
-    excludePathPrefix?: string;
-  },
+  payload: OwnImages,
 ): Promise<UserSubmissionImage[]> {
-  const requestedIds = payload.markerIds ?? (payload.markerId ? [payload.markerId] : []);
-  const markerIds = [...new Set(requestedIds.map((item) => item.trim()).filter(Boolean))].slice(
-    0,
-    100,
-  );
+  const markerIds = pageMarkerIds(payload);
   if (markerIds.length === 0) {
     return [];
   }
 
+  const result = await prepareOwnImages(db, payload, markerIds).all<Row>();
+  return mapOwnImages(result, payload);
+}
+
+function prepareOwnImages(db: D1Database, payload: OwnImages, markerIds: string[]) {
   const limit = Math.min(Math.max(payload.limit ?? 6, 1), 24);
-  const filters: string[] = [
-    "user_id = ?1",
-    "poi_id IN (SELECT value FROM json_each(?2))",
-    "kind = 'image'",
-  ];
   const scope = buildImageScopeFilters(payload, 2);
-  filters.push(...scope.clauses);
-  const extraBindings = scope.bindings;
-  const limitBindingOffset = extraBindings.length + 2;
+  const page = imagePage("owner", markerIds, scope, limit);
 
-  const result = await db
+  return db
     .prepare(
-      `WITH ranked_images AS (
-         SELECT
-           *,
-           ROW_NUMBER() OVER (PARTITION BY poi_id ORDER BY created_at DESC, id DESC) AS poi_rank
-         FROM ${ownerImageSelection}
-         WHERE ${filters.join(" AND ")}
-       ),
-       selected_images AS (
-         SELECT *
-         FROM ranked_images
-         WHERE poi_rank <= ?${limitBindingOffset + 1}
-       ),
-       upvote_counts AS (
-         SELECT submission_id, COUNT(*) AS upvote_count
-         FROM ugc_submission_upvotes INDEXED BY sqlite_autoindex_ugc_submission_upvotes_1
-         WHERE active = 1
-           AND submission_id IN (SELECT id FROM selected_images)
-         GROUP BY submission_id
-       ),
-       flag_counts AS (
-         SELECT submission_id, COUNT(*) AS flag_count
-         FROM ugc_submission_flags
-         WHERE active = 1
-           AND submission_id IN (SELECT id FROM selected_images)
-         GROUP BY submission_id
-       )
-       SELECT
-         s.*,
-         COALESCE(v.upvote_count, 0) AS upvote_count,
-         COALESCE(f.flag_count, 0) AS flag_count,
-         u.id AS submitter_uid,
-         u.uid_number AS user_uid_number,
-         u.uid_suffix AS user_uid_suffix,
-         u.role AS user_role,
-         u.karma AS user_karma,
-         u.nickname AS user_nickname
-       FROM selected_images s
-       LEFT JOIN upvote_counts v ON v.submission_id = s.id
-       LEFT JOIN flag_counts f ON f.submission_id = s.id
+      `WITH ${page.ranked}
+       SELECT ${imageListColumns}, s.poi_hash, s.poi_type, s.public_snapshot_id
+       FROM ranked_images s
        LEFT JOIN users u ON u.id = s.user_id
-       ORDER BY s.poi_id ASC, s.created_at DESC, s.id DESC`,
+       ${page.order}`,
     )
-    .bind(payload.userId, JSON.stringify(markerIds), ...extraBindings, limit)
-    .all<Record<string, unknown>>();
+    .bind(payload.userId, page.markerValue, ...scope.bindings, limit);
+}
 
+function mapOwnImages(result: D1Result<Row>, payload: OwnImages) {
   return (result.results ?? []).map((row) => {
-    const submission = mapSubmission(row);
+    const submission = mapCountedImage(row);
     const filePath = submission.filePath ?? "";
     const assetBaseUrl =
       row.snapshot_id !== row.public_snapshot_id
@@ -209,25 +183,44 @@ export async function listUserImagesByMarker(
     return {
       id: submission.id,
       markerId: submission.markerId,
-      poiHash: submission.poiHash,
-      poiType: submission.poiType,
+      poiHash: String(row.poi_hash),
+      poiType: String(row.poi_type),
       snapshotId: submission.snapshotId,
       url: `${assetBaseUrl}/${filePath}`,
       filePath,
       content: submission.content,
       createdAt: submission.createdAt,
-      author:
-        submission.submitter?.publicUid && submission.submitter.nickname
-          ? {
-              nickname: submission.submitter.nickname,
-              publicUid: submission.submitter.publicUid,
-            }
-          : null,
+      author: submission.author,
       upvoteCount: toCount(row.upvote_count),
-      flagCount: toCount(row.flag_count),
+      flagCount: submission.flagCount,
       status: submission.status,
     };
   });
+}
+
+// Only the aggregate detail endpoint requests both fresh pages together.
+// A failed read-only batch has no partial results. Split once on failure
+// so the good section survives and the original per-section errors apply.
+export function readDetailImagePages(db: D1Database, page: OwnImages) {
+  const ids = pageMarkerIds(page);
+  if (!ids.length) {
+    return {
+      images: Promise.resolve<PublicSubmissionImage[]>([]),
+      mine: Promise.resolve<UserSubmissionImage[]>([]),
+    };
+  }
+  const gallery = { ...page, viewerUserId: page.userId };
+  const batch = async () =>
+    db.batch<Row>([prepareGallery(db, gallery, ids), prepareOwnImages(db, page, ids)]);
+  const rows = batch().catch(() => []);
+  return {
+    images: rows.then(([result]) =>
+      result?.success ? mapGallery(result, gallery) : listActiveImagesByMarker(db, gallery),
+    ),
+    mine: rows.then(([, result]) =>
+      result?.success ? mapOwnImages(result, page) : listUserImagesByMarker(db, page),
+    ),
+  };
 }
 
 export interface ImageViewerReaction {
@@ -245,18 +238,18 @@ export async function listImageViewerReactionsByMarker(
     excludePathPrefix?: string;
   },
 ): Promise<Map<string, ImageViewerReaction>> {
-  const markerIds = [
-    ...new Set(payload.markerIds.map((item) => item.trim()).filter(Boolean)),
-  ].slice(0, 100);
+  const markerIds = pageMarkerIds(payload);
   const submissionIds = [...new Set(payload.submissionIds)];
   if (markerIds.length === 0 || submissionIds.length === 0) {
     return new Map();
   }
 
   const scope = buildImageScopeFilters(payload, 3);
+  const markers = bindIdList(markerIds, "?2");
+  const submissions = bindIdList(submissionIds, "?3");
   const filters = [
-    "s.id IN (SELECT value FROM json_each(?3))",
-    "s.poi_id IN (SELECT value FROM json_each(?2))",
+    `s.id IN (${submissions.members})`,
+    `s.poi_id IN (${markers.members})`,
     "s.kind = 'image'",
     ...scope.clauses.map((clause) => `selected.${clause}`),
   ];
@@ -277,12 +270,7 @@ export async function listImageViewerReactionsByMarker(
      WHERE ${filters.join(" AND ")}
        AND (u.user_id IS NOT NULL OR f.user_id IS NOT NULL)`,
     )
-    .bind(
-      payload.userId,
-      JSON.stringify(markerIds),
-      JSON.stringify(submissionIds),
-      ...scope.bindings,
-    )
+    .bind(payload.userId, markers.value, submissions.value, ...scope.bindings)
     .all<Record<string, unknown>>();
 
   return new Map(

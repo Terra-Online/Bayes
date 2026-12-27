@@ -1,5 +1,6 @@
 import { sha256Hex } from "@/lib/crypto";
 import { DEFAULT_KV_READ_CACHE_TTL_SECONDS, getJsonFromKv, putJsonToKv } from "@/lib/kvJson";
+import type { MarkerHashes } from "@/publicRead/contract/cacheKeys";
 import {
   PUBLIC_MARKER_IMAGE_CACHE_LIMIT,
   type PublicImageCacheNamespace,
@@ -16,28 +17,21 @@ type PublicMarkerImageCacheEntry = {
   items: PublicSubmissionImage[];
 };
 
-async function getPublicMarkerImageCacheKey(
+function getPublicMarkerImageCacheKey(
   namespace: PublicImageCacheNamespace,
-  markerId: string,
-): Promise<string> {
+  markerHash: string,
+): string {
   const version = "v3";
-  return `ugc:marker-images:${version}:${namespace}:${await sha256Hex(markerId)}`;
+  return `ugc:marker-images:${version}:${namespace}:${markerHash}`;
 }
 
 async function readPublicMarkerImageCache(
-  kv: KVNamespace | undefined,
-  namespace: PublicImageCacheNamespace,
-  markerId: string,
+  kv: KVNamespace,
+  key: string,
 ): Promise<PublicSubmissionImage[] | null> {
-  if (!kv) {
-    return null;
-  }
-
-  const entry = await getJsonFromKv<PublicMarkerImageCacheEntry>(
-    kv,
-    await getPublicMarkerImageCacheKey(namespace, markerId),
-    { cacheTtl: DEFAULT_KV_READ_CACHE_TTL_SECONDS },
-  );
+  const entry = await getJsonFromKv<PublicMarkerImageCacheEntry>(kv, key, {
+    cacheTtl: DEFAULT_KV_READ_CACHE_TTL_SECONDS,
+  });
   if (!entry || !Array.isArray(entry.items)) {
     return null;
   }
@@ -46,26 +40,16 @@ async function readPublicMarkerImageCache(
 }
 
 async function writePublicMarkerImageCache(
-  kv: KVNamespace | undefined,
-  namespace: PublicImageCacheNamespace,
-  markerId: string,
+  kv: KVNamespace,
+  key: string,
   items: PublicSubmissionImage[],
 ): Promise<void> {
-  if (!kv) {
-    return;
-  }
-
   const expirationTtl =
     items.length > 0
       ? PUBLIC_MARKER_IMAGE_POSITIVE_TTL_SECONDS
       : PUBLIC_MARKER_IMAGE_EMPTY_TTL_SECONDS;
 
-  await putJsonToKv(
-    kv,
-    await getPublicMarkerImageCacheKey(namespace, markerId),
-    { items },
-    { expirationTtl },
-  );
+  await putJsonToKv(kv, key, { items }, { expirationTtl });
 }
 
 export async function deletePublicMarkerImageCache(
@@ -76,9 +60,10 @@ export async function deletePublicMarkerImageCache(
     return;
   }
 
+  const markerHash = await sha256Hex(markerId);
   await Promise.all(
     PUBLIC_IMAGE_CACHE_NAMESPACES.map(async (namespace) => {
-      await kv.delete(await getPublicMarkerImageCacheKey(namespace, markerId));
+      await kv.delete(getPublicMarkerImageCacheKey(namespace, markerHash));
     }),
   );
 }
@@ -115,16 +100,34 @@ export async function listCachedPublicImagesByMarker(payload: {
   excludePathPrefix?: string;
   limit: number;
   cacheNamespace: PublicImageCacheNamespace;
+  hashes?: MarkerHashes;
   waitUntil: (promise: Promise<unknown>) => void;
 }): Promise<PublicSubmissionImage[]> {
-  const grouped = new Map<string, PublicSubmissionImage[]>();
+  const { kv, hashes, cacheNamespace } = payload;
+  const keyFor = (digest: string) => getPublicMarkerImageCacheKey(cacheNamespace, digest);
   const missingIds: string[] = [];
+  const single = payload.markerIds.length === 1;
+  if (kv && single) {
+    const id = payload.markerIds[0]!;
+    const images = await readPublicMarkerImageCache(
+      kv,
+      keyFor(await (hashes?.get(id) ?? sha256Hex(id))),
+    );
+    if (images) {
+      return images.slice(0, payload.limit);
+    }
+    missingIds.push(id);
+  }
 
-  if (payload.kv) {
+  const grouped = new Map<string, PublicSubmissionImage[]>();
+  if (kv && !single) {
     const cacheResults = await Promise.all(
       [...new Set(payload.markerIds)].map(async (markerId) => ({
         markerId,
-        images: await readPublicMarkerImageCache(payload.kv, payload.cacheNamespace, markerId),
+        images: await readPublicMarkerImageCache(
+          kv,
+          keyFor(await (hashes?.get(markerId) ?? sha256Hex(markerId))),
+        ),
       })),
     );
 
@@ -135,7 +138,7 @@ export async function listCachedPublicImagesByMarker(payload: {
         missingIds.push(markerId);
       }
     });
-  } else {
+  } else if (!kv) {
     missingIds.push(...new Set(payload.markerIds));
   }
 
@@ -152,14 +155,13 @@ export async function listCachedPublicImagesByMarker(payload: {
     for (const [markerId, values] of loaded) {
       grouped.set(markerId, values);
     }
-    if (payload.kv) {
+    if (kv) {
       payload.waitUntil(
         Promise.all(
-          markerIds.map((markerId) =>
+          markerIds.map(async (markerId) =>
             writePublicMarkerImageCache(
-              payload.kv,
-              payload.cacheNamespace,
-              markerId,
+              kv,
+              keyFor(await (hashes?.get(markerId) ?? sha256Hex(markerId))),
               loaded.get(markerId)!,
             ),
           ),

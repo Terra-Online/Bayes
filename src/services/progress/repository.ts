@@ -57,6 +57,22 @@ type ProgressSyncInputRow = Record<string, unknown> &
     | { receipt_uid: null; progress_owner_id: string | null }
   );
 
+const progressColumns = `u.progress_version, u.progress_marker, u.progress_checksum,
+  u.progress_marker_index_hash, u.progress_format_version, u.progress_bits_per_point,
+  u.progress_point_count, u.progress_retained_point_ids, u.progress_updated_at,
+  u.progress_last_mutation_id, u.progress_cloud_synced, u.progress_synced_at`;
+
+export async function readUserProgress(
+  db: D1Database,
+  uid: string,
+): Promise<UserProgressRecord | null> {
+  const row = await db
+    .prepare(`SELECT ${progressColumns} FROM users u WHERE u.id = ?1`)
+    .bind(uid)
+    .first<Record<string, unknown>>();
+  return row ? mapUserProgress(row) : null;
+}
+
 /** A persisted receipt takes precedence even when there is no current user row. */
 export async function readProgressSyncInput(
   db: D1Database,
@@ -67,10 +83,7 @@ export async function readProgressSyncInput(
     .prepare(
       `SELECT receipt.uid AS receipt_uid, receipt.request_hash, receipt.response_json,
               receipt.result_version, receipt.created_at AS receipt_created_at,
-              u.id AS progress_owner_id, u.progress_version, u.progress_marker, u.progress_checksum,
-              u.progress_marker_index_hash, u.progress_format_version, u.progress_bits_per_point,
-              u.progress_point_count, u.progress_retained_point_ids, u.progress_updated_at,
-              u.progress_last_mutation_id, u.progress_cloud_synced, u.progress_synced_at
+              u.id AS progress_owner_id, ${progressColumns}
        FROM (SELECT 1) AS anchor
        LEFT JOIN progress_sync_mutations AS receipt ON receipt.uid = ?1 AND receipt.mutation_id = ?2
        LEFT JOIN users AS u ON u.id = CASE WHEN receipt.uid IS NULL THEN ?1 END`,
@@ -96,6 +109,7 @@ function prepareProgressUpdate(
   db: D1Database,
   uid: string,
   progress: UserProgressWrite,
+  retained: string,
 ): D1PreparedStatement {
   return db
     .prepare(
@@ -124,7 +138,7 @@ function prepareProgressUpdate(
       progress.formatVersion,
       progress.bitsPerPoint,
       progress.pointCount,
-      JSON.stringify(progress.retainedPointIds),
+      retained,
       progress.updatedAt,
       progress.clientMutationId,
       progress.cloudSynced ? 1 : 0,
@@ -135,11 +149,14 @@ function prepareProgressUpdate(
 export async function commitProgressSync(
   db: D1Database,
   options: CommitProgressSyncOptions,
-): Promise<void> {
+): Promise<ProgressStatsOutboxRecord | undefined> {
   const statements: D1PreparedStatement[] = [];
   if (options.progress) {
-    statements.push(prepareProgressUpdate(db, options.uid, options.progress));
-    statements.push(...historyStatements(db, options.uid, options.history, options.progress));
+    const retained = JSON.stringify(options.progress.retainedPointIds);
+    statements.push(prepareProgressUpdate(db, options.uid, options.progress, retained));
+    statements.push(
+      ...historyStatements(db, options.uid, options.history, options.progress, retained),
+    );
   }
 
   statements.push(
@@ -160,13 +177,19 @@ export async function commitProgressSync(
   );
 
   if (options.statsEvent) {
+    // The new event has the greatest id. Exclude it explicitly so the
+    // predecessor check is independent of visibility of the RETURNING row.
     statements.push(
       db
         .prepare(
           `INSERT INTO progress_stats_outbox
            (event_id, uid, mutation_id, marker_index_hash, payload, status, attempts,
             next_attempt_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6)`,
+         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6)
+         RETURNING id, EXISTS (
+           SELECT 1 FROM progress_stats_outbox earlier
+           WHERE earlier.uid = ?2 AND earlier.status <> 'processed' AND earlier.event_id <> ?1
+         ) AS has_predecessor`,
         )
         .bind(
           options.statsEvent.eventId,
@@ -179,7 +202,22 @@ export async function commitProgressSync(
     );
   }
 
-  await db.batch(statements);
+  const inserted = (await db.batch<{ id: number; has_predecessor: number }>(statements)).at(-1)
+    ?.results?.[0];
+  const event = options.statsEvent;
+  if (!event || inserted?.has_predecessor !== 0 || !Number.isSafeInteger(inserted.id)) {
+    return undefined;
+  }
+  return {
+    id: inserted.id,
+    eventId: event.eventId,
+    uid: options.uid,
+    mutationId: options.mutationId,
+    markerIndexHash: event.markerIndexHash,
+    payload: event,
+    attempts: 0,
+    createdAt: options.createdAt,
+  };
 }
 
 function mapOutboxRow(row: Record<string, unknown>): ProgressStatsOutboxRecord {
@@ -201,14 +239,7 @@ const OUTBOX_SELECT = `
          event.marker_index_hash, event.payload, event.attempts, event.created_at
   FROM progress_stats_outbox event
   WHERE event.status IN ('pending', 'retry')
-    AND event.next_attempt_at <= ?1
-    AND NOT EXISTS (
-      SELECT 1
-      FROM progress_stats_outbox earlier
-      WHERE earlier.uid = event.uid
-        AND earlier.id < event.id
-        AND earlier.status <> 'processed'
-    )`;
+    AND event.next_attempt_at <= ?1`;
 
 export async function listDispatchableProgressStatsEvents(
   db: D1Database,
@@ -216,32 +247,57 @@ export async function listDispatchableProgressStatsEvents(
   limit: number,
   uid?: string,
 ): Promise<ProgressStatsOutboxRecord[]> {
+  if (uid) {
+    // Only the first unprocessed event can be ready. Look it up before
+    // checking readiness so a blocked or delayed head still fences its owner.
+    const row = await db
+      .prepare(`${OUTBOX_SELECT} AND event.id = (
+        SELECT id FROM progress_stats_outbox
+        WHERE uid = ?2 AND status <> 'processed'
+        ORDER BY id LIMIT 1
+      )`)
+      .bind(now, uid)
+      .first<Record<string, unknown>>();
+    return row ? [mapOutboxRow(row)] : [];
+  }
   const boundedLimit = Math.max(1, Math.min(100, Math.floor(limit)));
-  const uidClause = uid ? " AND event.uid = ?3" : "";
   const statement = db.prepare(
-    `${OUTBOX_SELECT}${uidClause}
+    `${OUTBOX_SELECT}
+     AND NOT EXISTS (
+       SELECT 1
+       FROM progress_stats_outbox earlier
+       WHERE earlier.uid = event.uid
+         AND earlier.id < event.id
+         AND earlier.status <> 'processed'
+     )
      ORDER BY event.next_attempt_at ASC, event.id ASC
      LIMIT ?2`,
   );
-  const result = uid
-    ? await statement.bind(now, boundedLimit, uid).all<Record<string, unknown>>()
-    : await statement.bind(now, boundedLimit).all<Record<string, unknown>>();
+  const result = await statement.bind(now, boundedLimit).all<Record<string, unknown>>();
   return (result.results ?? []).map(mapOutboxRow);
 }
 
 export async function markProgressStatsEventProcessed(
   db: D1Database,
-  eventId: string,
+  event: ProgressStatsOutboxRecord,
   processedAt: number,
-): Promise<void> {
-  await db
+): Promise<boolean> {
+  // Only skip the next lookup when this acknowledgement saw no other
+  // outstanding work for its owner. A concurrent acknowledgement or deletion
+  // returns no row, so recheck normally. Later inserts start their own drain.
+  const result = await db
     .prepare(
       `UPDATE progress_stats_outbox
      SET status = 'processed', processed_at = ?2, last_error = NULL
-     WHERE event_id = ?1 AND status <> 'processed'`,
+     WHERE event_id = ?1 AND status <> 'processed'
+     RETURNING EXISTS (
+       SELECT 1 FROM progress_stats_outbox
+       WHERE uid = ?3 AND id <> ?4 AND status <> 'processed'
+     ) AS has_successor`,
     )
-    .bind(eventId, processedAt)
-    .run();
+    .bind(event.eventId, processedAt, event.uid, event.id)
+    .first<{ has_successor: number }>();
+  return result?.has_successor !== 0;
 }
 
 export async function markProgressStatsEventFailed(

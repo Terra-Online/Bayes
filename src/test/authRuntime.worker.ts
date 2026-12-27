@@ -12,7 +12,14 @@ import { resolveAuthIdentity } from "@/services/auth/session";
 import type { AppEnv, Bindings } from "@/types/app";
 
 type TestEnv = Bindings & { DB_SECOND: D1Database; TEST_GATE: Fetcher };
-type Invocation = { sql: string[]; block?: boolean; blockSchema?: boolean; gate: Fetcher };
+type Invocation = {
+  sql: string[];
+  schemaRows: number;
+  block?: boolean;
+  blockSchema?: boolean;
+  gate: Fetcher;
+};
+const schemaCatalog = /sqlite_master|pragma_table_list/;
 const invocation = new AsyncLocalStorage<Invocation>();
 const databases = new WeakMap<D1Database, D1Database>();
 // Negative control: the former middleware's global pending-request pattern.
@@ -64,7 +71,7 @@ function observe(database: D1Database): D1Database {
         return async (...args: unknown[]) => {
           const current = invocation.getStore();
           current?.sql.push(sql);
-          if (current?.blockSchema && /sqlite_master/.test(sql)) {
+          if (current?.blockSchema && schemaCatalog.test(sql)) {
             current.blockSchema = false;
             await current.gate.fetch("https://local-gate/schema");
           }
@@ -72,6 +79,11 @@ function observe(database: D1Database): D1Database {
             current.block = false;
             await current.gate.fetch("https://local-gate/blocked");
             throw new Error("LOCAL_OWNER_CANCELED");
+          }
+          if (current && key === "all" && schemaCatalog.test(sql)) {
+            const result = await target.all();
+            current.schemaRows += result.meta.rows_read;
+            return result;
           }
           return Reflect.apply(value, target, args);
         };
@@ -82,12 +94,16 @@ function observe(database: D1Database): D1Database {
   }
   observed = {
     prepare: (sql: string) => statement(database.prepare(sql), sql),
-    batch: (statements: D1PreparedStatement[]) => {
-      invocation
-        .getStore()
-        ?.sql.push(
-          ...statements.map((item) => originals.get(item)?.sql ?? "<native D1 batch statement>"),
-        );
+    batch: async (statements: D1PreparedStatement[]) => {
+      const current = invocation.getStore();
+      const queries = statements.map(
+        (item) => originals.get(item)?.sql ?? "<native D1 batch statement>",
+      );
+      current?.sql.push(...queries);
+      if (current?.blockSchema && queries.some((sql) => schemaCatalog.test(sql))) {
+        current.blockSchema = false;
+        await current.gate.fetch("https://local-gate/schema");
+      }
       return database.batch(statements.map((item) => originals.get(item)?.raw ?? item));
     },
     exec: (sql: string) => database.exec(sql),
@@ -107,6 +123,7 @@ export default {
     const env = { ...raw, DB: observe(url.searchParams.has("second") ? raw.DB_SECOND : raw.DB) };
     const current: Invocation = {
       sql: [],
+      schemaRows: 0,
       block: request.headers.has("x-test-block"),
       blockSchema: request.headers.has("x-test-block-schema"),
       gate: raw.TEST_GATE,
@@ -158,8 +175,9 @@ export default {
         );
         response.headers.set(
           "x-test-schema-lists",
-          String(current.sql.filter((sql) => /sqlite_master/.test(sql)).length),
+          String(current.sql.filter((sql) => schemaCatalog.test(sql)).length),
         );
+        response.headers.set("x-test-schema-rows", String(current.schemaRows));
         response.headers.set("x-test-db-statements", String(current.sql.length));
         response.headers.set(
           "x-test-session-reads",

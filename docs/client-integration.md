@@ -159,15 +159,48 @@ remain private.
 
 ## Public content and contributions
 
-For a point's content screen, load images and comment trees independently and
-show the results that succeeded. A failed or incomplete read must not clear
+Use the following JSON reads once the target backend serves `/ugc/v1`.
+The previous GET routes remain available with the same parameters, identity
+rules, response models and cache policy during the [transition](operations.md#ugc-query-migration).
+Existing OpenAPI operation IDs still refer to the old paths. New generated
+methods start with `ugc`.
+
+| Query | Preferred GET | Deprecated GET |
+| --- | --- | --- |
+| Image list | `/ugc/v1/images` | `/uploads/v1/images` |
+| Own images | `/ugc/v1/images/mine` | `/uploads/v1/images/mine` |
+| Image context | `/ugc/v1/images/{id}` | `/uploads/v1/images/{id}` |
+| Comment trees | `/ugc/v1/comments` | `/uploads/v1/comments` |
+| Own comments | `/ugc/v1/comments/mine` | `/uploads/v1/comments/mine` |
+| Comment context | `/ugc/v1/comments/{id}` | `/uploads/v1/comments/{id}` |
+
+Keep writes, translations, image files and comment attachments on
+`/uploads/v1`. Follow the returned file URLs. Do not retry an error on the
+other prefix. A 404 may mean that the author removed the content.
+
+For a point's content screen, keep independently loaded sections if the UI
+needs to show each result as soon as it arrives. A failed or incomplete read must not clear
 previously loaded content as though the point had no contributions. Use the
 reference's partial-result fields and section errors to identify what to retry.
 
-For the detail gallery, request `GET /uploads/v1/images` with one `markerId`
+For the detail gallery, request `GET /ugc/v1/images` with one `markerId`
 and `view=detail` to read current visibility. Signed-in clients can add
 `includeMine=1` for their pending images. Exclude stale owner entries from the
 gallery. UserHub can still preview those images through the contribution archive.
+
+When both sections are needed together, `GET /ugc/v1/detail?markerId=abc&scope=prod`
+returns `images` and `comments`. Add `includeMine=1` for the active user's
+`mine` image section. The entire response is private. On 207 keep every
+successful section and retry only the failed reads. On 401 or 403 recover
+public content without the owner option or credentials. On 503 preserve
+previous content and respect Retry-After. Discard results if the session
+changes while loading.
+
+For map hovers, `GET /ugc/v1/previews?markerIds=abc,def&scope=prod` returns
+one selection per successfully read marker. Send no credentials. Both
+`imageId` and `url` are null for empty markers. A failed marker appears
+only in `failedMarkerIds`, even on 200. Keep these summaries separate from
+full gallery data and honor the response cache policy.
 
 After submitting content, show that it is awaiting moderation and track it in
 the author's contributions. Submission acceptance and visibility to the author

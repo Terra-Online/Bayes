@@ -290,6 +290,10 @@ export function createPositionStream(
         return;
       }
       attemptedBinding = currentBinding;
+      // The active selection is pinned for this upstream generation. Rebuild
+      // the key after reconnecting, and still validate each received frame.
+      const positionKey = getPositionCacheKey(uid, currentBinding.binding);
+      const isCurrentStream = () => isCurrent(generation);
       const connectedSocket = await connectEndfieldPositionSocket(
         {
           provider: currentBinding.binding.provider,
@@ -392,7 +396,7 @@ export function createPositionStream(
               return;
             }
             const observedAt = Date.now();
-            writePositionCache(env, getPositionCacheKey(uid, currentBinding.binding), {
+            writePositionCache(env, positionKey, {
               data: position,
               refreshedAt: observedAt,
             });
@@ -404,7 +408,7 @@ export function createPositionStream(
             if (forwarded) {
               const task = sampler?.observe(position, {
                 observedAt,
-                isCurrent: () => isCurrent(generation),
+                isCurrent: isCurrentStream,
               });
               if (task) {
                 callbacks.schedule(task);

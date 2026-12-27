@@ -31,7 +31,10 @@ export function getLocatorCache(env: Bindings): LocatorCache {
 }
 
 function cacheValue<T>(cache: Map<string, T>, key: string, value: T): void {
-  cache.delete(key);
+  // A single active stream is already the newest entry on every frame.
+  if (cache.size > 1) {
+    cache.delete(key);
+  }
   cache.set(key, value);
   if (cache.size > MAX_CACHE_ENTRIES) {
     cache.delete(cache.keys().next().value!);

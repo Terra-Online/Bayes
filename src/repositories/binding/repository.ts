@@ -1,6 +1,7 @@
 import type {
   AccountCredentialStamp,
   BindingSelection,
+  BindingSummaryRow,
   EndfieldBindingAccountRow,
   EndfieldBindingRow,
   EndfieldBindingWithDeviceProfileRow,
@@ -18,6 +19,16 @@ export { deleteBinding, disableBinding, saveBinding } from "./selection";
 
 export function getBinding(db: D1Database, uid: string): Promise<EndfieldBindingRow | null> {
   return selectBinding(db, uid).first<EndfieldBindingRow>();
+}
+
+// Revalidate the selection after upstream I/O without fetching encrypted
+// credentials and device profiles for a second or third time.
+export function getBindingSummary(db: D1Database, uid: string) {
+  return db
+    .prepare(`SELECT provider, server_id, role_id, binding_version, status,
+        role_nickname, server_name, updated_at FROM endfield_bindings WHERE uid = ?1`)
+    .bind(uid)
+    .first<BindingSummaryRow>();
 }
 
 // Return stored evidence only. Historical profile repair belongs to official/auth.

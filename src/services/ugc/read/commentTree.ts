@@ -9,16 +9,29 @@ export function selectCommentBranches(
   limit: number,
   replyLimit: number,
 ): PublicCommentNode[] {
-  const selected: PublicCommentNode[] = [];
+  // Keep decoded branches intact for the common case where all children fit.
+  // Copy only the path to a pruned branch. Viewer overlays own their own tree.
+  let selected: PublicCommentNode[] | undefined = Array.isArray(comments) ? undefined : [];
+  let kept = 0;
   for (const comment of comments) {
-    if (selected.length >= limit) {
+    if (kept >= limit) {
       break;
     }
-    const replies = selectCommentBranches(comment.replies, replyLimit, replyLimit);
+    const replies =
+      Array.isArray(comment.replies) && comment.replies.length === 0
+        ? comment.replies
+        : selectCommentBranches(comment.replies, replyLimit, replyLimit);
     if (comment.type === "placeholder" && replies.length === 0) {
+      selected ??= comments.slice(0, kept);
       continue;
     }
-    selected.push({ ...comment, replies });
+    if (replies !== comment.replies) {
+      selected ??= comments.slice(0, kept);
+      selected.push({ ...comment, replies });
+    } else {
+      selected?.push(comment);
+    }
+    kept++;
   }
-  return selected;
+  return selected ?? (kept === comments.length ? comments : comments.slice(0, kept));
 }

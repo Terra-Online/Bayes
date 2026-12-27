@@ -4,6 +4,7 @@ import {
   pendingCommentRows,
   retainedCommentRows,
 } from "./commentReadSql";
+import { bindIdList, pageMarkerIds } from "./idList";
 import { publicCommentNodeFromRow, userCommentFromRow } from "./mapper";
 import type { PublicCommentNode, UserSubmissionComment, ViewerVoteValue } from "./types";
 
@@ -17,12 +18,31 @@ export interface CommentViewerState {
   reactions: Map<string, CommentViewerReaction>;
 }
 
+// Aggregate only the selected page, including the common empty pending page.
+const voteScore = `(
+  SELECT SUM(value) FROM ugc_submission_votes INDEXED BY sqlite_autoindex_ugc_submission_votes_1
+  WHERE submission_id = s.id AND active = 1
+)`;
+const flagCount = `(SELECT COUNT(*) FROM ugc_submission_flags WHERE submission_id = s.id AND active = 1) AS flag_count`;
+const commentCounts = `COALESCE(${voteScore}, 0) AS score, ${flagCount}`;
+const commentFields = `s.id, s.kind, s.poi_id, s.poi_hash, s.poi_type, s.user_id,
+  s.snapshot_id, s.content, s.attachments, s.parent_id, s.comment_depth,
+  s.deleted_at, s.review_status, s.created_at,
+  u.id AS submitter_uid, u.uid_number AS user_uid_number, u.uid_suffix AS user_uid_suffix,
+  u.role AS user_role, u.karma AS user_karma, u.nickname AS user_nickname, u.avt AS user_avt`;
+
 function buildCommentTree(
   roots: PublicCommentNode[],
   replies: PublicCommentNode[],
   replyLimit: number,
 ): PublicCommentNode[] {
-  const commentById = new Map(roots.map((root) => [root.id, root]));
+  if (replies.length === 0) {
+    return roots;
+  }
+  const commentById = new Map<string, PublicCommentNode>();
+  for (const root of roots) {
+    commentById.set(root.id, root);
+  }
   for (const reply of replies) {
     commentById.set(reply.id, reply);
   }
@@ -50,11 +70,7 @@ export async function listActiveCommentsByMarker(
     viewerUserId?: string;
   },
 ): Promise<PublicCommentNode[]> {
-  const requestedIds = payload.markerIds ?? (payload.markerId ? [payload.markerId] : []);
-  const markerIds = [...new Set(requestedIds.map((item) => item.trim()).filter(Boolean))].slice(
-    0,
-    100,
-  );
+  const markerIds = pageMarkerIds(payload);
   if (markerIds.length === 0) {
     return [];
   }
@@ -73,30 +89,23 @@ export async function listActiveCommentsByMarker(
     : "";
   const viewerBindings = payload.viewerUserId ? [payload.viewerUserId] : [];
 
+  // Roots with replies can be hidden connectors. With replies disabled,
+  // only visible roots can occupy a page slot.
+  const markers = bindIdList(markerIds, "?1");
+  const rootSource = replyLimit > 0 ? "ugc_submissions" : "comment_rows";
+  const visibleRoot =
+    replyLimit > 0 ? "s.id IN (SELECT id FROM retained_comments)" : "s.snapshot_id IS NOT NULL";
   const result = await db
     .prepare(
-      `WITH RECURSIVE ${publicCommentRows}, ${retainedCommentRows("SELECT value FROM json_each(?1)")}, matching_roots AS MATERIALIZED (
-         SELECT id, poi_id, created_at
-         FROM comment_rows
-         WHERE poi_id IN (SELECT value FROM json_each(?1))
-           AND kind = 'comment'
-           AND comment_depth = 0
-           AND parent_id IS NULL
-           AND id IN (SELECT id FROM retained_comments)
-           AND (snapshot_id IS NOT NULL OR ?3 > 0)
-       ),
-       root_candidates AS (
-         SELECT
-           s.*,
-           COALESCE(v.score, 0) AS score
-         FROM matching_roots s
-         LEFT JOIN (
-           SELECT submission_id, SUM(value) AS score
-           FROM ugc_submission_votes INDEXED BY sqlite_autoindex_ugc_submission_votes_1
-           WHERE active = 1
-             AND submission_id IN (SELECT id FROM matching_roots)
-           GROUP BY submission_id
-         ) v ON v.submission_id = s.id
+      `WITH RECURSIVE ${publicCommentRows}, ${retainedCommentRows(markers.members)},
+       root_candidates AS MATERIALIZED (
+         SELECT s.id, s.poi_id, s.created_at, COALESCE(${voteScore}, 0) AS score
+         FROM ${rootSource} s
+         WHERE s.poi_id IN (${markers.members})
+           AND s.kind = 'comment'
+           AND s.comment_depth = 0
+           AND s.parent_id IS NULL
+           AND ${visibleRoot}
        ),
        selected_roots AS MATERIALIZED (
          SELECT *
@@ -111,34 +120,24 @@ export async function listActiveCommentsByMarker(
        reply_candidates AS MATERIALIZED (
          SELECT s.id, s.parent_id,
            ROW_NUMBER() OVER (PARTITION BY s.parent_id ORDER BY s.created_at ASC, s.id ASC) AS reply_rank
-         FROM comment_rows s JOIN retained_comments r ON r.id=s.id
+         FROM retained_comments r JOIN ugc_submissions s ON s.id=r.id
+         WHERE r.parent_id IS NOT NULL
        ),
-       selected_comments(id, root_rank, traversal_depth) AS (
-         SELECT id, poi_rank, 0 FROM selected_roots
+       selected_comments(id, root_rank, traversal_depth, root_score) AS (
+         SELECT id, poi_rank, 0, score FROM selected_roots
          UNION ALL
-         SELECT child.id, NULL, parent.traversal_depth+1
+         SELECT child.id, NULL, parent.traversal_depth+1, NULL
          FROM selected_comments parent JOIN reply_candidates child ON child.parent_id=parent.id
          WHERE child.reply_rank<=?3 AND parent.traversal_depth<64
        )
        SELECT
-         s.*,
-         COALESCE((
-           SELECT SUM(value) FROM ugc_submission_votes INDEXED BY sqlite_autoindex_ugc_submission_votes_1
-           WHERE submission_id = s.id AND active = 1
-         ), 0) AS score,
-         (SELECT COUNT(*) FROM ugc_submission_flags
-          WHERE submission_id = s.id AND active = 1) AS flag_count,
-         (SELECT COUNT(*) FROM comment_rows child
+         ${commentFields},
+         COALESCE(selected.root_score, ${voteScore}, 0) AS score,
+         ${flagCount},
+         (SELECT COUNT(*) FROM ugc_submissions child
           WHERE child.parent_id = s.id
             AND child.kind = 'comment'
-            AND child.id IN (SELECT id FROM retained_comments)) AS reply_count,
-         u.id AS submitter_uid,
-         u.uid_number AS user_uid_number,
-         u.uid_suffix AS user_uid_suffix,
-         u.role AS user_role,
-         u.karma AS user_karma,
-         u.nickname AS user_nickname,
-         u.avt AS user_avt
+            AND child.id IN (SELECT id FROM retained_comments)) AS reply_count
          ${viewerSelect}
        FROM selected_comments selected
        CROSS JOIN comment_rows s ON s.id = selected.id
@@ -148,14 +147,15 @@ export async function listActiveCommentsByMarker(
          CASE WHEN selected.root_rank IS NOT NULL THEN s.poi_id END ASC,
          selected.root_rank ASC, s.comment_depth ASC, s.parent_id ASC, s.created_at ASC, s.id ASC`,
     )
-    .bind(JSON.stringify(markerIds), limit, replyLimit, ...viewerBindings)
+    .bind(markers.value, limit, replyLimit, ...viewerBindings)
     .all<Record<string, unknown>>();
 
-  const comments = (result.results ?? []).map((row) =>
-    publicCommentNodeFromRow(row, payload.viewerUserId),
-  );
-  const roots = comments.filter((comment) => comment.parentId === null);
-  const replies = comments.filter((comment) => comment.parentId !== null);
+  const roots: PublicCommentNode[] = [];
+  const replies: PublicCommentNode[] = [];
+  for (const row of result.results ?? []) {
+    const comment = publicCommentNodeFromRow(row, payload.viewerUserId);
+    (comment.parentId === null ? roots : replies).push(comment);
+  }
   return buildCommentTree(roots, replies, replyLimit);
 }
 
@@ -168,62 +168,30 @@ export async function listUserCommentsByMarker(
     limit?: number;
   },
 ): Promise<UserSubmissionComment[]> {
-  const requestedIds = payload.markerIds ?? (payload.markerId ? [payload.markerId] : []);
-  const markerIds = [...new Set(requestedIds.map((item) => item.trim()).filter(Boolean))].slice(
-    0,
-    100,
-  );
+  const markerIds = pageMarkerIds(payload);
   if (markerIds.length === 0) {
     return [];
   }
 
   const limit = Math.min(Math.max(payload.limit ?? 50, 1), 200);
-  const limitPlaceholder = 3;
+  const markers = bindIdList(markerIds, "?2");
   const result = await db
     .prepare(
       `WITH ${ownerCommentRows}, selected_comments AS MATERIALIZED (
          SELECT *
          FROM comment_rows
          WHERE user_id = ?1
-           AND poi_id IN (SELECT value FROM json_each(?2))
+           AND poi_id IN (${markers.members})
            AND kind = 'comment'
          ORDER BY created_at DESC, id DESC
-         LIMIT ?${limitPlaceholder}
+         LIMIT ?3
        )
-       SELECT
-         s.*,
-         COALESCE(v.score, 0) AS score,
-         COALESCE(f.flag_count, 0) AS flag_count,
-         COALESCE(vv.value, 0) AS viewer_vote,
-         CASE WHEN vf.user_id IS NULL THEN 0 ELSE 1 END AS viewer_flagged,
-         u.id AS submitter_uid,
-         u.uid_number AS user_uid_number,
-         u.uid_suffix AS user_uid_suffix,
-         u.role AS user_role,
-         u.karma AS user_karma,
-         u.nickname AS user_nickname,
-         u.avt AS user_avt
+       SELECT ${commentFields}, ${commentCounts}
        FROM selected_comments s
-       LEFT JOIN (
-         SELECT submission_id, SUM(value) AS score
-         FROM ugc_submission_votes INDEXED BY sqlite_autoindex_ugc_submission_votes_1
-         WHERE active = 1
-           AND submission_id IN (SELECT id FROM selected_comments)
-         GROUP BY submission_id
-       ) v ON v.submission_id = s.id
-       LEFT JOIN (
-         SELECT submission_id, COUNT(*) AS flag_count
-         FROM ugc_submission_flags
-         WHERE active = 1
-           AND submission_id IN (SELECT id FROM selected_comments)
-         GROUP BY submission_id
-       ) f ON f.submission_id = s.id
-       LEFT JOIN ugc_submission_votes vv ON vv.submission_id = s.id AND vv.user_id = ?1 AND vv.active = 1
-       LEFT JOIN ugc_submission_flags vf ON vf.submission_id = s.id AND vf.user_id = ?1 AND vf.active = 1
        LEFT JOIN users u ON u.id = s.user_id
        ORDER BY s.created_at DESC, s.id DESC`,
     )
-    .bind(payload.userId, JSON.stringify(markerIds), limit)
+    .bind(payload.userId, markers.value, limit)
     .all<Record<string, unknown>>();
 
   return (result.results ?? []).map((row) => userCommentFromRow(row));
@@ -238,80 +206,57 @@ export async function listCommentViewerStateByMarker(
     pendingLimit?: number;
   },
 ): Promise<CommentViewerState> {
-  const markerIds = [
-    ...new Set(payload.markerIds.map((item) => item.trim()).filter(Boolean)),
-  ].slice(0, 100);
+  const markerIds = pageMarkerIds(payload);
   if (markerIds.length === 0) {
     return { pendingComments: [], reactions: new Map() };
   }
 
   const pendingLimit = Math.min(Math.max(payload.pendingLimit ?? 200, 1), 200);
-  const pendingLimitPlaceholder = 3;
+  const markers = bindIdList(markerIds, "?2");
   const pendingStatement = db
     .prepare(
       `WITH ${pendingCommentRows}, selected_comments AS MATERIALIZED (
        SELECT *
        FROM comment_rows
        WHERE user_id = ?1
-         AND poi_id IN (SELECT value FROM json_each(?2))
+         AND poi_id IN (${markers.members})
          AND kind = 'comment'
          AND review_status IN ('pending_openai', 'pending_audit')
          AND deleted_at IS NULL
        ORDER BY created_at DESC, id DESC
-       LIMIT ?${pendingLimitPlaceholder}
+       LIMIT ?3
      )
-     SELECT
-       s.*,
-       COALESCE(v.score, 0) AS score,
-       COALESCE(f.flag_count, 0) AS flag_count,
-       u.id AS submitter_uid,
-       u.uid_number AS user_uid_number,
-       u.uid_suffix AS user_uid_suffix,
-       u.role AS user_role,
-       u.karma AS user_karma,
-       u.nickname AS user_nickname,
-       u.avt AS user_avt
+     SELECT ${commentFields}, ${commentCounts}
      FROM selected_comments s
-     LEFT JOIN (
-       SELECT submission_id, SUM(value) AS score
-       FROM ugc_submission_votes INDEXED BY sqlite_autoindex_ugc_submission_votes_1
-       WHERE active = 1
-         AND submission_id IN (SELECT id FROM selected_comments)
-       GROUP BY submission_id
-     ) v ON v.submission_id = s.id
-     LEFT JOIN (
-       SELECT submission_id, COUNT(*) AS flag_count
-       FROM ugc_submission_flags
-       WHERE active = 1
-         AND submission_id IN (SELECT id FROM selected_comments)
-       GROUP BY submission_id
-     ) f ON f.submission_id = s.id
      LEFT JOIN users u ON u.id = s.user_id
      ORDER BY s.created_at DESC, s.id DESC`,
     )
-    .bind(payload.userId, JSON.stringify(markerIds), pendingLimit);
+    .bind(payload.userId, markers.value, pendingLimit);
 
   const submissionIds = [...new Set(payload.submissionIds)];
-  const reactionStatement =
-    submissionIds.length > 0
-      ? db
-          .prepare(
-            `SELECT
+  // CASE gates the visibility lookup on the viewer joins. An unreacted
+  // comment contributes no row, regardless of which snapshot is visible.
+  const submissions = submissionIds.length ? bindIdList(submissionIds, "?3") : null;
+  const reactionStatement = submissions
+    ? db
+        .prepare(
+          `SELECT
        s.id,
        COALESCE(v.value, 0) AS viewer_vote,
        CASE WHEN f.user_id IS NULL THEN 0 ELSE 1 END AS viewer_flagged
      FROM ugc_submissions s INDEXED BY sqlite_autoindex_ugc_submissions_1
      LEFT JOIN ugc_submission_votes v ON v.submission_id = s.id AND v.user_id = ?1 AND v.active = 1
      LEFT JOIN ugc_submission_flags f ON f.submission_id = s.id AND f.user_id = ?1 AND f.active = 1
-     WHERE s.poi_id IN (SELECT value FROM json_each(?2))
-       AND s.id IN (SELECT value FROM json_each(?3))
+     WHERE s.poi_id IN (${markers.members})
+       AND s.id IN (${submissions.members})
        AND s.kind = 'comment'
-       AND EXISTS (SELECT 1 FROM v_ugc_submission_visibility visibility
-         WHERE visibility.submission_id = s.id AND visibility.public_snapshot_id IS NOT NULL)
-       AND (v.user_id IS NOT NULL OR f.user_id IS NOT NULL)`,
-          )
-          .bind(payload.userId, JSON.stringify(markerIds), JSON.stringify(submissionIds))
-      : null;
+       AND CASE WHEN v.user_id IS NULL AND f.user_id IS NULL THEN 0
+         ELSE EXISTS (SELECT 1 FROM v_ugc_submission_visibility visibility
+           WHERE visibility.submission_id = s.id AND visibility.public_snapshot_id IS NOT NULL)
+       END`,
+        )
+        .bind(payload.userId, markers.value, submissions.value)
+    : null;
 
   const [pendingResult, reactionResult] = await db.batch<Record<string, unknown>>([
     pendingStatement,

@@ -1,14 +1,36 @@
 import { afterEach, expect, it, vi } from "vitest";
 
 import {
+  createToken,
   decryptSecret,
   decryptSecretWithKey,
   encryptSecret,
   encryptSecretWithKey,
   getSecretAesKey,
+  sha256Hex,
 } from "./crypto";
 
 afterEach(() => vi.restoreAllMocks());
+
+it("preserves unpadded URL-safe tokens for each input length", () => {
+  const random = vi.spyOn(crypto, "getRandomValues");
+  for (const size of [1, 2, 3, 12, 32]) {
+    const token = createToken(size);
+    const bytes = random.mock.results.at(-1)!.value as Uint8Array;
+    expect(bytes.length).toBe(size);
+    const encoded = btoa(String.fromCharCode(...bytes));
+    expect(token).toBe(encoded.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, ""));
+  }
+});
+
+it("keeps fixed-width lowercase SHA-256 hex across UTF-8 and binary inputs", async () => {
+  await expect(sha256Hex("地图 🗺️ / Endfield")).resolves.toBe(
+    "af0cf67d99f5a1fa113af640f9b103e660daeb430c389b86d1ee9c5010aafc27",
+  );
+  await expect(sha256Hex(Uint8Array.of(0, 3, 55, 255, 0, 1).buffer)).resolves.toBe(
+    "cb051f6a13bced060af11e6a2ac5337b6e6e903ba57574d932518d9142b9e4ed",
+  );
+});
 
 it("reuses a completed AES key for the exact secret and replaces it on whitespace rotation", async () => {
   const importKey = vi.spyOn(crypto.subtle, "importKey");

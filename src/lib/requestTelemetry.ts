@@ -5,6 +5,7 @@ export async function withRequestTelemetry(
   request: Request,
   entrypoint: HttpEntrypoint,
   handle: () => Response | Promise<Response>,
+  requestUrl?: URL,
 ): Promise<Response> {
   const startedAtMs = Date.now();
   let response: Response | undefined;
@@ -12,7 +13,7 @@ export async function withRequestTelemetry(
     response = await handle();
     return response;
   } finally {
-    const url = new URL(request.url);
+    const url = requestUrl ?? new URL(request.url);
     const internal = entrypoint === "PublicReadCache";
     const cf = request.cf;
     // Only edge-provided metadata describes a client; internal cache reads are not visitors.

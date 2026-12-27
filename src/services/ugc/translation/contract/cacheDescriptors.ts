@@ -30,18 +30,16 @@ export function buildTargetDescriptor(input: TargetDescriptor): TargetDescriptor
 
 // Descriptors contain identity data only. Derive the persisted key format at
 // storage access, keeping the existing D1 and KV strings compatible.
-export function buildCacheKeys(
-  input: (TargetDescriptor & { kind: "detection" }) | (CacheDescriptor & { kind: "translation" }),
-): CacheKeys {
-  const flowVersion = [
-    "translate",
-    "v1",
-    input.glossaryVersion,
-    "google-v3",
-    input.kind === "detection" ? "detect" : input.sourceLanguage,
-    input.targetLanguage,
-  ].join(":");
+function translationFlow(input: TargetDescriptor, source: string): string {
+  return `translate:v1:${input.glossaryVersion}:google-v3:${source}:${input.targetLanguage}`;
+}
 
+export function buildDetectionKey(input: TargetDescriptor): string {
+  return `${translationFlow(input, "detect")}:${input.textHash}`;
+}
+
+export function buildTranslationKeys(input: CacheDescriptor): CacheKeys {
+  const flowVersion = translationFlow(input, input.sourceLanguage);
   return {
     cacheKey: `${flowVersion}:${input.textHash}`,
     flowVersion,

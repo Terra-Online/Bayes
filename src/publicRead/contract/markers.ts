@@ -4,6 +4,7 @@ export type PublicImageCacheNamespace = PublicReadCacheNamespace;
 export type PublicCommentCacheNamespace = PublicReadCacheNamespace;
 
 export const PUBLIC_MARKER_IMAGE_CACHE_LIMIT = 24;
+export const PREVIEW_CANDIDATES = 6;
 export const PUBLIC_MARKER_COMMENT_CACHE_LIMIT = 50;
 export const PUBLIC_MARKER_COMMENT_REPLY_CACHE_LIMIT = 10;
 

@@ -1,5 +1,6 @@
 import { sha256Hex } from "@/lib/crypto";
 import { DEFAULT_KV_READ_CACHE_TTL_SECONDS, getJsonFromKv, putJsonToKv } from "@/lib/kvJson";
+import type { MarkerHashes } from "@/publicRead/contract/cacheKeys";
 import {
   PUBLIC_MARKER_COMMENT_CACHE_LIMIT,
   PUBLIC_MARKER_COMMENT_REPLY_CACHE_LIMIT,
@@ -18,30 +19,22 @@ type PublicMarkerCommentCacheEntry = {
   items: PublicCommentNode[];
 };
 
-async function getPublicMarkerCommentCacheKey(
+function getPublicMarkerCommentCacheKey(
   namespace: PublicCommentCacheNamespace,
-  markerId: string,
+  markerHash: string,
   includeReplies: boolean,
-): Promise<string> {
+): string {
   const version = "v6";
-  return `ugc:marker-comments:${version}:${namespace}:${includeReplies ? "tree" : "roots"}:${await sha256Hex(markerId)}`;
+  return `ugc:marker-comments:${version}:${namespace}:${includeReplies ? "tree" : "roots"}:${markerHash}`;
 }
 
 async function readPublicMarkerCommentCache(
-  kv: KVNamespace | undefined,
-  namespace: PublicCommentCacheNamespace,
-  markerId: string,
-  includeReplies: boolean,
+  kv: KVNamespace,
+  key: string,
 ): Promise<PublicCommentNode[] | null> {
-  if (!kv) {
-    return null;
-  }
-
-  const entry = await getJsonFromKv<PublicMarkerCommentCacheEntry>(
-    kv,
-    await getPublicMarkerCommentCacheKey(namespace, markerId, includeReplies),
-    { cacheTtl: DEFAULT_KV_READ_CACHE_TTL_SECONDS },
-  );
+  const entry = await getJsonFromKv<PublicMarkerCommentCacheEntry>(kv, key, {
+    cacheTtl: DEFAULT_KV_READ_CACHE_TTL_SECONDS,
+  });
   if (!entry || !Array.isArray(entry.items)) {
     return null;
   }
@@ -50,27 +43,16 @@ async function readPublicMarkerCommentCache(
 }
 
 async function writePublicMarkerCommentCache(
-  kv: KVNamespace | undefined,
-  namespace: PublicCommentCacheNamespace,
-  markerId: string,
+  kv: KVNamespace,
+  key: string,
   items: PublicCommentNode[],
-  includeReplies: boolean,
 ): Promise<void> {
-  if (!kv) {
-    return;
-  }
-
   const expirationTtl =
     items.length > 0
       ? PUBLIC_MARKER_COMMENT_POSITIVE_TTL_SECONDS
       : PUBLIC_MARKER_COMMENT_EMPTY_TTL_SECONDS;
 
-  await putJsonToKv(
-    kv,
-    await getPublicMarkerCommentCacheKey(namespace, markerId, includeReplies),
-    { items },
-    { expirationTtl },
-  );
+  await putJsonToKv(kv, key, { items }, { expirationTtl });
 }
 
 export async function deletePublicMarkerCommentCache(
@@ -81,10 +63,11 @@ export async function deletePublicMarkerCommentCache(
     return;
   }
 
+  const markerHash = await sha256Hex(markerId);
   await Promise.all(
     PUBLIC_COMMENT_CACHE_NAMESPACES.flatMap((namespace) =>
       [false, true].map(async (includeReplies) => {
-        await kv.delete(await getPublicMarkerCommentCacheKey(namespace, markerId, includeReplies));
+        await kv.delete(getPublicMarkerCommentCacheKey(namespace, markerHash, includeReplies));
       }),
     ),
   );
@@ -123,20 +106,34 @@ export async function listCachedPublicCommentsByMarker(payload: {
   limit: number;
   replyLimit: number;
   cacheNamespace: PublicCommentCacheNamespace;
+  hashes?: MarkerHashes;
   waitUntil: (promise: Promise<unknown>) => void;
 }): Promise<PublicCommentNode[]> {
-  const grouped = new Map<string, PublicCommentNode[]>();
+  const { kv, hashes, cacheNamespace } = payload;
+  const keyFor = (digest: string) =>
+    getPublicMarkerCommentCacheKey(cacheNamespace, digest, payload.replyLimit > 0);
   const missingIds: string[] = [];
+  const single = payload.markerIds.length === 1;
+  if (kv && single) {
+    const id = payload.markerIds[0]!;
+    const comments = await readPublicMarkerCommentCache(
+      kv,
+      keyFor(await (hashes?.get(id) ?? sha256Hex(id))),
+    );
+    if (comments) {
+      return selectCommentBranches(comments, payload.limit, payload.replyLimit);
+    }
+    missingIds.push(id);
+  }
 
-  if (payload.kv) {
+  const grouped = new Map<string, PublicCommentNode[]>();
+  if (kv && !single) {
     const cacheResults = await Promise.all(
       [...new Set(payload.markerIds)].map(async (markerId) => ({
         markerId,
         comments: await readPublicMarkerCommentCache(
-          payload.kv,
-          payload.cacheNamespace,
-          markerId,
-          payload.replyLimit > 0,
+          kv,
+          keyFor(await (hashes?.get(markerId) ?? sha256Hex(markerId))),
         ),
       })),
     );
@@ -148,7 +145,7 @@ export async function listCachedPublicCommentsByMarker(payload: {
         missingIds.push(markerId);
       }
     });
-  } else {
+  } else if (!kv) {
     missingIds.push(...new Set(payload.markerIds));
   }
 
@@ -163,16 +160,14 @@ export async function listCachedPublicCommentsByMarker(payload: {
     for (const [markerId, values] of loaded) {
       grouped.set(markerId, values);
     }
-    if (payload.kv) {
+    if (kv) {
       payload.waitUntil(
         Promise.all(
-          markerIds.map((markerId) =>
+          markerIds.map(async (markerId) =>
             writePublicMarkerCommentCache(
-              payload.kv,
-              payload.cacheNamespace,
-              markerId,
+              kv,
+              keyFor(await (hashes?.get(markerId) ?? sha256Hex(markerId))),
               loaded.get(markerId)!,
-              payload.replyLimit > 0,
             ),
           ),
         ).catch(() => undefined),

@@ -130,12 +130,15 @@ async function runProgressRecovery(env: Bindings): Promise<void> {
 
 export default {
   async fetch(request: Request, env: Bindings, ctx: ExecutionContext) {
-    const path = new URL(request.url).pathname;
+    const url = new URL(request.url);
+    const path = url.pathname;
     const handle = () =>
       runWithAuthRequest(async () => {
-        const liveResponse = await handleNotificationLiveUpgrade(request, env);
-        if (liveResponse) {
-          return liveResponse;
+        if (request.headers.get("upgrade")) {
+          const liveResponse = await handleNotificationLiveUpgrade(request, env, url);
+          if (liveResponse) {
+            return liveResponse;
+          }
         }
         const response = await app.fetch(request, env, ctx);
         observeServiceResponse(env.DB, ctx, request.method, path, response);
@@ -148,7 +151,7 @@ export default {
     ) {
       return handle();
     }
-    return withRequestTelemetry(request, "default", handle);
+    return withRequestTelemetry(request, "default", handle, url);
   },
   async scheduled(event: ScheduledEvent, env: Bindings, ctx: ExecutionContext) {
     ctx.waitUntil(runProgressRecovery(env));

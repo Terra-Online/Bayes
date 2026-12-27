@@ -1,5 +1,9 @@
 import { ApiError } from "@/lib/errors";
-import type { BindingSelection, EndfieldBindingRow } from "@/repositories/binding/types";
+import type {
+  BindingSelection,
+  BindingSummaryRow,
+  EndfieldBindingRow,
+} from "@/repositories/binding/types";
 
 export function bindingSelection(binding: EndfieldBindingRow): BindingSelection {
   return {
@@ -10,10 +14,10 @@ export function bindingSelection(binding: EndfieldBindingRow): BindingSelection 
   };
 }
 
-export function matchesBindingSelection(
-  binding: EndfieldBindingRow | null,
+export function matchesBindingSelection<T extends BindingSummaryRow>(
+  binding: T | null,
   expected: Partial<BindingSelection>,
-): binding is EndfieldBindingRow {
+): binding is T {
   return (
     binding !== null &&
     (expected.provider === undefined || binding.provider === expected.provider) &&

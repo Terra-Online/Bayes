@@ -74,8 +74,8 @@ function liveUpgradeError(
 export async function handleNotificationLiveUpgrade(
   request: Request,
   env: Bindings,
+  url = new URL(request.url),
 ): Promise<Response | null> {
-  const url = new URL(request.url);
   if (
     request.method !== "GET" ||
     url.pathname !== NOTIFICATION_LIVE_PATH ||

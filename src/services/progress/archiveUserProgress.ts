@@ -1,6 +1,5 @@
 import { sha256Hex } from "@/lib/crypto";
 import { ApiError } from "@/lib/errors";
-import { getUserByUid } from "@/repositories/users";
 import type { Bindings } from "@/types/app";
 
 import {
@@ -22,8 +21,8 @@ import {
 } from "./archiveModel";
 import {
   commitArchiveProgressSync,
-  getArchiveProgressSyncMutation,
   getUserArchiveProgress,
+  readArchiveProgressSyncInput,
 } from "./archiveRepository";
 import {
   checksumProgressBitmap,
@@ -302,7 +301,7 @@ export async function handleArchiveProgressSync(
   requestHash: string,
   manifest: RegisteredArchiveManifest,
 ): Promise<Response> {
-  const existingMutation = await getArchiveProgressSyncMutation(
+  const { mutation: existingMutation, progress: current } = await readArchiveProgressSyncInput(
     env.DB,
     uid,
     incoming.clientMutationId,
@@ -323,11 +322,10 @@ export async function handleArchiveProgressSync(
     });
   }
 
-  if (!(await getUserByUid(env.DB, uid))) {
+  if (!current) {
     throw new ApiError(404, "USER_NOT_FOUND", "User profile was not found.");
   }
 
-  const current = await getUserArchiveProgress(env.DB, uid);
   const sourceManifest = await requireSourceManifest(env, current, manifest);
   const prepared = await prepareArchiveProgressForManifest(current, manifest, sourceManifest);
   if (

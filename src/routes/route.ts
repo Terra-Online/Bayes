@@ -21,7 +21,12 @@ import { createRoutes as createProfileRoutes } from "./profile/createRoutes";
 import { createRoutes as createProgressRoutes } from "./progress/createRoutes";
 import { createRoutes as createRootRoutes } from "./root/createRoutes";
 import { createRoutes as createSyncRoutes } from "./sync/createRoutes";
-import { createRoutes as createCommentReadRoutes } from "./uploads/commentReadRoutes";
+import { createRoutes as createDetailRoutes } from "./ugc/detailRoutes";
+import { createRoutes as createPreviewRoutes } from "./ugc/previewRoutes";
+import {
+  createQueries as createCommentQueries,
+  createRoutes as createCommentReadRoutes,
+} from "./uploads/commentReadRoutes";
 import { createRoutes as createCommentTranslationRoutes } from "./uploads/commentTranslationRoutes";
 import { createRoutes as createCommentWriteRoutes } from "./uploads/commentWriteRoutes";
 import { createRoutes as createImageFileRoutes } from "./uploads/imageFileRoutes";
@@ -43,9 +48,13 @@ export function mountRoutes<E extends AppEnv<{ requestId: string }>>(app: Hono<E
   app.route("/locator", createLocatorRoutes());
   app.route("/progress/v1", createProgressRoutes());
   app.route("/sync/v1", createSyncRoutes());
+  app.route("/ugc/v1", createCommentQueries("ugc"));
+  app.route("/ugc/v1", createImageReadRoutes("ugc"));
+  app.route("/ugc/v1", createDetailRoutes());
+  app.route("/ugc/v1", createPreviewRoutes());
   app.route("/uploads/v1", createCommentReadRoutes());
   app.route("/uploads/v1", createCommentWriteRoutes());
-  app.route("/uploads/v1", createImageReadRoutes());
+  app.route("/uploads/v1", createImageReadRoutes("uploads"));
   app.route("/uploads/v1", createImageWriteRoutes());
   app.route("/uploads/v1", createImageFileRoutes());
   app.route("/uploads/v1", createCommentTranslationRoutes());

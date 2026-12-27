@@ -123,6 +123,53 @@ it("keeps a stable management page order and full totals even past the last row"
   });
 });
 
+it("uses the date range index for both the page and totals without losing UTC boundary rows", async () => {
+  const { database } = fixture;
+  for (const [id, createdAt] of [
+    ["before", "2026-12-18T23:59:59.999Z"],
+    ["start", "2026-12-19 00:00:00"],
+    ["end", "2026-12-27T02:00:00+02:00"],
+    ["after", "2026-12-27T00:00:00.001Z"],
+  ] as const) {
+    fixture.submission({ id, createdAt });
+  }
+  database.queries.length = 0;
+  const range = {
+    createdFrom: "2026-12-19T00:00:00Z",
+    createdTo: "2026-12-27T00:00:00Z",
+    limit: 1,
+  };
+  const first = await listManagementSubmissions(database.db, range);
+  expect(first).toMatchObject({ items: [{ id: "start" }], stats: { total: 2 }, nextOffset: 1 });
+  expect(database.queries).toHaveLength(2);
+  for (const query of database.queries) {
+    expect(database.explain(query)).toContain("idx_ugc_moderation_created");
+  }
+  const second = await listManagementSubmissions(database.db, { ...range, offset: 1 });
+  expect(second).toMatchObject({ items: [{ id: "end" }], stats: first.stats, nextOffset: null });
+});
+
+it("excludes deleted pending revisions but retains a single report entry for multiple reporters", async () => {
+  fixture.createReviewerSession("a", "admin-a");
+  fixture.createReviewerSession("a", "admin-b");
+  fixture.submission({ id: "removed", reviewStatus: "pending_audit" });
+  fixture.submission({ id: "live", reviewStatus: "pending_openai" });
+  fixture.database.sqlite.exec(`
+    UPDATE ugc_submissions SET deleted_at=CURRENT_TIMESTAMP,deleted_by='admin-a' WHERE id='removed';
+    INSERT INTO ugc_submission_flags(submission_id,user_id) VALUES
+      ('removed','admin-a'), ('removed','admin-b');
+  `);
+  const queue = await listManagementSubmissions(fixture.database.db, {
+    statuses: ["pending_audit", "pending_openai"],
+  });
+  expect(queue).toMatchObject({ items: [{ id: "live" }], stats: { total: 1 } });
+  const reports = await listManagementSubmissions(fixture.database.db, { mode: "reports" });
+  expect(reports).toMatchObject({
+    items: [{ id: "removed", status: "stale", flagCount: 2 }],
+    stats: { total: 1 },
+  });
+});
+
 it("finds older rejected reports independently of queue filters and keeps direct lookups exact", async () => {
   fixture.createReviewerSession("a", "report-admin");
   fixture.submission({ id: "old", reviewStatus: "rejected", createdAt: "2026-01-01T00:00:00Z" });

@@ -1,6 +1,6 @@
 import { sha256Hex } from "@/lib/crypto";
 import { ApiError } from "@/lib/errors";
-import { getJsonFromKv, putJsonToKv } from "@/lib/kvJson";
+import { getTextFromKv, putJsonToKv } from "@/lib/kvJson";
 import type { Bindings } from "@/types/app";
 
 import {
@@ -8,17 +8,22 @@ import {
   ARCHIVE_PROGRESS_FORMAT_VERSION,
   type ArchiveProgressManifestPayload,
 } from "./archiveModel";
-import { getBitmapBit } from "./bitmap";
 import { isSha256Hex } from "./manifest";
+import {
+  cacheRegisteredManifest,
+  createManifestDecoder,
+  idsFromBitmap,
+  withManifestIndex,
+} from "./manifestIndex";
 
-export type RegisteredArchiveManifest = {
+export type RegisteredArchiveManifest = Readonly<{
   archiveIndexHash: string;
   formatVersion: number;
   bitsPerArchive: number;
-  archiveIds: string[];
+  archiveIds: readonly string[];
   archiveCount: number;
-  indexById: Map<string, number>;
-};
+  indexById: ReadonlyMap<string, number>;
+}>;
 
 type StoredArchiveManifest = Omit<RegisteredArchiveManifest, "indexById">;
 
@@ -108,39 +113,28 @@ export async function normalizeArchiveManifestPayload(
     );
   }
 
-  return {
-    archiveIndexHash,
-    formatVersion: ARCHIVE_PROGRESS_FORMAT_VERSION,
-    bitsPerArchive: ARCHIVE_PROGRESS_BITS_PER_ARCHIVE,
+  return withManifestIndex(
+    {
+      archiveIndexHash,
+      formatVersion: ARCHIVE_PROGRESS_FORMAT_VERSION,
+      bitsPerArchive: ARCHIVE_PROGRESS_BITS_PER_ARCHIVE,
+      archiveIds,
+      archiveCount: archiveIds.length,
+    },
     archiveIds,
-    archiveCount: archiveIds.length,
-    indexById: new Map(archiveIds.map((archiveId, index) => [archiveId, index])),
-  };
+  );
 }
 
 export function archiveIdsFromBitmap(
   bytes: Uint8Array,
   manifest: RegisteredArchiveManifest,
 ): string[] {
-  const archiveIds: string[] = [];
-  for (let index = 0; index < manifest.archiveCount; index += 1) {
-    if (!getBitmapBit(bytes, index)) {
-      continue;
-    }
-    const archiveId = manifest.archiveIds[index];
-    if (archiveId) {
-      archiveIds.push(archiveId);
-    }
-  }
-  return archiveIds;
+  return idsFromBitmap(bytes, manifest.archiveIds, manifest.archiveCount);
 }
 
-function manifestFromStored(stored: StoredArchiveManifest): RegisteredArchiveManifest {
-  return {
-    ...stored,
-    indexById: new Map(stored.archiveIds.map((archiveId, index) => [archiveId, index])),
-  };
-}
+const decodeManifest = createManifestDecoder<StoredArchiveManifest, RegisteredArchiveManifest>(
+  (stored) => withManifestIndex(stored, stored.archiveIds),
+);
 
 function manifestToStored(manifest: RegisteredArchiveManifest): StoredArchiveManifest {
   return {
@@ -157,9 +151,9 @@ export async function loadArchiveProgressManifest(
   archiveIndexHash: string,
 ): Promise<RegisteredArchiveManifest | null> {
   const cacheKey = buildArchiveProgressManifestCacheKey(archiveIndexHash);
-  const cached = await getJsonFromKv<StoredArchiveManifest>(env.OEM_KV, cacheKey);
+  const cached = decodeManifest(await getTextFromKv(env.OEM_KV, cacheKey));
   if (cached) {
-    return manifestFromStored(cached);
+    return cached;
   }
 
   const row = await env.DB.prepare(
@@ -181,14 +175,16 @@ export async function loadArchiveProgressManifest(
   }
 
   const archiveIds = JSON.parse(row.archive_ids) as string[];
-  const manifest: RegisteredArchiveManifest = {
-    archiveIndexHash: row.archive_index_hash,
-    formatVersion: Number(row.format_version),
-    bitsPerArchive: Number(row.bits_per_archive),
-    archiveCount: Number(row.archive_count),
+  const manifest: RegisteredArchiveManifest = withManifestIndex(
+    {
+      archiveIndexHash: row.archive_index_hash,
+      formatVersion: Number(row.format_version),
+      bitsPerArchive: Number(row.bits_per_archive),
+      archiveCount: Number(row.archive_count),
+      archiveIds,
+    },
     archiveIds,
-    indexById: new Map(archiveIds.map((archiveId, index) => [archiveId, index])),
-  };
+  );
   await putJsonToKv(env.OEM_KV, cacheKey, manifestToStored(manifest)).catch(() => undefined);
   return manifest;
 }
@@ -197,7 +193,7 @@ export async function saveArchiveProgressManifest(
   env: Bindings,
   manifest: RegisteredArchiveManifest,
 ): Promise<void> {
-  await env.DB.prepare(
+  const result = await env.DB.prepare(
     `INSERT INTO archive_progress_manifests
        (archive_index_hash, format_version, bits_per_archive, archive_count, archive_ids, created_at)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -212,9 +208,10 @@ export async function saveArchiveProgressManifest(
       Date.now(),
     )
     .run();
-  await putJsonToKv(
+  await cacheRegisteredManifest(
     env.OEM_KV,
     buildArchiveProgressManifestCacheKey(manifest.archiveIndexHash),
     manifestToStored(manifest),
+    result.meta.changes,
   ).catch(() => undefined);
 }

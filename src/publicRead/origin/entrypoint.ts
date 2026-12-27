@@ -2,13 +2,14 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 
 import { withRequestTelemetry } from "@/lib/requestTelemetry";
 import { toApiError } from "@/middleware/error-handler";
-import { buildPublicReadMarkerTag } from "@/publicRead/contract/cacheKeys";
+import { buildPublicReadMarkerTag, MarkerHashes } from "@/publicRead/contract/cacheKeys";
 import {
   PUBLIC_EMPTY_IMAGE_LIST_CACHE_CONTROL,
   PUBLIC_IMAGE_LIST_CACHE_CONTROL,
 } from "@/publicRead/contract/cachePolicy";
 import {
   parsePublicReadNamespace,
+  PREVIEW_CANDIDATES,
   resolveScopeFromPublicReadNamespace,
   type PublicReadMarkerKind,
 } from "@/publicRead/contract/markers";
@@ -21,6 +22,7 @@ import {
   parsePublicReadInteger,
 } from "@/publicRead/contract/requests";
 import { isSha256Hex } from "@/services/progress/manifest";
+import { previewWinner } from "@/services/ugc/read/previews";
 import type { Bindings } from "@/types/app";
 
 import {
@@ -45,23 +47,35 @@ function noStoreError(status: number, message: string): Response {
   });
 }
 
-async function buildMarkerTags(kind: PublicReadMarkerKind, markerIds: string[]): Promise<string> {
+async function buildMarkerTags(
+  kind: PublicReadMarkerKind,
+  markerIds: string[],
+  hashes: MarkerHashes,
+): Promise<string> {
+  if (markerIds.length === 1) {
+    return buildPublicReadMarkerTag(kind, markerIds[0]!, hashes);
+  }
   return (
-    await Promise.all(markerIds.map((markerId) => buildPublicReadMarkerTag(kind, markerId)))
+    await Promise.all(markerIds.map((markerId) => buildPublicReadMarkerTag(kind, markerId, hashes)))
   ).join(",");
 }
 
 export class PublicReadCache extends WorkerEntrypoint<Bindings> {
   async fetch(request: Request): Promise<Response> {
-    return withRequestTelemetry(request, "PublicReadCache", () => this.fetchResponse(request));
+    const url = new URL(request.url);
+    return withRequestTelemetry(
+      request,
+      "PublicReadCache",
+      () => this.fetchResponse(request, url),
+      url,
+    );
   }
 
-  private async fetchResponse(request: Request): Promise<Response> {
+  private async fetchResponse(request: Request, url: URL): Promise<Response> {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return noStoreError(405, "Only GET and HEAD are supported.");
     }
 
-    const url = new URL(request.url);
     try {
       if (url.pathname === PUBLIC_READ_IMAGES_PATH) {
         return await this.fetchImages(url);
@@ -119,11 +133,16 @@ export class PublicReadCache extends WorkerEntrypoint<Bindings> {
     const limit = parsePublicReadInteger(url.searchParams.get("limit"), 1, 24);
     const namespace = parsePublicReadNamespace(url.searchParams.get("namespace"));
     const assetBaseUrl = url.searchParams.get("assetBaseUrl")?.trim();
+    const preview = url.searchParams.get("preview") === "1";
+    if (preview && (markerIds.length !== 1 || limit !== PREVIEW_CANDIDATES)) {
+      return noStoreError(422, "Invalid preview cache request.");
+    }
     if (markerIds.length === 0 || limit === null || !namespace || !assetBaseUrl) {
       return noStoreError(422, "Invalid public image cache request.");
     }
 
     const scope = resolveScopeFromPublicReadNamespace(namespace);
+    const hashes = new MarkerHashes();
     const items = await listCachedPublicImagesByMarker({
       db: this.env.DB,
       kv: this.env.OEM_KV,
@@ -133,10 +152,13 @@ export class PublicReadCache extends WorkerEntrypoint<Bindings> {
       excludePathPrefix: scope.excludePathPrefix,
       limit,
       cacheNamespace: namespace,
+      hashes,
       waitUntil: (promise) => this.ctx.waitUntil(promise),
     });
 
-    return new Response(JSON.stringify({ items }), {
+    // KV still stores the canonical page. Only the separately keyed Workers
+    // Cache response is projected, with the same tag, scope and expiry.
+    return new Response(JSON.stringify({ items: preview ? previewWinner(items) : items }), {
       headers: {
         "content-type": "application/json; charset=utf-8",
         "Cache-Control":
@@ -148,7 +170,7 @@ export class PublicReadCache extends WorkerEntrypoint<Bindings> {
             ? PUBLIC_MARKER_IMAGE_POSITIVE_TTL_SECONDS
             : PUBLIC_MARKER_IMAGE_EMPTY_TTL_SECONDS
         }`,
-        "Cache-Tag": await buildMarkerTags("image", markerIds),
+        "Cache-Tag": await buildMarkerTags("image", markerIds, hashes),
         "x-oem-marker-kv-cache": "enabled",
       },
     });
@@ -166,6 +188,7 @@ export class PublicReadCache extends WorkerEntrypoint<Bindings> {
       return noStoreError(422, "Invalid public comment cache request.");
     }
 
+    const hashes = new MarkerHashes();
     const items = await listCachedPublicCommentsByMarker({
       db: this.env.DB,
       kv: this.env.OEM_KV,
@@ -173,6 +196,7 @@ export class PublicReadCache extends WorkerEntrypoint<Bindings> {
       limit,
       replyLimit,
       cacheNamespace: namespace,
+      hashes,
       waitUntil: (promise) => this.ctx.waitUntil(promise),
     });
 
@@ -185,7 +209,7 @@ export class PublicReadCache extends WorkerEntrypoint<Bindings> {
             ? PUBLIC_MARKER_COMMENT_POSITIVE_TTL_SECONDS
             : PUBLIC_MARKER_COMMENT_EMPTY_TTL_SECONDS
         }`,
-        "Cache-Tag": await buildMarkerTags("comment", markerIds),
+        "Cache-Tag": await buildMarkerTags("comment", markerIds, hashes),
         "x-oem-marker-comment-kv-cache": "enabled",
       },
     });

@@ -65,7 +65,7 @@ export function createAuthCacheFixture(): AuthCacheFixture {
         const statement = prepare(sql);
         const matches =
           table === "users"
-            ? /^SELECT \* FROM users WHERE id/i.test(sql)
+            ? /^SELECT id, uid_number, .+ FROM users WHERE id/i.test(sql)
             : new RegExp(`FROM ["\\x60]?${table}["\\x60]?\\s`, "i").test(sql);
         if (claimed || !matches) {
           return statement;

@@ -204,7 +204,7 @@ export const publicCommentListSchema = z.object({
 });
 export const userImageListSchema = z.object({ items: z.array(userImageSchema) });
 export const userCommentListSchema = z.object({ items: z.array(userCommentSchema) });
-const sectionErrorSchema = z.object({
+export const sectionErrorSchema = z.object({
   error: z.object({ code: z.string(), status: z.number(), message: z.string() }),
 });
 export const imageSectionsSchema = z.object({

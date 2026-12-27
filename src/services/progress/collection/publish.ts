@@ -6,13 +6,14 @@ import {
   readCollectionClock,
   readCollectionHistory,
   readCollectionManifest,
+  readCollectionManifests,
   readCollectionReturns,
   saveCollectionSnapshot,
 } from "@/repositories/progressCollection";
 import { normalizeManifestPayload } from "@/services/progress/manifest";
 
 import {
-  checkedBitmap,
+  createCollectionBitmapReader,
   createCollectionAccumulator,
   DAY_MS,
   MAX_HALF_WIDTH,
@@ -25,7 +26,7 @@ import {
 import { scoreCollectionForecast } from "./evaluation";
 
 const dateKey = (at: number) => new Date(at).toISOString().slice(0, 10);
-const PAGE_SIZE = 500;
+const MANIFEST_BATCH_SIZE = 8;
 const REFRESH_MS = 30 * 60_000;
 
 async function evaluate(
@@ -37,8 +38,13 @@ async function evaluate(
 ) {
   const forecasts: Record<number, unknown> = {},
     returns: Record<number, unknown> = {};
-  for (const days of [7, 30, 90]) {
-    const previous = await readCollectionHistory(db, dateKey(asOf - days * DAY_MS));
+  const horizons = [7, 30, 90];
+  const history = await readCollectionHistory(
+    db,
+    horizons.map((days) => dateKey(asOf - days * DAY_MS)),
+  );
+  for (const days of horizons) {
+    const previous = history.get(dateKey(asOf - days * DAY_MS));
     if (previous) {
       const score = scoreCollectionForecast(
         {
@@ -78,20 +84,43 @@ export async function publishCollection(
   const groupsJson = JSON.stringify(groups);
   const catalogHash = await sha256Hex(groupsJson);
   const accumulator = createCollectionAccumulator(groups, asOf);
-  const projections = new Map<string, { indices: Int32Array; size: number }>();
+  const projections = new Map<
+    string,
+    { indices: Int32Array; read: ReturnType<typeof createCollectionBitmapReader> }
+  >();
   const captured = await captureCollection(db);
-  for (let cursor = 0; cursor < captured.accounts.length; cursor += PAGE_SIZE) {
-    const page = captured.accounts.slice(cursor, cursor + PAGE_SIZE);
-    const markers = await readCollectionBitmaps(db, page);
+  // The first occurrence of each hash determines batch order. Keep only one
+  // batch of raw manifests, validating each on first use in account order.
+  const hashes = [...new Set(captured.accounts.map((row) => row.hash))];
+  let nextBatch = 0;
+  let manifests: Awaited<ReturnType<typeof readCollectionManifests>> | undefined;
+  // A 1-bit bitmap uses four base64 characters per 24 points. Only double
+  // the page size if the resulting payload stays below 1.5 MiB of markers.
+  const pageSize = captured.accounts.every((row) => 4 * Math.ceil(row.size / 24) <= 1536)
+    ? 1000
+    : 500;
+  for (let cursor = 0; cursor < captured.accounts.length; cursor += pageSize) {
+    const page = captured.accounts.slice(cursor, cursor + pageSize);
+    const deferred = page.filter((row) => row.inline_marker === null);
+    const markers = deferred.length ? await readCollectionBitmaps(db, deferred) : undefined;
     for (const row of page) {
-      const marker = markers.get(row.owner);
+      const marker = row.inline_marker ?? markers?.get(row.owner);
       if (marker == null) {
         return "superseded";
       }
       let projection = projections.get(row.hash);
       if (!projection) {
-        const raw = await readCollectionManifest(db, row.hash);
-        if (!raw) {
+        if (hashes[nextBatch] === row.hash) {
+          manifests = await readCollectionManifests(
+            db,
+            hashes.slice(nextBatch, nextBatch + MANIFEST_BATCH_SIZE),
+          );
+          nextBatch += MANIFEST_BATCH_SIZE;
+        }
+        const batched = manifests?.get(row.hash);
+        const raw =
+          batched?.point_ids === null ? await readCollectionManifest(db, row.hash) : batched;
+        if (!raw || raw.point_ids === null) {
           throw new Error("Missing collection source manifest");
         }
         const manifest = await normalizeManifestPayload({
@@ -102,12 +131,12 @@ export async function publishCollection(
           throw new Error("Inconsistent manifest size");
         }
         projection = {
-          indices: projectCollection(accumulator.ids, manifest.pointIds),
-          size: manifest.pointCount,
+          indices: projectCollection(accumulator.ids, manifest.indexById),
+          read: createCollectionBitmapReader(row.hash, manifest.pointCount),
         };
         projections.set(row.hash, projection);
       }
-      const bitmap = await checkedBitmap({ ...row, marker }, projection.size);
+      const bitmap = await projection.read(row, marker);
       accumulator.observe(projection.indices, bitmap, row.last_at);
     }
   }

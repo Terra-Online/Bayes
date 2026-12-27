@@ -1,3 +1,5 @@
+import { Buffer } from "node:buffer";
+
 import type { Bindings } from "@/types/app";
 
 type ServiceIdentityBindings = Pick<
@@ -6,14 +8,10 @@ type ServiceIdentityBindings = Pick<
 >;
 
 const encoder = new TextEncoder();
-
-function toBase64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
+// Import once per active service secret. No in-flight operation or signed
+// identifier (which may depend on an IP, user or flow) crosses requests.
+let lastKey: { subtle: SubtleCrypto; secret: string; key: CryptoKey } | undefined;
+let generation = 0;
 
 function resolveServiceHmacSecret(env: ServiceIdentityBindings): string {
   const secret = (
@@ -31,13 +29,22 @@ export async function hmacServiceIdentifier(
   namespace: string,
   value: string,
 ): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(resolveServiceHmacSecret(env)),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(`${namespace}:${value}`));
-  return toBase64Url(new Uint8Array(signature));
+  const subtle = crypto.subtle;
+  const secret = resolveServiceHmacSecret(env);
+  const current = ++generation;
+  let key = lastKey?.subtle === subtle && lastKey.secret === secret ? lastKey.key : undefined;
+  if (!key) {
+    key = await subtle.importKey(
+      "raw",
+      encoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    if (generation === current) {
+      lastKey = { subtle, secret, key };
+    }
+  }
+  const signature = await subtle.sign("HMAC", key, encoder.encode(`${namespace}:${value}`));
+  return Buffer.from(signature).toString("base64url");
 }

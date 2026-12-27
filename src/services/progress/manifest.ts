@@ -1,9 +1,14 @@
 import { sha256Hex } from "@/lib/crypto";
 import { ApiError } from "@/lib/errors";
-import { getJsonFromKv, putJsonToKv } from "@/lib/kvJson";
+import { getTextFromKv, putJsonToKv } from "@/lib/kvJson";
 import type { Bindings } from "@/types/app";
 
-import { getBitmapBit } from "./bitmap";
+import {
+  cacheRegisteredManifest,
+  createManifestDecoder,
+  idsFromBitmap,
+  withManifestIndex,
+} from "./manifestIndex";
 import {
   PROGRESS_BITS_PER_POINT,
   PROGRESS_FORMAT_VERSION,
@@ -14,14 +19,14 @@ import {
 
 export type ProgressDoEnv = Bindings;
 
-export type RegisteredManifest = {
+export type RegisteredManifest = Readonly<{
   markerIndexHash: string;
   formatVersion: number;
   bitsPerPoint: number;
-  pointIds: string[];
+  pointIds: readonly string[];
   pointCount: number;
-  indexById: Map<string, number>;
-};
+  indexById: ReadonlyMap<string, number>;
+}>;
 
 type StoredManifest = Omit<RegisteredManifest, "indexById">;
 
@@ -35,12 +40,14 @@ export function normalizePointIds(value: unknown, fieldName: string): string[] {
     throw new ApiError(422, "VALIDATION_ERROR", `${fieldName} must be an array.`);
   }
 
-  const pointIds = value.map((item) => String(item).trim()).filter((item) => item.length > 0);
-
-  if (pointIds.length !== new Set(pointIds).size) {
-    return [...new Set(pointIds)];
-  }
-  return pointIds;
+  const pointIds = new Set<string>();
+  value.forEach((item) => {
+    const id = String(item).trim();
+    if (id) {
+      pointIds.add(id);
+    }
+  });
+  return [...pointIds];
 }
 
 export function buildCanonicalMarkerManifest(pointIds: string[]): string {
@@ -78,35 +85,25 @@ export async function normalizeManifestPayload(raw: unknown): Promise<Registered
     );
   }
 
-  return {
-    markerIndexHash,
-    formatVersion: PROGRESS_FORMAT_VERSION,
-    bitsPerPoint: PROGRESS_BITS_PER_POINT,
+  return withManifestIndex(
+    {
+      markerIndexHash,
+      formatVersion: PROGRESS_FORMAT_VERSION,
+      bitsPerPoint: PROGRESS_BITS_PER_POINT,
+      pointIds,
+      pointCount: pointIds.length,
+    },
     pointIds,
-    pointCount: pointIds.length,
-    indexById: new Map(pointIds.map((id, index) => [id, index])),
-  };
+  );
 }
 
 export function pointIdsFromBitmap(bytes: Uint8Array, manifest: RegisteredManifest): string[] {
-  const pointIds: string[] = [];
-  for (let index = 0; index < manifest.pointCount; index += 1) {
-    if (getBitmapBit(bytes, index)) {
-      const pointId = manifest.pointIds[index];
-      if (pointId) {
-        pointIds.push(pointId);
-      }
-    }
-  }
-  return pointIds;
+  return idsFromBitmap(bytes, manifest.pointIds, manifest.pointCount);
 }
 
-function manifestFromStored(stored: StoredManifest): RegisteredManifest {
-  return {
-    ...stored,
-    indexById: new Map(stored.pointIds.map((id, index) => [id, index])),
-  };
-}
+const decodeManifest = createManifestDecoder<StoredManifest, RegisteredManifest>((stored) =>
+  withManifestIndex(stored, stored.pointIds),
+);
 
 function manifestToStored(manifest: RegisteredManifest): StoredManifest {
   return {
@@ -122,12 +119,11 @@ export async function loadProgressManifest(
   env: ProgressDoEnv,
   markerIndexHash: string,
 ): Promise<RegisteredManifest | null> {
-  const cached = await getJsonFromKv<StoredManifest>(
-    env.OEM_KV,
-    buildProgressManifestCacheKey(markerIndexHash),
+  const cached = decodeManifest(
+    await getTextFromKv(env.OEM_KV, buildProgressManifestCacheKey(markerIndexHash)),
   );
   if (cached) {
-    return manifestFromStored(cached);
+    return cached;
   }
 
   const row = await env.DB.prepare(
@@ -149,14 +145,16 @@ export async function loadProgressManifest(
   }
 
   const pointIds = JSON.parse(row.point_ids) as string[];
-  const manifest = {
-    markerIndexHash: row.marker_index_hash,
-    formatVersion: normalizeNonNegativeInt(row.format_version, PROGRESS_FORMAT_VERSION),
-    bitsPerPoint: normalizeNonNegativeInt(row.bits_per_point, PROGRESS_BITS_PER_POINT),
-    pointCount: normalizeNonNegativeInt(row.point_count, pointIds.length),
+  const manifest = withManifestIndex(
+    {
+      markerIndexHash: row.marker_index_hash,
+      formatVersion: normalizeNonNegativeInt(row.format_version, PROGRESS_FORMAT_VERSION),
+      bitsPerPoint: normalizeNonNegativeInt(row.bits_per_point, PROGRESS_BITS_PER_POINT),
+      pointCount: normalizeNonNegativeInt(row.point_count, pointIds.length),
+      pointIds,
+    },
     pointIds,
-    indexById: new Map(pointIds.map((id, index) => [id, index])),
-  };
+  );
   await putJsonToKv(
     env.OEM_KV,
     buildProgressManifestCacheKey(manifest.markerIndexHash),
@@ -169,7 +167,7 @@ export async function saveProgressManifest(
   env: ProgressDoEnv,
   manifest: RegisteredManifest,
 ): Promise<void> {
-  await env.DB.prepare(
+  const result = await env.DB.prepare(
     `INSERT INTO progress_marker_manifests
          (marker_index_hash, format_version, bits_per_point, point_count, point_ids, created_at)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -184,9 +182,10 @@ export async function saveProgressManifest(
       nowTimestampMs(),
     )
     .run();
-  await putJsonToKv(
+  await cacheRegisteredManifest(
     env.OEM_KV,
     buildProgressManifestCacheKey(manifest.markerIndexHash),
     manifestToStored(manifest),
+    result.meta.changes,
   ).catch(() => undefined);
 }

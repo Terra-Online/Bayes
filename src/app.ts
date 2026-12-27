@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { TrieRouter } from "hono/router/trie-router";
 
 import {
   DEFAULT_FRONTEND_ORIGINS,
@@ -19,7 +20,20 @@ import type { AppEnv } from "./types/app";
 const DEFAULT_CORS_ORIGINS = [...DEFAULT_FRONTEND_ORIGINS, "https://admin.opendfieldmap.org"];
 
 export function createApp() {
-  const app = new Hono<AppEnv>()
+  // Reuse only the parsed deployment settings. World paths and loopback
+  // eligibility still depend on the incoming origin, path and method.
+  let corsPolicy:
+    | {
+        base: string | undefined;
+        configured: string | undefined;
+        additions: string | undefined;
+        local: boolean;
+        origins: Set<string>;
+      }
+    | undefined;
+  // The overlapping wildcard and parameter routes already select TrieRouter.
+  // Build it once instead of trying a regexp router on the first request.
+  const app = new Hono<AppEnv>({ router: new TrieRouter() })
     .use("/auth/v1/*", async (c, next) => {
       await next();
       restrictNativeRedirectHeaders(c.req.path, c.res);
@@ -36,17 +50,32 @@ export function createApp() {
                 : c.req.method;
             return c.req.path === "/feedback/v1" && method === "POST" ? origin : null;
           }
-          const local = isLocalBackendUrl(c.env.BETTER_AUTH_URL);
-          if (local && isLocalBrowserOrigin(origin)) {
+          const {
+            BETTER_AUTH_URL: base,
+            CORS_ORIGINS: configured,
+            FRONTEND_ORIGIN_ADDITIONS: additions,
+          } = c.env;
+          if (
+            !corsPolicy ||
+            corsPolicy.base !== base ||
+            corsPolicy.configured !== configured ||
+            corsPolicy.additions !== additions
+          ) {
+            const local = isLocalBackendUrl(base);
+            const parsed = parseOriginList(configured);
+            const allowed = parsed.length || local ? parsed : DEFAULT_CORS_ORIGINS;
+            corsPolicy = {
+              base,
+              configured,
+              additions,
+              local,
+              origins: new Set(addFrontendOrigins(allowed, additions)),
+            };
+          }
+          if (corsPolicy.local && isLocalBrowserOrigin(origin)) {
             return origin;
           }
-          const configured = parseOriginList(c.env.CORS_ORIGINS);
-          const allowedOrigins = configured.length > 0 || local ? configured : DEFAULT_CORS_ORIGINS;
-          return addFrontendOrigins(allowedOrigins, c.env.FRONTEND_ORIGIN_ADDITIONS).includes(
-            origin,
-          )
-            ? origin
-            : null;
+          return corsPolicy.origins.has(origin) ? origin : null;
         },
         allowMethods: (origin) =>
           isWorldFeedbackOrigin(origin)

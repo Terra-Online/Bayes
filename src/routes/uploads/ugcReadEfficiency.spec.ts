@@ -66,11 +66,11 @@ afterEach(async () => {
   database.close();
 });
 
-async function request(path: string, headers?: HeadersInit) {
+async function request(path: string, headers?: HeadersInit, domain: "uploads" | "ugc" = "uploads") {
   const pending: Promise<unknown>[] = [];
   lifetimes.push(pending);
   return runWithAuthRequest(() =>
-    app.request(`https://api.example.com/uploads/v1${path}`, { headers }, bindings.bindings, {
+    app.request(`https://api.example.com/${domain}/v1${path}`, { headers }, bindings.bindings, {
       waitUntil: (promise: Promise<unknown>) => pending.push(promise),
     } as unknown as ExecutionContext),
   );
@@ -92,6 +92,283 @@ function reactionQueries() {
     ({ sql }) => /AS viewer_(upvoted|vote)/.test(sql) && !/WITH/.test(sql),
   );
 }
+
+describe("UGC query migration", () => {
+  it("keeps the six legacy reads equivalent, including mine precedence, access and caching", async () => {
+    insertReadSubmission({ id: "photo", userId: "other", kind: "image" });
+    insertReadSubmission({ id: "reply", userId: "other" });
+    insertReadSubmission({ id: "draft", userId: "viewer", reviewStatus: "pending_audit" });
+    for (const path of [
+      "/images?markerId=marker-1&view=detail&includeMine=1",
+      "/images?markerId=marker-1&publicOnly=1",
+      "/images/mine?markerId=marker-1",
+      "/images/photo?markerId=marker-1",
+      "/comments?markerId=marker-1",
+      "/comments?markerId=marker-1&publicOnly=1",
+      "/comments/mine?markerId=marker-1",
+      "/comments/reply?markerId=marker-1",
+    ]) {
+      const legacy = await request(path, viewerHeaders);
+      const current = await request(path, viewerHeaders, "ugc");
+      expect(current.status, path).toBe(200);
+      expect(current.status).toBe(legacy.status);
+      expect(current.headers.get("cache-control")).toBe(legacy.headers.get("cache-control"));
+      expect(await current.json()).toEqual(await legacy.json());
+    }
+    for (const domain of ["uploads", "ugc"] as const) {
+      for (const kind of ["comments", "images"]) {
+        expect((await request(`/${kind}/mine?markerId=marker-1`, undefined, domain)).status).toBe(
+          401,
+        );
+        expect((await request(`/${kind}`, undefined, domain)).status).toBe(422);
+      }
+    }
+  });
+
+  it.each(["uploads", "ugc"] as const)(
+    "keeps %s detail sections private and reads both pages in one D1 call",
+    async (domain) => {
+      insertReadSubmission({ id: "public", userId: "other", kind: "image" });
+      insertReadSubmission({
+        id: "own",
+        userId: "viewer",
+        kind: "image",
+        reviewStatus: "pending_audit",
+      });
+      const query = "/images?view=detail&includeMine=1&markerId=";
+      const batch = vi.spyOn(database.db, "batch");
+      const response = await request(query + "%20marker-1%20", viewerHeaders, domain);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      const data = await response.json();
+      expect(data).toMatchObject({
+        images: { items: [{ id: "public" }], partial: false },
+        mine: { items: [{ id: "own" }] },
+      });
+      expect(batch.mock.calls.filter(([queries]) => queries.length === 2)).toHaveLength(1);
+      batch.mockClear().mockRejectedValueOnce(new Error("D1 batch unavailable"));
+      const split = await request(query + "marker-1", viewerHeaders, domain);
+      expect(split.status).toBe(200);
+      expect(await split.json()).toEqual(data);
+      expect(batch).toHaveBeenCalledTimes(1);
+      batch.mockClear();
+      const empty = await request(query + "%20", viewerHeaders, domain);
+      expect(await empty.json()).toEqual({
+        images: { items: [], partial: false },
+        mine: { items: [] },
+      });
+      expect(batch).not.toHaveBeenCalled();
+      expect(workersCache.fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("combines current gallery, own pending images and personalized comments for one marker", async () => {
+    const batch = vi.spyOn(database.db, "batch");
+    insertReadSubmission({ id: "photo", userId: "other", kind: "image" });
+    insertReadSubmission({
+      id: "own",
+      userId: "viewer",
+      kind: "image",
+      reviewStatus: "pending_audit",
+    });
+    insertReadSubmission({ id: "draft", userId: "viewer", reviewStatus: "pending_audit" });
+    insertReadSubmission({ id: "hidden", userId: "other", reviewStatus: "pending_audit" });
+    const path = "/detail?markerId=marker-1";
+    const response = await request(path + "&includeMine=1", viewerHeaders, "ugc");
+    expect(response.status).toBe(200);
+    // With no published comments the overlay needs only a single statement.
+    expect(batch.mock.calls.some(([queries]) => queries.length === 2)).toBe(true);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    const body = await response.json();
+    expect(body).toMatchObject({
+      images: { items: [{ id: "photo" }] },
+      mine: { items: [{ id: "own" }] },
+      comments: { items: [{ id: "draft" }] },
+    });
+    const images = await request(
+      "/images?markerId=marker-1&view=detail&includeMine=1",
+      viewerHeaders,
+    );
+    const comments = await request("/comments?markerId=marker-1&replyLimit=10", viewerHeaders);
+    expect(body).toEqual({ ...((await images.json()) as object), comments: await comments.json() });
+    const anonymous = await request(path, undefined, "ugc");
+    expect(await anonymous.json()).toEqual({
+      images: { items: [expect.objectContaining({ id: "photo" })] },
+      comments: { items: [] },
+    });
+    expect((await request(path + "&includeMine=1", undefined, "ugc")).status).toBe(401);
+    expect((await request(path + "&markerIds=other", undefined, "ugc")).status).toBe(422);
+  });
+
+  it.each(["images", "mine"])(
+    "isolates a failed %s query inside an aggregate detail read",
+    async (failed) => {
+      insertReadSubmission({ id: "public", userId: "other", kind: "image" });
+      insertReadSubmission({
+        id: "own",
+        userId: "viewer",
+        kind: "image",
+        reviewStatus: "pending_audit",
+      });
+      database.hooks.beforeQuery = (sql) => {
+        if (
+          sql.includes("ranked_images") &&
+          sql.includes("frontier_snapshot_id") === (failed === "mine")
+        ) {
+          throw new Error("private diagnostics");
+        }
+      };
+      const response = await request(
+        "/detail?markerId=marker-1&includeMine=1",
+        viewerHeaders,
+        "ugc",
+      );
+      expect(response.status).toBe(207);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      const body = (await response.json()) as Record<string, unknown>;
+      expect(body[failed]).toMatchObject({ error: { status: 500 } });
+      expect(body[failed === "mine" ? "images" : "mine"]).toMatchObject({
+        items: [{ id: failed === "mine" ? "public" : "own" }],
+      });
+      expect(body.comments).toEqual({ items: [] });
+      expect(JSON.stringify(body)).not.toContain("private diagnostics");
+      for (const domain of ["uploads", "ugc"] as const) {
+        const sections = await request(
+          "/images?view=detail&markerId=marker-1&includeMine=1",
+          viewerHeaders,
+          domain,
+        );
+        expect(sections.status).toBe(207);
+        expect(sections.headers.get("x-oem-partial-response")).toBe("true");
+        expect(sections.headers.get("cache-control")).toBe("private, no-store");
+        expect(await sections.json()).toEqual({ images: body.images, mine: body.mine });
+      }
+    },
+  );
+
+  it("requires an active session for mine and never forwards credentials to the shared comment cache", async () => {
+    const path = "/detail?markerId=marker-1";
+    const suspended = insertAuthenticatedUser(database.sqlite, { uid: "suspended", role: "s" });
+    const invalid = { authorization: "Bearer invalid" };
+    expect((await request(path + "&includeMine=1", suspended.headers, "ugc")).status).toBe(403);
+    expect((await request(path + "&includeMine=1", invalid, "ugc")).status).toBe(401);
+    expect((await request(path + "&markerId=other", undefined, "ugc")).status).toBe(422);
+    expect(workersCache.fetch).not.toHaveBeenCalled();
+    insertReadSubmission({ id: "draft", userId: "viewer", reviewStatus: "pending_openai" });
+    const response = await request(path + "&includeMine=0", viewerHeaders, "ugc");
+    expect(await response.json()).toEqual({
+      images: { items: [] },
+      comments: { items: [expect.objectContaining({ id: "draft" })] },
+    });
+    const cacheRequest = workersCache.fetch.mock.calls[0]![0];
+    expect(cacheRequest.headers.has("authorization")).toBe(false);
+    expect(cacheRequest.headers.has("cookie")).toBe(false);
+    const anonymous = await request(path, invalid, "ugc");
+    expect(anonymous.status).toBe(200);
+    expect(anonymous.headers.get("cache-control")).toBe("private, no-store");
+    expect(await anonymous.json()).toEqual({ images: { items: [] }, comments: { items: [] } });
+  });
+
+  it("keeps successful detail sections on failure, without exposing private diagnostics", async () => {
+    workersCache.fetch.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+    const response = await request("/detail?markerId=m&includeMine=1", viewerHeaders, "ugc");
+    expect(response.status).toBe(207);
+    expect(response.headers.get("x-oem-partial-response")).toBe("true");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(await response.json()).toMatchObject({
+      images: { items: [] },
+      mine: { items: [] },
+      comments: { error: { status: 503 } },
+    });
+    database.hooks.beforeQuery = (sql) => {
+      if (sql.includes("ranked_images")) {
+        throw new Error("private diagnostic");
+      }
+    };
+    const partial = await request("/detail?markerId=m", undefined, "ugc");
+    expect(partial.status).toBe(207);
+    const body = await partial.json();
+    expect(body).toMatchObject({ images: { error: { status: 500 } }, comments: { items: [] } });
+    expect(JSON.stringify(body)).not.toContain("private diagnostic");
+    workersCache.fetch.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+    const unavailable = await request("/detail?markerId=m", undefined, "ugc");
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.headers.get("retry-after")).toBe("5");
+  });
+
+  it("returns only the winning public preview from the first six and separates empty and failed markers", async () => {
+    workersCache.fetch.mockImplementation(async (req) => {
+      const markerId = new URL(req.url).searchParams.get("markerId");
+      if (markerId === "failed") {
+        return Response.json({}, { status: 503 });
+      }
+      if (markerId === "empty") {
+        return Response.json({ items: [] });
+      }
+      return Response.json({
+        items: [1, 2, 2, 1, 1, 1, 9].map((upvoteCount, i) => ({
+          markerId,
+          id: "photo-" + i,
+          url: "https://assets.example/" + i,
+          upvoteCount,
+          createdAt: "2026-12-0" + (7 - i) + " 00:00:00",
+        })),
+      });
+    });
+    const path = "/previews?markerIds=m,empty,m";
+    const complete = await request(path, viewerHeaders, "ugc");
+    expect(complete.status).toBe(200);
+    expect(complete.headers.get("cache-control")).toBe("public, max-age=30");
+    const items = [
+      { markerId: "m", imageId: "photo-2", url: "https://assets.example/2" },
+      { markerId: "empty", imageId: null, url: null },
+    ];
+    expect(await complete.json()).toEqual({ items });
+    expect(database.queries).toEqual([]);
+    const partial = await request(path + ",failed", undefined, "ugc");
+    expect(partial.headers.get("cache-control")).toBe("private, no-store");
+    expect(await partial.json()).toEqual({ items, partial: true, failedMarkerIds: ["failed"] });
+    const empty = await request("/previews?markerIds=empty", undefined, "ugc");
+    expect(empty.headers.get("cache-control")).toBe("public, max-age=10");
+    const failed = await request("/previews?markerIds=failed", undefined, "ugc");
+    expect(failed.status).toBe(503);
+    expect(failed.headers.get("retry-after")).toBe("5");
+  });
+
+  it("keeps pending and test images out of production previews, including for their owner", async () => {
+    insertReadSubmission({ id: "photo", userId: "other", kind: "image" });
+    insertReadSubmission({
+      id: "pending",
+      userId: "viewer",
+      kind: "image",
+      reviewStatus: "pending_audit",
+    });
+    insertReadSubmission({
+      id: "test",
+      userId: "viewer",
+      kind: "image",
+      filePath: "_test/test.webp",
+    });
+    const preview = await request("/previews?markerIds=marker-1&scope=prod", viewerHeaders, "ugc");
+    expect(await preview.json()).toEqual({
+      items: [
+        { markerId: "marker-1", imageId: "photo", url: "https://assets.example/images/photo.webp" },
+      ],
+    });
+    for (const param of [
+      "",
+      "  ",
+      "m&markerIds=other",
+      "m&includeMine=1",
+      Array.from({ length: 101 }, (_, i) => i).join(","),
+    ]) {
+      expect((await request("/previews?markerIds=" + param, viewerHeaders, "ugc")).status).toBe(
+        422,
+      );
+    }
+    expect(workersCache.fetch).toHaveBeenCalledTimes(1);
+  });
+});
 
 // Returned-ID SQL observation protects the read budget; authentication queries are separate.
 describe("personalized UGC cache overlays", () => {
@@ -134,7 +411,7 @@ describe("personalized UGC cache overlays", () => {
     expect(reactionQueries()[0]!.values).toEqual([
       "viewer",
       '["marker-1","marker-2"]',
-      '["image-1"]',
+      "image-1",
       "\\_test/%",
     ]);
     expect(response.headers.get("cache-control")).toBe("private, no-store");
@@ -181,12 +458,12 @@ describe("personalized UGC cache overlays", () => {
     expect(reactionQueries()).toHaveLength(1);
     expect(reactionQueries()[0]!.values).toEqual([
       "viewer",
-      '["marker-1"]',
+      "marker-1",
       '["root","reply","nested"]',
     ]);
     expect(submissionQueries().find(({ sql }) => /LIMIT \?3/.test(sql))!.values).toEqual([
       "viewer",
-      '["marker-1"]',
+      "marker-1",
       200,
     ]);
     const payload = (await response.json()) as { items: PublicSubmissionComment[] };
@@ -321,8 +598,8 @@ describe("combined point image reads", () => {
       submissionQueries().find(({ sql }) =>
         /WITH ranked_images[\s\S]*frontier_snapshot_id/.test(sql),
       )!.values,
-    ).toEqual(["viewer", '["m"]', "\\_test/%", 6]);
-    expect(reactionQueries()[0]!.values).toEqual(["viewer", '["m"]', '["public"]', "\\_test/%"]);
+    ).toEqual(["viewer", "m", "\\_test/%", 6]);
+    expect(reactionQueries()[0]!.values).toEqual(["viewer", "m", "public", "\\_test/%"]);
     // Private selection and credentials must never enter the shared cache request.
     const cachedRequest = workersCache.fetch.mock.calls[0]![0] as Request;
     expect([...new URL(cachedRequest.url).searchParams.keys()]).toEqual([

@@ -1,10 +1,7 @@
 import { ApiError } from "@/lib/errors";
 import { readPublicImagesFromWorkersCache } from "@/publicRead/client/client";
 import { resolvePublicImageCacheNamespace } from "@/publicRead/client/scope";
-import {
-  listActiveImagesByMarker,
-  listUserImagesByMarker,
-} from "@/repositories/submission/listImages";
+import { listUserImagesByMarker, readDetailImagePages } from "@/repositories/submission/listImages";
 import type { PublicSubmissionImage, UserSubmissionImage } from "@/repositories/submission/types";
 import type { ImageReadScope } from "@/services/ugc/contract/imageScope";
 import type { Bindings } from "@/types/app";
@@ -39,18 +36,21 @@ export async function readImageSections(
     detail: boolean;
   },
 ): Promise<ImageSectionsResult> {
-  // The two sections fail independently. Only the public source crosses the shared cache.
+  const page = {
+    userId: input.viewerUserId,
+    markerIds: input.markerIds,
+    assetBaseUrl: input.assetBaseUrl,
+    privateAssetBaseUrl: input.privateAssetBaseUrl,
+    limit: input.limit,
+    ...input.scope,
+  };
+  // Only a detail read takes both pages from D1. The public list still uses
+  // the shared cache and never includes private rows.
+  const detail = input.detail ? readDetailImagePages(bindings.DB, page) : undefined;
   const [images, mine] = await Promise.allSettled([
     (async () => {
-      if (input.detail) {
-        const items = await listActiveImagesByMarker(bindings.DB, {
-          markerIds: input.markerIds,
-          limit: input.limit,
-          assetBaseUrl: input.assetBaseUrl,
-          viewerUserId: input.viewerUserId,
-          ...input.scope,
-        });
-        return { items, partial: false };
+      if (detail) {
+        return { items: await detail.images, partial: false };
       }
       const result = await readPublicImagesFromWorkersCache({
         markerIds: input.markerIds,
@@ -69,14 +69,7 @@ export async function readImageSections(
       });
       return { ...result.payload, items };
     })(),
-    listUserImagesByMarker(bindings.DB, {
-      userId: input.viewerUserId,
-      markerIds: input.markerIds,
-      assetBaseUrl: input.assetBaseUrl,
-      privateAssetBaseUrl: input.privateAssetBaseUrl,
-      limit: input.limit,
-      ...input.scope,
-    }).then((items) => ({ items })),
+    (detail?.mine ?? listUserImagesByMarker(bindings.DB, page)).then((items) => ({ items })),
   ]);
   return {
     images: sectionResult(images),

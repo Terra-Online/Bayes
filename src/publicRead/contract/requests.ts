@@ -7,40 +7,42 @@ export const PUBLIC_READ_PROGRESS_STATS_PATH = "/progress-stats";
 export const PUBLIC_READ_COLLECTION_PATH = "/collection-rates";
 
 export function normalizePublicReadMarkerIds(markerIds: string[]): string[] {
+  if (markerIds.length === 1) {
+    const markerId = markerIds[0]!.trim();
+    return markerId ? [markerId] : [];
+  }
   return [...new Set(markerIds.map((markerId) => markerId.trim()).filter(Boolean))].sort();
 }
 
-export function buildPublicImagesSearchParams(payload: {
-  markerIds: string[];
+// Marker requests are cached separately, but share every field after markerId.
+// Keep URLSearchParams form encoding for anything outside its literal character set.
+export function buildMarkerSearch(markerId: string, options: string): string {
+  const marker = /^[a-zA-Z0-9*._-]+$/.test(markerId)
+    ? `markerId=${markerId}`
+    : new URLSearchParams({ markerId }).toString();
+  return `${marker}&${options}`;
+}
+
+export function buildPublicImageOptions(payload: {
   limit: number;
   cacheNamespace: PublicReadCacheNamespace;
   assetBaseUrl: string;
-}): URLSearchParams {
+}): string {
   const searchParams = new URLSearchParams();
-  normalizePublicReadMarkerIds(payload.markerIds).forEach((markerId) =>
-    searchParams.append("markerId", markerId),
-  );
   searchParams.set("limit", String(payload.limit));
   searchParams.set("namespace", payload.cacheNamespace);
   searchParams.set("assetBaseUrl", payload.assetBaseUrl);
-  return searchParams;
+  return searchParams.toString();
 }
 
-export function buildPublicCommentsSearchParams(payload: {
-  markerIds: string[];
+export function buildPublicCommentOptions(payload: {
   limit: number;
   replyLimit: number;
   cacheNamespace: PublicReadCacheNamespace;
-}): URLSearchParams {
-  const searchParams = new URLSearchParams();
-  normalizePublicReadMarkerIds(payload.markerIds).forEach((markerId) =>
-    searchParams.append("markerId", markerId),
-  );
-  searchParams.set("limit", String(payload.limit));
-  searchParams.set("version", "4");
-  searchParams.set("replyLimit", String(payload.replyLimit));
-  searchParams.set("namespace", payload.cacheNamespace);
-  return searchParams;
+}): string {
+  // The cache request uses fixed integer caps and a closed namespace enum.
+  // Only the marker field, encoded separately, can contain form metacharacters.
+  return `limit=${payload.limit}&version=4&replyLimit=${payload.replyLimit}&namespace=${payload.cacheNamespace}`;
 }
 
 export function buildProgressStatsSearchParams(markerIndexHash: string): URLSearchParams {

@@ -1,4 +1,4 @@
-import { getRuntimeConfig } from "@/lib/config";
+import { getGoogleTranslateConfig, isCommentTranslationPrewarmEnabled } from "@/lib/config";
 import {
   getPublicTranslationTarget,
   type PublicTranslationTarget,
@@ -15,7 +15,7 @@ export async function prewarmCommentTranslationWithNotification(
   env: Bindings,
   input: { submissionId: string; source: SubmissionModerationSource },
 ): Promise<void> {
-  if (!getRuntimeConfig(env).commentTranslationPrewarmEnabled) {
+  if (!isCommentTranslationPrewarmEnabled(env)) {
     return;
   }
 
@@ -57,8 +57,7 @@ async function prewarmApprovedCommentTrans(
 ): Promise<{ ok: boolean; skipped?: string; targets: CommentTranslationPrewarmTarget[] }> {
   const id = target.id;
   const targetLangs = [...APPROVED_COMMENT_PREWARM_TARGET_LANGUAGES];
-  const runtimeConfig = getRuntimeConfig(env);
-  const config = runtimeConfig.googleTranslate;
+  const config = getGoogleTranslateConfig(env);
   if (!isGoogleTranslateConfigured(config)) {
     return {
       ok: true,
@@ -81,6 +80,7 @@ async function prewarmApprovedCommentTrans(
           targetLanguage: targetLang,
         },
         [target],
+        config,
       ),
     ),
   );

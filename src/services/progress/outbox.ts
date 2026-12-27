@@ -52,14 +52,14 @@ async function dispatchProgressStatsEvent(
   const startedAt = Date.now();
   try {
     await deliverProgressStatsEvent(env, event);
-    await markProgressStatsEventProcessed(env.DB, event.eventId, Date.now());
+    const checkNext = await markProgressStatsEventProcessed(env.DB, event, Date.now());
     console.warn("[progress][outbox] delivered", {
       eventId: event.eventId,
       uid: event.uid,
       attempts: event.attempts,
       latencyMs: Date.now() - startedAt,
     });
-    return true;
+    return checkNext;
   } catch (error) {
     const status =
       typeof error === "object" && error !== null && "status" in error
@@ -93,15 +93,20 @@ export async function drainUserProgressStatsOutbox(
   env: Bindings,
   uid: string,
   maxEvents = 25,
+  committedHead?: ProgressStatsOutboxRecord,
 ): Promise<void> {
   let processed = 0;
   while (processed < maxEvents) {
-    const [event] = await listDispatchableProgressStatsEvents(env.DB, Date.now(), 1, uid);
+    const now = Date.now();
+    const event =
+      processed === 0 && committedHead?.uid === uid && committedHead.createdAt <= now
+        ? committedHead
+        : (await listDispatchableProgressStatsEvents(env.DB, now, 1, uid))[0];
     if (!event) {
       return;
     }
-    const delivered = await dispatchProgressStatsEvent(env, event);
-    if (!delivered) {
+    const checkNext = await dispatchProgressStatsEvent(env, event);
+    if (!checkNext) {
       return;
     }
     processed += 1;

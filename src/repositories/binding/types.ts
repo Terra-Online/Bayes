@@ -25,6 +25,18 @@ export type EndfieldBindingRow = {
   updated_at: string;
 };
 
+export type BindingSummaryRow = Pick<
+  EndfieldBindingRow,
+  | "provider"
+  | "server_id"
+  | "role_id"
+  | "binding_version"
+  | "status"
+  | "role_nickname"
+  | "server_name"
+  | "updated_at"
+>;
+
 export type EndfieldRoleDeviceProfileRow = {
   role_id: string;
   device_profile: string;

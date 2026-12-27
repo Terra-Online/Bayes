@@ -5,7 +5,7 @@ import { createTestDatabase, type TestDatabase } from "@/test/database/createTes
 import { insertUser } from "@/test/fixtures/users";
 import type { Bindings } from "@/types/app";
 
-import { drainUserProgressStatsOutbox } from "./outbox";
+import { drainProgressStatsOutbox, drainUserProgressStatsOutbox } from "./outbox";
 import type { ProgressStatsOutboxRecord } from "./repository";
 
 const event: ProgressStatsOutboxRecord = {
@@ -137,6 +137,42 @@ describe("progress outbox delivery lifetime", () => {
     });
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it.each(["insert", "delete", "concurrent drain"] as const)(
+    "does not strand new work during an in-flight acknowledgement and %s",
+    async (race) => {
+      stats.fetch.mockImplementation(async () => new Response("{}"));
+      stats.fetch.mockImplementationOnce(async () => {
+        if (race === "delete") {
+          database.sqlite.exec("DELETE FROM progress_stats_outbox");
+        } else if (race === "concurrent drain") {
+          await drainProgressStatsOutbox(env);
+        }
+        database.sqlite
+          .prepare(`INSERT INTO progress_stats_outbox
+            (event_id, uid, mutation_id, marker_index_hash, payload, next_attempt_at, created_at)
+            VALUES ('next', ?, 'next', ?, ?, 0, 0)`)
+          .run(
+            event.uid,
+            event.markerIndexHash,
+            JSON.stringify({ ...event.payload, eventId: "next" }),
+          );
+        return new Response("{}");
+      });
+      await drainUserProgressStatsOutbox(env, event.uid);
+      expect(
+        database.sqlite
+          .prepare("SELECT status FROM progress_stats_outbox WHERE event_id = 'next'")
+          .get(),
+      ).toEqual({ status: "processed" });
+      const deliveries = stats.fetch.mock.calls.map(
+        ([, init]) => JSON.parse(String(init!.body)).eventId,
+      );
+      expect(deliveries).toEqual(
+        race === "concurrent drain" ? ["event", "event", "next"] : ["event", "next"],
+      );
+    },
+  );
 
   it.each([
     [400, true],

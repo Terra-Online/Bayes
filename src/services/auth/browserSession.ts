@@ -6,7 +6,7 @@ import { ApiError } from "@/lib/errors";
 
 import type { createAuth } from "./betterAuth";
 
-type Auth = ReturnType<typeof createAuth>;
+type Auth = Pick<ReturnType<typeof createAuth>, "options" | "$context">;
 export const AUTH_EXCHANGE_CHALLENGE_PARAM = "auth_exchange_challenge";
 export type OAuthExchangeProofResult = "valid" | "missing" | "too_long" | "mismatch";
 
@@ -68,13 +68,16 @@ export function resolveBrowserSessionHeaders(
   auth: Auth,
   headers: Headers,
 ): { headers: Headers; migrating: boolean } {
-  if (headers.has("authorization") || !headers.get("cookie")) {
+  const cookie = headers.get("cookie");
+  // Only legacy cookies need aliasing. Better Auth decodes cookie values,
+  // while names are matched literally with the configured prefix.
+  if (headers.has("authorization") || !cookie?.includes("better-auth.")) {
     return { headers, migrating: false };
   }
   const currentName = getCookies(auth.options).sessionToken.name;
   const legacyName = getLegacyCookies(auth).sessionToken.name;
   const cookies = parseCookies(
-    (headers.get("cookie") ?? "")
+    cookie
       .split(";")
       .map((cookie) => cookie.trim())
       .join("; "),
@@ -88,7 +91,7 @@ export function resolveBrowserSessionHeaders(
   }
 
   const migratedHeaders = new Headers(headers);
-  migratedHeaders.set("cookie", `${headers.get("cookie")}; ${currentName}=${legacyToken}`);
+  migratedHeaders.set("cookie", `${cookie}; ${currentName}=${legacyToken}`);
   return { headers: migratedHeaders, migrating: true };
 }
 

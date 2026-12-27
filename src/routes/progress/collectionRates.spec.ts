@@ -121,27 +121,37 @@ it("records each accepted sync once, tracks manifest changes and erases account 
   expect(sqlite.prepare("SELECT * FROM progress_collection_activity").all()).toEqual([]);
   expect(sqlite.prepare("SELECT * FROM progress_collection_exposure").all()).toEqual([]);
 });
-it("reads the pinned previous version when another device saves during the scan", async () => {
-  const hash = await f.registerManifest();
-  await f.expectAcceptedSync(await f.syncProgress(hash, "initial", { setPointIds: ["p1"] }));
-  await f.drainStatsDeliveries();
-  const { db, hooks, sqlite } = f.database;
-  hooks.beforeQuery = (sql) => {
-    if (sql.includes("FROM json_each(?) p CROSS JOIN users")) {
-      hooks.beforeQuery = undefined;
-      sqlite.exec(`UPDATE users SET progress_version=2,progress_marker='Ag==',progress_last_mutation_id='late'
+it.each(["inline", "deferred"])(
+  "keeps the pinned %s bitmap when another device saves during the scan",
+  async (mode) => {
+    const hash = await f.registerManifest();
+    await f.expectAcceptedSync(await f.syncProgress(hash, "initial", { setPointIds: ["p1"] }));
+    await f.drainStatsDeliveries();
+    const { db, hooks, sqlite } = f.database;
+    if (mode === "deferred") {
+      sqlite.exec("UPDATE users SET rowid=(SELECT max(rowid)+4096 FROM users) WHERE id='other'");
+    }
+    const nextQuery =
+      mode === "inline" ? "FROM progress_marker_manifests" : "FROM json_each(?) p CROSS JOIN users";
+    hooks.beforeQuery = (sql) => {
+      if (sql.includes(nextQuery)) {
+        hooks.beforeQuery = undefined;
+        sqlite.exec(`UPDATE users SET progress_version=2,progress_marker='Ag==',progress_last_mutation_id='late'
         WHERE id='explorer';
         INSERT INTO progress_sync_mutations VALUES('explorer','late','request','{}',2,1798100000000);`);
-    }
-  };
-  expect(await publishCollection(db, Date.now(), source)).toBe("published");
-  const result = sqlite
-    .prepare("SELECT revision,cohorts_json FROM progress_collection_snapshots")
-    .get()!;
-  expect(result.revision).toBe(1);
-  expect(sqlite.prepare("SELECT revision FROM progress_collection_clock").get()?.revision).toBe(2);
-  expect(JSON.parse(String(result.cohorts_json)).all.marked).toEqual([1, 0, 0, 0, 0]);
-});
+      }
+    };
+    expect(await publishCollection(db, Date.now(), source)).toBe("published");
+    const result = sqlite
+      .prepare("SELECT revision,cohorts_json FROM progress_collection_snapshots")
+      .get()!;
+    expect(result.revision).toBe(1);
+    expect(sqlite.prepare("SELECT revision FROM progress_collection_clock").get()?.revision).toBe(
+      2,
+    );
+    expect(JSON.parse(String(result.cohorts_json)).all.marked).toEqual([1, 0, 0, 0, 0]);
+  },
+);
 it("rejects a scan invalidated by a concurrent deletion and retries on the following tick", async () => {
   const hash = await f.registerManifest();
   await f.expectAcceptedSync(await f.syncProgress(hash, "first", { setPointIds: ["p1"] }));

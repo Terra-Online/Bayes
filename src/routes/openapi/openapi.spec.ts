@@ -45,6 +45,48 @@ describe("OpenAPI delivery and client contract", () => {
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     const spec = (await response.json()) as Awaited<ReturnType<typeof generateSpecs>>;
     await SwaggerParser.validate(structuredClone(spec));
+    for (const [suffix, id] of [
+      ["images", "listImages"],
+      ["images/mine", "listMyImages"],
+      ["images/{id}", "getImage"],
+      ["comments", "listComments"],
+      ["comments/mine", "listMyComments"],
+      ["comments/{id}", "getCommentContext"],
+    ]) {
+      const replacement = `/ugc/v1/${suffix}`;
+      const legacy = spec.paths?.[`/uploads/v1/${suffix}`]?.get;
+      expect(legacy).toMatchObject({
+        operationId: id,
+        deprecated: true,
+        description: expect.stringContaining(replacement),
+      });
+      const current = spec.paths?.[replacement]?.get;
+      expect(current).toMatchObject({
+        parameters: legacy?.parameters,
+        responses: legacy?.responses,
+        security: legacy?.security,
+      });
+      expect(current?.deprecated).not.toBe(true);
+    }
+    expect(spec.paths?.["/uploads/v1/comments"]?.post?.deprecated).not.toBe(true);
+    expect(spec.paths?.["/ugc/v1/detail"]?.get).toMatchObject({
+      security: [{}, { sessionCookie: [] }, { bearerAuth: [] }],
+      responses: {
+        200: expect.any(Object),
+        207: expect.any(Object),
+        401: expect.any(Object),
+        403: expect.any(Object),
+      },
+    });
+    expect(spec.paths?.["/ugc/v1/previews"]?.get?.security).toEqual([]);
+    expect(
+      spec.paths?.["/ugc/v1/comments/{id}/snapshots/{snapshotId}/attachments/{attachmentId}"],
+    ).toBeUndefined();
+    for (const [path, methods] of Object.entries(spec.paths ?? {})) {
+      if (path.startsWith("/ugc/v1/")) {
+        expect(Object.keys(methods ?? {})).toEqual(["get"]);
+      }
+    }
     for (const endpoint of [
       "start",
       "exchange",
@@ -101,6 +143,16 @@ describe("OpenAPI delivery and client contract", () => {
         consumer,
         `
         import type { paths, components } from "./generated";
+        type Detail = paths["/ugc/v1/detail"]["get"];
+        const query: Detail["parameters"]["query"] = { markerId: "point", includeMine: "1", imageLimit: 6 };
+        // @ts-expect-error The detail view cannot be requested without a single marker.
+        const invalid: Detail["parameters"]["query"] = { imageLimit: 6 };
+        type PartialDetail = Detail["responses"][207]["content"]["application/json"];
+        function readComments(result: PartialDetail): string | number {
+          return "error" in result.comments ? result.comments.error.code : result.comments.items.length;
+        }
+        type Preview = paths["/ugc/v1/previews"]["get"]["responses"][200]["content"]["application/json"]["items"][number];
+        const emptyPreview: Preview = { markerId: "empty", imageId: null, url: null };
         type CommentInput = paths["/uploads/v1/comments"]["post"]["requestBody"]["content"]["application/json"];
         const input: CommentInput = { markerId: "point", poiHash: "hash", poiType: "chest", content: "A comment" };
         // @ts-expect-error The generated contract must require content.

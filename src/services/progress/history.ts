@@ -37,8 +37,9 @@ export function historyStatements(
   uid: string,
   change: HistoryWrite,
   progress: UserProgressWrite,
+  retained: string,
 ) {
-  const { marker, markerIndexHash: hash, retainedPointIds: retained } = progress;
+  const { marker, markerIndexHash: hash } = progress;
   const { previous, previousRetained, previousTotal, snapshot: s } = change;
   const statements: D1PreparedStatement[] = [];
   // Capture the pre-upgrade state on the first write, including a first-write deletion.
@@ -69,7 +70,7 @@ export function historyStatements(
         s.version,
         hash,
         marker,
-        JSON.stringify(retained),
+        retained,
         s.source,
         s.restoredFrom,
         s.createdAt,
@@ -92,35 +93,39 @@ export function snapshotCounts(
   manifest: RegisteredManifest,
 ) {
   const unknown = (ids: string[]) => new Set(ids.filter((id) => !manifest.indexById.has(id)));
-  const oldIds = unknown(oldRetained);
-  const newIds = unknown(newRetained);
-  let previousTotal = oldIds.size;
+  let previousTotal = 0;
   let added = 0;
   let removed = 0;
-  for (const id of oldIds) {
-    if (!newIds.has(id)) {
-      removed++;
+  if (oldRetained.length || newRetained.length) {
+    const oldIds = unknown(oldRetained);
+    const newIds = unknown(newRetained);
+    previousTotal = oldIds.size;
+    for (const id of oldIds) {
+      if (!newIds.has(id)) {
+        removed++;
+      }
     }
-  }
-  for (const id of newIds) {
-    if (!oldIds.has(id)) {
-      added++;
+    for (const id of newIds) {
+      if (!oldIds.has(id)) {
+        added++;
+      }
     }
   }
   for (let i = 0; i < before.length; i++) {
     const a = before[i]!,
       b = after[i]!;
-    for (let bits = a; bits; bits &= bits - 1) {
-      previousTotal++;
-    }
-    for (let bits = b & ~a; bits; bits &= bits - 1) {
-      added++;
-    }
-    for (let bits = a & ~b; bits; bits &= bits - 1) {
-      removed++;
+    previousTotal += byteCounts[a];
+    if (a !== b) {
+      added += byteCounts[b & ~a];
+      removed += byteCounts[a & ~b];
     }
   }
   return { previousTotal, added, removed, total: previousTotal + added - removed };
+}
+
+const byteCounts = new Uint8Array(256);
+for (let value = 1; value < byteCounts.length; value++) {
+  byteCounts[value] = byteCounts[value >> 1] + (value & 1);
 }
 
 export async function snapshotPoints(
@@ -137,7 +142,7 @@ export async function snapshotPoints(
       ? {
           marker: current.marker,
           hash: current.markerIndexHash,
-          retained: JSON.stringify(retained),
+          retained,
         }
       : await env.DB.prepare(
           `SELECT marker,marker_index_hash AS hash,retained FROM progress_snapshots
@@ -156,10 +161,12 @@ export async function snapshotPoints(
     throw new ApiError(409, "PROGRESS_MANIFEST_NOT_REGISTERED", "Snapshot index unavailable.");
   }
   const bytes = normalizeBitmapBytes(row.marker, manifest.pointCount, manifest.bitsPerPoint);
+  const stored =
+    typeof row.retained === "string" ? (JSON.parse(row.retained) as string[]) : row.retained;
   return [
     ...new Set([
       ...pointIdsFromBitmap(bytes, manifest),
-      ...(JSON.parse(row.retained) as string[]).filter((id) => !manifest.indexById.has(id)),
+      ...stored.filter((id) => !manifest.indexById.has(id)),
     ]),
   ];
 }

@@ -74,7 +74,7 @@ describe.each(["http://localhost:8787", "https://api.opendfieldmap.org"])(
     }
 
     it("rejects missing session credentials before constructing auth", async () => {
-      const constructAuth = vi.spyOn(authModule, "createAuth");
+      const constructAuth = vi.spyOn(authModule, "withSessionReader");
       database.queries.length = 0;
       for (const headers of [new Headers(), new Headers({ cookie: "analytics=abc" })]) {
         const response = await app.request("/auth/v1/session", { headers }, env);
@@ -84,6 +84,17 @@ describe.each(["http://localhost:8787", "https://api.opendfieldmap.org"])(
       }
       expect(constructAuth).not.toHaveBeenCalled();
       expect(database.queries).toEqual([]);
+    });
+
+    it("rejects the previous signing key's cookie after a configuration change", async () => {
+      const { headers } = await signIn();
+      expect((await app.request("/auth/v1/session", { headers }, env)).status).toBe(200);
+      const rotated = {
+        ...env,
+        BETTER_AUTH_SECRET: "second-local-secret-with-more-than-32-characters",
+      };
+      expect((await app.request("/auth/v1/session", { headers }, rotated)).status).toBe(401);
+      expect((await app.request("/auth/v1/session", { headers }, env)).status).toBe(200);
     });
 
     it("uses a 180-day persistent, HttpOnly cookie and a one-day update age", async () => {
@@ -160,7 +171,7 @@ describe.each(["http://localhost:8787", "https://api.opendfieldmap.org"])(
       const { headers } = await signIn();
       vi.setSystemTime(START_MS + 40 * DAY_MS);
       database.hooks.beforeQuery = (sql) => {
-        if (/^SELECT \* FROM users WHERE id/i.test(sql)) {
+        if (/^SELECT id, uid_number, .+ FROM users WHERE id/i.test(sql)) {
           throw new Error("D1_ERROR: database temporarily unavailable");
         }
       };

@@ -76,6 +76,80 @@ For performance work, compare versioned windows with comparable traffic and
 outcomes. CPU, wall time, SQL rows read, cache misses, and long-lived WebSockets
 measure different things. An old observation report is not release acceptance.
 
+For a Worker-only canary, compare the bundle produced with `--minify` and the
+previous release using the same request contracts, including OpenAPI. Use
+`wrangler versions upload --keep-vars --minify` through the project package
+manager and verify the uploaded bindings before assigning traffic. Check the
+current deployment again before changing the percentage. A version change
+does not roll back D1 indexes or the zone allowlist.
+
+Separate client cancellations from errors that reached the client. A canceled
+locator request can have a 503 in the application log and an aborted transport
+with status zero in the event log. Correlate the two by request ID. When
+using the Analytics SQL API, `count()` and `sum(rowsWritten)` on the sampled D1
+dataset already include sampling weights. Apply `sampleInterval` only once
+when aggregating raw events yourself.
+
+## Progress index changes
+
+Migration 0052 keeps the queue's two equivalent active-status predicates in one
+partial index. Check dispatch, blocked predecessors, queue health and cleanup
+plans if either predicate changes. Migration 0053 retires two non-unique user
+indexes. Progress reads and writes use the account ID, and the collection scan
+uses rowid order. If new reporting work needs to filter by manifest hash or
+update time, re-evaluate the two index definitions in migration 0016 against
+the additional write cost per sync.
+
+## Progress stats storage rollout
+
+Keep `PROGRESS_STATS_DELTA_WRITES` unset for the reader release. This version
+can recover both full v2 snapshots and pending counter updates. Only set it
+to `1` after the rollback version also supports both formats. Small datasets
+and changes touching more than 64 counters use a full checkpoint.
+
+On a busy object, a transaction can store the changed counter values in the
+dirty record with its event receipt and expiry. The regular alarm publishes
+the full D1 snapshot and then checkpoints the object atomically. An isolated
+event per flush can cost more than a full write. Compare writes per flush,
+recovery reads and CPU before enabling this for production. Reducing the
+serialized byte count alone does not establish a reduction in billed writes.
+
+To stop new deltas, unset the switch on a delta-aware version. Pending values
+are still read, and the next full write or successful maintenance flush
+incorporates them. Do not downgrade to a reader that only understands the
+boolean dirty flag while any pending counter records remain.
+
+## UGC query migration
+
+1. Deploy the dual routes and allow `/ugc/v1` in the WAF on both API hosts
+   before enabling clients. Keep `/uploads/v1` allowed. This change requires
+   no schema migration. Check any other pending migrations separately.
+2. Compare the [six GET pairs](client-integration.md#public-content-and-contributions)
+   on both hosts. Verify anonymous and signed-in content, cache headers,
+   preflight and errors. A new prefix returning 403 or 404 on a known public
+   list needs investigation before switching clients. Production docs can
+   stay disabled.
+3. Stage the Talos build with `VITE_UGC_READS=1` and short-link previews
+   separately with the `UGC_READS=1` Worker binding. Both default to legacy
+   reads. Roll back the affected client first, leaving both prefixes served
+   for cached builds. Migrate iOS and the demo importer independently.
+4. Evaluate `detail` and `previews` separately. Compare time to first usable
+   image and comment, CPU and spans per point view, partial failures and
+   preview selection. The preview endpoint still uses the per-marker cache.
+
+For each host and client family, compare GET counts and outcomes for the six
+exact pairs in Worker logs. Split list, mine and single-ID reads. Exclude
+files, attachments, translations, writes and preflights. Track the two new
+operations separately. A quiet window with missing logs is inconclusive.
+
+We recommend keeping the six legacy GETs for at least 60 days after
+the last supported client family ships the new reads. Before proposing
+retirement, check for 14 consecutive days without supported clients on the
+old reads, investigate unattributed traffic and confirm rollback builds no
+longer depend on them. There is no automatic expiry or fixed sunset date.
+Retire only those six GETs in a separate release. Writes and assets still
+require the original prefix.
+
 ## Notification inbox cutover (0041–0042)
 
 This schema change requires a paused, drained deployment. Stop UGC mutations,

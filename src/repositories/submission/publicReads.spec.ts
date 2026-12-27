@@ -13,6 +13,7 @@ import { insertNotification } from "@/test/fixtures/notifications";
 import { insertUser } from "@/test/fixtures/users";
 
 import { getVisibleCommentsByIds } from "./commentTranslation";
+import { getPublicCommentContextById } from "./getPublicComment";
 import { listVisibleImageCountsByMarker } from "./imageCoverage";
 import {
   listActiveCommentsByMarker,
@@ -80,6 +81,60 @@ describe("public read SQL under D1 limits", () => {
       });
     }
   }
+
+  it("binds a single marker and a single reaction id as text even when they look numeric", async () => {
+    seedSubmission("image-1", "00012", { kind: "image" });
+    seedSubmission("elsewhere", "12", { kind: "image" });
+    seedSubmission("00009", "00012");
+    seedSubmission("9", "12");
+    connection.sqlite.exec(`
+      INSERT INTO ugc_submission_votes(submission_id,user_id,value,active)
+        VALUES ('00009','viewer',1,1),('9','viewer',-1,1);
+      INSERT INTO ugc_submission_upvotes(submission_id,user_id,active)
+        VALUES ('image-1','viewer',1);
+    `);
+    const scope = {
+      userId: "viewer",
+      viewerUserId: "viewer",
+      markerIds: [" 00012 ", "00012", ""],
+      assetBaseUrl: "https://assets.example",
+      privateAssetBaseUrl: "https://private.example",
+    };
+    const { db, queries } = connection;
+    const start = queries.length;
+    expect(await listActiveImagesByMarker(db, scope)).toMatchObject([{ id: "image-1" }]);
+    expect(await listUserImagesByMarker(db, scope)).toMatchObject([{ id: "image-1" }]);
+    expect(await listActiveCommentsByMarker(db, scope)).toMatchObject([{ id: "00009" }]);
+    expect(await listUserCommentsByMarker(db, scope)).toMatchObject([{ id: "00009" }]);
+    const comments = await listCommentViewerStateByMarker(db, {
+      ...scope,
+      submissionIds: ["00009", "00009"],
+    });
+    const images = await listImageViewerReactionsByMarker(db, {
+      ...scope,
+      submissionIds: ["image-1"],
+    });
+    expect([...comments.reactions.keys()]).toEqual(["00009"]);
+    expect([...images.keys()]).toEqual(["image-1"]);
+    const lookups = queries.slice(start);
+    expect(lookups).toHaveLength(7);
+    for (const { sql, values } of lookups) {
+      expect(values).toContain("00012");
+      expect(sql).not.toMatch(/json_(?:each|extract)\s*\(\?[123]/i);
+    }
+  });
+
+  it("keeps escaped, unicode and multi-marker selections on the original JSON path", async () => {
+    const markerId = '路径/"quoted\\point';
+    seedSubmission("special", markerId);
+    seedSubmission("normal", "12");
+    const { db, queries } = connection;
+    expect(await listActiveCommentsByMarker(db, { markerId })).toMatchObject([{ id: "special" }]);
+    expect(queries.at(-1)?.values[0]).toBe(JSON.stringify([markerId]));
+    const both = await listActiveCommentsByMarker(db, { markerIds: [markerId, "12"] });
+    expect(both.map((row) => row.id).sort()).toEqual(["normal", "special"]);
+    expect(queries.at(-1)?.values[0]).toBe(JSON.stringify([markerId, "12"]));
+  });
 
   it("treats image namespace prefixes literally in public, private and viewer reads", async () => {
     // An underscore is a SQL LIKE wildcard unless escaped; a namespace also
@@ -164,6 +219,60 @@ describe("public read SQL under D1 limits", () => {
     expect(
       await listVisibleImageCountsByMarker(connection.db, { excludePathPrefix: "_test" }),
     ).toEqual([{ markerId: "marker-1", imageCount: 2 }]);
+  });
+
+  it("applies visibility and scope before each point's image limit, even with tied timestamps", async () => {
+    for (const marker of ["left", "right"]) {
+      for (const suffix of ["a", "b", "c", "d", "e"]) {
+        const id = `${marker}-${suffix}`;
+        seedSubmission(id, marker, {
+          kind: "image",
+          reviewStatus: suffix === "d" ? "pending_audit" : "approved",
+          filePath: suffix === "e" ? `_test/${id}.webp` : `prod/${id}.webp`,
+        });
+      }
+    }
+    connection.sqlite.exec(`
+      INSERT INTO ugc_submission_upvotes (submission_id, user_id, active)
+        VALUES ('left-c','viewer',1), ('left-c','other-user',0);
+      INSERT INTO ugc_submission_flags (submission_id, user_id, active)
+        VALUES ('left-c','viewer',1), ('left-c','other-user',1);
+    `);
+    const options = {
+      userId: "viewer",
+      viewerUserId: "viewer",
+      assetBaseUrl: "https://assets.example",
+      privateAssetBaseUrl: "https://private.example",
+      excludePathPrefix: "_test",
+      limit: 2,
+    };
+    const left = { ...options, markerIds: ["left", " left "] };
+    const visible = await listActiveImagesByMarker(connection.db, left);
+    const owned = await listUserImagesByMarker(connection.db, left);
+    expect(visible).toMatchObject([
+      {
+        id: "left-c",
+        upvoted: true,
+        upvoteCount: 1,
+        flagged: true,
+        flagCount: 2,
+        status: "flagged",
+      },
+      { id: "left-b", upvoted: false, upvoteCount: 0, flagged: false, flagCount: 0 },
+    ]);
+    expect(owned).toMatchObject([
+      { id: "left-d", status: "pending_audit", url: "https://private.example/prod/left-d.webp" },
+      { id: "left-c", status: "flagged", url: "https://assets.example/prod/left-c.webp" },
+    ]);
+    const both = { ...options, markerIds: ["right", "left"] };
+    expect(await listActiveImagesByMarker(connection.db, both)).toEqual([
+      ...visible,
+      ...(await listActiveImagesByMarker(connection.db, { ...options, markerId: "right" })),
+    ]);
+    expect(await listUserImagesByMarker(connection.db, both)).toEqual([
+      ...owned,
+      ...(await listUserImagesByMarker(connection.db, { ...options, markerId: "right" })),
+    ]);
   });
 
   it("loads 100 markers and more than 100 reply roots without excess SQL parameters", async () => {
@@ -333,7 +442,7 @@ describe("public read SQL under D1 limits", () => {
     expect(connection.queries).toHaveLength(1);
   });
 
-  it("uses the pending-only index instead of walking a user's approved comment history", async () => {
+  it("limits single-point pending lookups to the owner's point or the pending index", async () => {
     connection.sqlite.exec(`
       WITH RECURSIVE sequence(number) AS (
         SELECT 1 UNION ALL SELECT number + 1 FROM sequence WHERE number < 10000
@@ -354,6 +463,11 @@ describe("public read SQL under D1 limits", () => {
     const query = connection.queries[0]!;
     const detail = connection.explain(query);
     expect(detail).toContain("idx_ugc_snapshots_one_pending");
+    // An index on the owner alone would also visit their other points and images.
+    expect(detail).toMatch(
+      /idx_ugc_user_kind_poi_created \(user_id=\? AND kind=\? AND poi_id=\?\)|SCAN r USING INDEX idx_ugc_snapshots_one_pending/,
+    );
+    expect(detail).not.toContain("idx_ugc_user_created");
     expect(detail).not.toMatch(/SCAN ugc_submissions\b/);
   });
 
@@ -455,6 +569,43 @@ describe("public read SQL under D1 limits", () => {
       );
     },
   );
+
+  it("reads path and reply scores by submission while preserving viewer votes and hidden parents", async () => {
+    seedSubmission("hidden", "point", { reviewStatus: "pending_audit" });
+    seedSubmission("shown", "point", { parentId: "hidden", depth: 1 });
+    seedSubmission("negative", "point", { parentId: "shown", depth: 2 });
+    seedSubmission("zero", "point", { parentId: "shown", depth: 2 });
+    seedSubmission("elsewhere", "other");
+    connection.sqlite.exec(`
+      INSERT INTO ugc_submission_votes (submission_id, user_id, value, active) VALUES
+        ('shown', 'viewer', 1, 1), ('shown', 'other-user', 1, 1),
+        ('negative', 'viewer', -1, 1), ('zero', 'viewer', 1, 0),
+        ('elsewhere', 'viewer', 1, 1);
+    `);
+    const context = await getPublicCommentContextById(connection.db, {
+      id: "shown",
+      markerId: "point",
+      viewerUserId: "viewer",
+    });
+    expect(context?.path).toMatchObject([
+      { id: "hidden", type: "placeholder" },
+      { id: "shown", score: 2, viewerVote: 1 },
+    ]);
+    expect(context?.path[0]).not.toHaveProperty("content");
+    expect(context?.path[0]).not.toHaveProperty("author");
+    expect(context?.replies).toMatchObject([
+      { id: "negative", score: -1, viewerVote: -1 },
+      { id: "zero", score: 0, viewerVote: 0 },
+    ]);
+    expect(connection.queries).toHaveLength(2);
+    for (const query of connection.queries) {
+      const detail = connection.explain(query);
+      expect(detail).not.toContain("idx_ugc_submission_votes_active_created");
+      expect(detail).toContain(
+        "SEARCH ugc_submission_votes USING INDEX sqlite_autoindex_ugc_submission_votes_1 (submission_id=?)",
+      );
+    }
+  });
 
   it("marks 100 notification ids without crossing recipient/category boundaries", async () => {
     for (const notificationId of markerIds) {

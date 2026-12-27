@@ -1,7 +1,15 @@
-import { getRuntimeConfig, type RuntimeConfig } from "@/lib/config";
+import {
+  getGoogleTranslateConfig,
+  getTranslationLookupConfig,
+  type RuntimeConfig,
+  type TranslationLookupConfig,
+} from "@/lib/config";
 import { sha256Hex } from "@/lib/crypto";
 import { getJsonFromKv, putJsonToKv } from "@/lib/kvJson";
-import { getVisibleCommentsByIds } from "@/repositories/submission/commentTranslation";
+import {
+  getVisibleCommentsByIds,
+  normalizeTranslationCommentIds,
+} from "@/repositories/submission/commentTranslation";
 import {
   getTextTranslation,
   getTextTranslationByTarget,
@@ -21,15 +29,15 @@ import {
 import type { Bindings } from "@/types/app";
 
 import {
-  buildCacheKeys,
+  buildDetectionKey,
   buildTargetDescriptor,
+  buildTranslationKeys,
   normalizeTextForTranslationCache,
   type CacheDescriptor,
   type CacheKeys,
   type TargetDescriptor,
 } from "./contract/cacheDescriptors";
 
-const MAX_TRANSLATION_BATCH_SIZE = 100;
 const SAME_LANGUAGE_ERROR = "Target language cannot be equal to source language.";
 export type CommentTranslationItem = {
   commentId: string;
@@ -70,7 +78,7 @@ type TextTranslationDetectionCacheRecord = {
   createdAt: string;
 };
 
-function validateLanguage(config: RuntimeConfig["googleTranslate"], language: string): boolean {
+function validateLanguage(config: TranslationLookupConfig, language: string): boolean {
   const trimmed = language.trim();
   if (!trimmed) {
     return false;
@@ -83,7 +91,7 @@ function validateLanguage(config: RuntimeConfig["googleTranslate"], language: st
 }
 
 function getGlossaryKey(
-  config: RuntimeConfig["googleTranslate"],
+  config: TranslationLookupConfig,
   payload: {
     sourceLanguage: string;
     targetLanguage: string;
@@ -93,7 +101,7 @@ function getGlossaryKey(
 }
 
 function getLookupGlossaryKeys(
-  config: RuntimeConfig["googleTranslate"],
+  config: TranslationLookupConfig,
   payload: {
     sourceLanguage: string;
     targetLanguage: string;
@@ -127,8 +135,8 @@ function getWriteGlossaryKey(
 async function getCachedTextTranslation(
   kv: KVNamespace | undefined,
   descriptor: CacheDescriptor,
+  { cacheKey, flowVersion }: CacheKeys = buildTranslationKeys(descriptor),
 ): Promise<TextTranslationCacheRecord | null> {
-  const { cacheKey, flowVersion } = buildCacheKeys({ kind: "translation", ...descriptor });
   let cached: unknown;
   try {
     cached = await getJsonFromKv<unknown>(kv, cacheKey);
@@ -175,8 +183,11 @@ async function getCachedTextTranslation(
 async function getDetectedSourceFromKv(
   kv: KVNamespace | undefined,
   descriptor: TargetDescriptor,
-): Promise<TextTranslationDetectionCacheRecord | null> {
-  const { cacheKey } = buildCacheKeys({ kind: "detection", ...descriptor });
+  cacheKey: string,
+): Promise<Pick<
+  TextTranslationDetectionCacheRecord,
+  "sourceLanguage" | "cacheKey" | "translationGlossaryVersion"
+> | null> {
   let cached: unknown;
   try {
     cached = await getJsonFromKv<unknown>(kv, cacheKey);
@@ -210,13 +221,7 @@ async function getDetectedSourceFromKv(
   return {
     sourceLanguage: record.sourceLanguage,
     cacheKey: record.cacheKey,
-    textHash: record.textHash,
-    targetLanguage: record.targetLanguage,
-    provider: record.provider,
-    glossaryVersion: record.glossaryVersion,
-    glossaryKey: record.glossaryKey,
     translationGlossaryVersion: record.translationGlossaryVersion,
-    createdAt: typeof record.createdAt === "string" ? record.createdAt : "",
   };
 }
 
@@ -251,8 +256,8 @@ async function putDetectedSourceToKv(
   kv: KVNamespace | undefined,
   targetDescriptor: TargetDescriptor,
   translationDescriptor: CacheDescriptor & CacheKeys,
+  cacheKey = buildDetectionKey(targetDescriptor),
 ): Promise<void> {
-  const { cacheKey } = buildCacheKeys({ kind: "detection", ...targetDescriptor });
   const record: TextTranslationDetectionCacheRecord = {
     sourceLanguage: translationDescriptor.sourceLanguage,
     cacheKey: translationDescriptor.cacheKey,
@@ -323,14 +328,14 @@ async function getCachedOrStoredTextTranslationByDescriptor(
   env: Bindings,
   descriptor: CacheDescriptor,
 ): Promise<TextTranslationCacheRecord | null> {
-  const textCached = await getCachedTextTranslation(env.OEM_KV, descriptor);
+  const keys = buildTranslationKeys(descriptor);
+  const textCached = await getCachedTextTranslation(env.OEM_KV, descriptor, keys);
   if (textCached?.translatedText) {
     return textCached;
   }
 
   // A glossary revision applies to new translations; it must not discard existing ones.
-  const { cacheKey } = buildCacheKeys({ kind: "translation", ...descriptor });
-  const exactTranslation = await getTextTranslation(env.DB, cacheKey);
+  const exactTranslation = await getTextTranslation(env.DB, keys.cacheKey);
   const storedTextTranslation =
     exactTranslation?.translatedContent.trim() &&
     exactTranslation.provider === GOOGLE_TRANSLATION_PROVIDER &&
@@ -364,7 +369,8 @@ async function getCachedOrStoredAutoTextTranslation(
   env: Bindings,
   targetDescriptor: TargetDescriptor,
 ): Promise<TextTranslationCacheRecord | null> {
-  const detectedSource = await getDetectedSourceFromKv(env.OEM_KV, targetDescriptor);
+  const cacheKey = buildDetectionKey(targetDescriptor);
+  const detectedSource = await getDetectedSourceFromKv(env.OEM_KV, targetDescriptor, cacheKey);
   if (detectedSource) {
     const descriptor: CacheDescriptor = {
       ...targetDescriptor,
@@ -383,9 +389,9 @@ async function getCachedOrStoredAutoTextTranslation(
         ...descriptor,
         glossaryVersion: detectedSource.translationGlossaryVersion,
       };
-      const { cacheKey } = buildCacheKeys({ kind: "translation", ...historicalDescriptor });
-      if (cacheKey === detectedSource.cacheKey) {
-        const historical = await getCachedTextTranslation(env.OEM_KV, historicalDescriptor);
+      const keys = buildTranslationKeys(historicalDescriptor);
+      if (keys.cacheKey === detectedSource.cacheKey) {
+        const historical = await getCachedTextTranslation(env.OEM_KV, historicalDescriptor, keys);
         if (historical?.translatedText) {
           return historical;
         }
@@ -412,7 +418,7 @@ async function getCachedOrStoredAutoTextTranslation(
       glossaryApplied: record.glossaryApplied,
       translatedAt: record.translatedAt,
     }),
-    putDetectedSourceToKv(env.OEM_KV, targetDescriptor, storedTextTranslation),
+    putDetectedSourceToKv(env.OEM_KV, targetDescriptor, storedTextTranslation, cacheKey),
   ]);
   return record;
 }
@@ -455,7 +461,7 @@ async function putCachedTextTranslation(
   };
   const storageIdentity = {
     ...descriptor,
-    ...buildCacheKeys({ kind: "translation", ...descriptor }),
+    ...buildTranslationKeys(descriptor),
   };
 
   await putCachedTextTranslationToD1(env.DB, storageIdentity, {
@@ -506,59 +512,67 @@ function outcomeFromCachedTextTranslation(
   };
 }
 
-type CacheLookup = {
+type TranslationGroup = {
+  content: string;
+  cached?: TextTranslationCacheRecord;
+  outcome?: TranslationOutcome;
+};
+
+type PendingTranslation = {
+  group: TranslationGroup;
   textHash: string;
-  cached: TextTranslationCacheRecord | null;
 };
 
 async function lookupCachedTexts(
   env: Bindings,
-  config: RuntimeConfig["googleTranslate"],
+  config: TranslationLookupConfig,
   payload: {
-    normalizedTexts: string[];
+    groupByText: Map<string, TranslationGroup>;
+    cachedOnly?: boolean;
     sourceLanguage: string;
     targetLanguage: string;
   },
-): Promise<CacheLookup[]> {
-  const lookupGlossaryKeys = getLookupGlossaryKeys(config, payload);
-  // Chain the mapped lookups to retain sequential DB/KV access.
-  let previousLookup: Promise<unknown> = Promise.resolve();
-  return Promise.all(
-    payload.normalizedTexts.map((normalizedText) => {
-      const lookup = previousLookup.then(async (): Promise<CacheLookup> => {
-        const textHash = await sha256Hex(normalizedText);
-        let cached: TextTranslationCacheRecord | null = null;
-        for (const glossaryKey of lookupGlossaryKeys) {
-          const target = buildTargetDescriptor({
-            targetLanguage: payload.targetLanguage,
-            glossaryKey,
-            glossaryVersion: config.glossaryVersion,
-            textHash,
-          });
-          cached =
-            payload.sourceLanguage === "auto"
-              ? await getCachedOrStoredAutoTextTranslation(env, target)
-              : await getCachedOrStoredTextTranslationByDescriptor(env, {
-                  ...target,
-                  sourceLanguage: normalizeTranslationLanguage(payload.sourceLanguage),
-                });
-          if (cached) {
-            break;
-          }
-        }
-        return { textHash, cached };
+): Promise<PendingTranslation[]> {
+  const glossaryKeys = getLookupGlossaryKeys(config, payload);
+  const sourceLanguage = normalizeTranslationLanguage(payload.sourceLanguage);
+  const pending: PendingTranslation[] = [];
+  // Complete each lookup and any KV repairs before reading the next group.
+  for (const [normalizedText, group] of payload.groupByText) {
+    const textHash = await sha256Hex(normalizedText);
+    for (const glossaryKey of glossaryKeys) {
+      const target = buildTargetDescriptor({
+        targetLanguage: payload.targetLanguage,
+        glossaryKey,
+        glossaryVersion: config.glossaryVersion,
+        textHash,
       });
-      previousLookup = lookup;
-      return lookup;
-    }),
-  );
+      const cached =
+        payload.sourceLanguage === "auto"
+          ? await getCachedOrStoredAutoTextTranslation(env, target)
+          : await getCachedOrStoredTextTranslationByDescriptor(env, { ...target, sourceLanguage });
+      if (cached) {
+        group.cached = cached;
+        break;
+      }
+    }
+    if (!group.cached && !payload.cachedOnly) {
+      pending.push({ group, textHash });
+    }
+  }
+  // Interpret cached records only after all lookups and repairs have completed.
+  for (const group of payload.groupByText.values()) {
+    if (group.cached) {
+      group.outcome = outcomeFromCachedTextTranslation(payload.targetLanguage, group.cached);
+    }
+  }
+  return pending;
 }
 
 async function translateAndCacheTexts(
   env: Bindings,
   config: RuntimeConfig["googleTranslate"],
   payload: {
-    texts: Array<{ content: string; textHash: string }>;
+    texts: PendingTranslation[];
     sourceLanguage: string;
     targetLanguage: string;
   },
@@ -571,7 +585,7 @@ async function translateAndCacheTexts(
   };
   try {
     const translated = await translateText(config, {
-      contents: payload.texts.map(({ content }) => content),
+      contents: payload.texts.map(({ group }) => group.content),
       sourceLanguage: payload.sourceLanguage,
       targetLanguage: payload.targetLanguage,
     });
@@ -641,12 +655,10 @@ export async function translateResolvedComments(
     targetLanguage: string;
   },
   comments: Array<{ id: string; snapshotId: string; content: string | null }>,
+  provider = payload.cachedOnly ? undefined : getGoogleTranslateConfig(env),
 ): Promise<{ items: CommentTranslationItem[] }> {
-  const config = getRuntimeConfig(env).googleTranslate;
-  const commentIds = [...new Set(payload.commentIds.map((id) => id.trim()).filter(Boolean))].slice(
-    0,
-    MAX_TRANSLATION_BATCH_SIZE,
-  );
+  const config = provider ?? getTranslationLookupConfig(env);
+  const commentIds = normalizeTranslationCommentIds(payload.commentIds);
   const targetLanguage = payload.targetLanguage.trim();
   const sourceLanguage = normalizeSourceLanguage(payload.sourceLanguage);
 
@@ -670,67 +682,54 @@ export async function translateResolvedComments(
     };
   }
 
-  type VisibleComment = (typeof comments)[number];
-  type Group = { content: string; normalizedText: string };
+  const commentById = new Map<string, (typeof comments)[number]>();
+  for (const comment of comments) {
+    commentById.set(comment.id, comment);
+  }
+  // The first requested comment in a group supplies the original text sent to the provider.
+  const groupByText = new Map<string, TranslationGroup>();
+  const groups = commentIds.map((id) => {
+    const comment = commentById.get(id);
+    if (!comment) {
+      return undefined;
+    }
+    const content = comment.content ?? "";
+    const normalizedText = normalizeTextForTranslationCache(content);
+    let group = groupByText.get(normalizedText);
+    if (!group) {
+      group = { content };
+      groupByText.set(normalizedText, group);
+    }
+    return group;
+  });
 
-  const commentById = new Map<string, VisibleComment>(
-    comments.map((comment) => [comment.id, comment]),
-  );
-  const groupByText = new Map<string, Group>();
-  // Input order selects the original text shared by each normalized-text group.
-  const groupById = new Map<string, Group | undefined>(
-    commentIds.map((id): [string, Group | undefined] => {
-      const comment = commentById.get(id);
-      if (!comment) {
-        return [id, undefined];
-      }
-      const content = comment.content ?? "";
-      const normalizedText = normalizeTextForTranslationCache(content);
-      let group = groupByText.get(normalizedText);
-      if (!group) {
-        group = { content, normalizedText };
-        groupByText.set(normalizedText, group);
-      }
-      return [id, group];
-    }),
-  );
-
-  const groups = [...groupByText.values()];
-  const lookups = await lookupCachedTexts(env, config, {
-    normalizedTexts: groups.map(({ normalizedText }) => normalizedText),
+  const pending = await lookupCachedTexts(env, config, {
+    groupByText,
+    cachedOnly: payload.cachedOnly,
     sourceLanguage,
     targetLanguage,
   });
-  const lookupByGroup = new Map<Group, CacheLookup>(
-    groups.map((group, index) => [group, lookups[index]!]),
-  );
-  const cacheOutcomeByGroup = new Map<Group, TranslationOutcome>(
-    [...lookupByGroup].flatMap(([group, { cached }]): Array<[Group, TranslationOutcome]> => {
-      if (cached) {
-        return [[group, outcomeFromCachedTextTranslation(targetLanguage, cached)]];
-      }
-      return payload.cachedOnly ? [[group, { ...defaults, error: "TRANSLATION_CACHE_MISS" }]] : [];
-    }),
-  );
-  const pending = [...lookupByGroup].filter(([, { cached }]) => !cached && !payload.cachedOnly);
-  const translated = await translateAndCacheTexts(env, config, {
-    texts: pending.map(([group, { textHash }]) => ({ content: group.content, textHash })),
-    sourceLanguage,
-    targetLanguage,
-  });
-  const translationOutcomeByGroup = new Map<Group, TranslationOutcome>(
-    pending.map(([group], index) => [group, translated[index]!]),
-  );
-  const outcomeByGroup = new Map<Group, TranslationOutcome>([
-    ...cacheOutcomeByGroup,
-    ...translationOutcomeByGroup,
-  ]);
+  if (pending.length && provider) {
+    const translated = await translateAndCacheTexts(env, provider, {
+      texts: pending,
+      sourceLanguage,
+      targetLanguage,
+    });
+    for (const [index, { group }] of pending.entries()) {
+      group.outcome = translated[index]!;
+    }
+  }
   return {
-    items: [...groupById].map(([commentId, group]) => ({
-      // Every visible group has either a cache outcome or a translation outcome.
-      ...(group ? outcomeByGroup.get(group)! : { ...defaults, error: "COMMENT_NOT_TRANSLATABLE" }),
-      commentId,
-      ...(commentById.has(commentId) ? { snapshotId: commentById.get(commentId)!.snapshotId } : {}),
-    })),
+    items: commentIds.map((commentId, index) => {
+      const group = groups[index];
+      if (!group) {
+        return { ...defaults, error: "COMMENT_NOT_TRANSLATABLE", commentId };
+      }
+      return {
+        ...(group.outcome ?? { ...defaults, error: "TRANSLATION_CACHE_MISS" }),
+        commentId,
+        snapshotId: commentById.get(commentId)!.snapshotId,
+      };
+    }),
   };
 }

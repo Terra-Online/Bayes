@@ -17,7 +17,32 @@ const STATS_EVENT_EXPIRY_KEY_PREFIX = "stats:event-expiry:v2:";
 const STATS_D1_FLUSH_ALARM_MS = 60_000;
 const STATS_RECEIPT_RETENTION_MS = 45 * 24 * 60 * 60 * 1_000;
 const STATS_RECEIPT_CLEANUP_LIMIT = 256;
+const STORAGE_DELETE_KEY_LIMIT = 128;
 const STATS_SNAPSHOT_VERSION = 2;
+const MIN_SPARSE_POINTS = 1024;
+const MAX_PENDING_COUNTERS = 64;
+
+// Keep a full v2 checkpoint. Only checkpoints written by a delta-aware
+// runtime can have a pending overlay. Readers must recover it even after
+// switching writes back to full snapshots.
+type Checkpoint = ProgressStatsSnapshot & { sparseBase?: true };
+type PendingCounts = {
+  values: Map<number, number>;
+  totalSyncedUsers: number;
+  updatedAt: number;
+};
+
+function snapshotWithCounts(metadata: Omit<Checkpoint, "counts">, counts: Uint32Array): Checkpoint {
+  // The array belongs to this committed version. Encode it only for a
+  // checkpoint, a public state read or a D1 flush, at most once per version.
+  let encoded: string | undefined;
+  return {
+    ...metadata,
+    get counts() {
+      return (encoded ??= buildStatsCountsBase64(counts));
+    },
+  };
+}
 
 function receiptKey(eventId: string): string {
   return `${STATS_EVENT_KEY_PREFIX}${eventId}`;
@@ -39,8 +64,14 @@ function eventIdFromExpiryKey(key: string): string {
 }
 
 export class OEMStatsDO {
-  private snapshot: ProgressStatsSnapshot | null = null;
+  private snapshot: Checkpoint | null = null;
   private counts: Uint32Array | null = null;
+  private pending?: PendingCounts;
+  // Hints are valid only within this serialized object instance. An eviction
+  // always falls back to the durable flag and the sorted expiry keys.
+  private fullSnapshotDirty = false;
+  private firstReceiptExpiry?: number;
+  private scheduledAlarm?: number;
   private d1SnapshotChecked = false;
   private queue: Promise<void> = Promise.resolve();
 
@@ -73,6 +104,7 @@ export class OEMStatsDO {
   async alarm(): Promise<void> {
     try {
       await this.runExclusive(async () => {
+        this.scheduledAlarm = undefined;
         await this.flushSnapshotToD1IfDirty();
         const nextExpiry = await this.cleanupExpiredReceipts();
         if (nextExpiry !== null) {
@@ -153,12 +185,15 @@ export class OEMStatsDO {
       return;
     }
 
-    const stored =
-      this.snapshot ??
-      (await this.state.storage.get<ProgressStatsSnapshot>(STATS_STORAGE_KEY)) ??
-      null;
-    const fromD1 = await this.loadD1Snapshot(markerIndexHash);
-    const storedUpdatedAt = stored?.updatedAt ?? 0;
+    const stored = await this.state.storage.get<Checkpoint>(STATS_STORAGE_KEY);
+    const [fromD1, dirty] = await Promise.all([
+      this.loadD1Snapshot(markerIndexHash),
+      stored?.sparseBase
+        ? this.state.storage.get<true | PendingCounts>(STATS_D1_DIRTY_KEY)
+        : undefined,
+    ]);
+    const pending = dirty && dirty !== true ? dirty : undefined;
+    const storedUpdatedAt = pending?.updatedAt ?? stored?.updatedAt ?? 0;
     const d1UpdatedAt = fromD1?.updatedAt ?? 0;
     const snapshot = fromD1 && (!stored || d1UpdatedAt > storedUpdatedAt) ? fromD1 : stored;
 
@@ -175,17 +210,49 @@ export class OEMStatsDO {
           totalSyncedUsers: snapshot.totalSyncedUsers,
         });
       }
-      this.snapshot = snapshot;
-      this.counts = parseStatsCountsBase64(snapshot.counts, snapshot.pointCount);
+      const counts = parseStatsCountsBase64(snapshot.counts, snapshot.pointCount);
+      if (pending && snapshot === stored) {
+        for (const [index, value] of pending.values) {
+          counts[index] = value;
+        }
+        this.pending = pending;
+        this.snapshot = snapshotWithCounts(
+          {
+            markerIndexHash: stored.markerIndexHash,
+            pointCount: stored.pointCount,
+            totalSyncedUsers: pending.totalSyncedUsers,
+            updatedAt: pending.updatedAt,
+            sparseBase: true,
+          },
+          counts,
+        );
+      } else {
+        this.snapshot = snapshot;
+      }
+      this.counts = counts;
     }
     this.d1SnapshotChecked = true;
   }
 
   private async ensureMaintenanceAlarm(): Promise<void> {
-    const nextFlushAt = Date.now() + STATS_D1_FLUSH_ALARM_MS;
+    const now = Date.now();
+    const nextFlushAt = now + STATS_D1_FLUSH_ALARM_MS;
+    // The object owns its alarm. Only reuse a confirmed future wakeup that
+    // already meets this flush deadline. A failed set must allow a retry.
+    if (
+      this.scheduledAlarm !== undefined &&
+      this.scheduledAlarm > now &&
+      this.scheduledAlarm <= nextFlushAt
+    ) {
+      return;
+    }
+    this.scheduledAlarm = undefined;
     const currentAlarm = await this.state.storage.getAlarm();
     if (currentAlarm === null || currentAlarm > nextFlushAt) {
       await this.state.storage.setAlarm(nextFlushAt);
+      this.scheduledAlarm = nextFlushAt;
+    } else {
+      this.scheduledAlarm = currentAlarm;
     }
   }
 
@@ -213,7 +280,13 @@ export class OEMStatsDO {
   }
 
   private async flushSnapshotToD1IfDirty(): Promise<void> {
-    const dirty = await this.state.storage.get<boolean>(STATS_D1_DIRTY_KEY);
+    const dirty =
+      this.fullSnapshotDirty ||
+      this.pending ||
+      (await this.state.storage.get<true | PendingCounts>(STATS_D1_DIRTY_KEY));
+    // A failed flush can safely cause a redundant flag write. Never rely on
+    // the hint after a delete has been attempted.
+    this.fullSnapshotDirty = false;
     if (!dirty) {
       return;
     }
@@ -224,36 +297,71 @@ export class OEMStatsDO {
       return;
     }
 
-    await this.writeSnapshotToD1(this.snapshot);
+    const snapshot = this.snapshot;
+    await this.writeSnapshotToD1(snapshot);
+    if (this.pending) {
+      // Leave the overlay intact if either publication or compaction fails.
+      // Its values are absolute, so replaying them can never double count.
+      await this.state.storage.transaction(async (transaction) => {
+        await transaction.put(STATS_STORAGE_KEY, snapshot);
+        await transaction.delete(STATS_D1_DIRTY_KEY);
+      });
+      this.pending = undefined;
+      return;
+    }
     await this.state.storage.delete(STATS_D1_DIRTY_KEY);
   }
 
   private async cleanupExpiredReceipts(): Promise<number | null> {
     const now = Date.now();
-    const expiryEntries = await this.state.storage.list<number>({
-      prefix: STATS_EVENT_EXPIRY_KEY_PREFIX,
-      limit: STATS_RECEIPT_CLEANUP_LIMIT,
-    });
+    if (this.firstReceiptExpiry !== undefined && this.firstReceiptExpiry > now) {
+      return this.firstReceiptExpiry;
+    }
     const keysToDelete: string[] = [];
     let nextExpiry: number | null = null;
-
-    for (const key of expiryEntries.keys()) {
-      const expiresAt = parseReceiptExpiry(key);
-      if (expiresAt === null) {
-        keysToDelete.push(key);
-        continue;
+    // Probe one row after eviction. Widen only while draining a backlog.
+    let startAfter: string | undefined;
+    let remaining = STATS_RECEIPT_CLEANUP_LIMIT;
+    let limit = 1;
+    while (remaining > 0) {
+      const entries = await this.state.storage.list<number>({
+        prefix: STATS_EVENT_EXPIRY_KEY_PREFIX,
+        startAfter,
+        limit,
+      });
+      remaining -= entries.size;
+      for (const key of entries.keys()) {
+        startAfter = key;
+        const expiresAt = parseReceiptExpiry(key);
+        if (expiresAt === null) {
+          keysToDelete.push(key);
+          continue;
+        }
+        if (expiresAt > now) {
+          nextExpiry = expiresAt;
+          break;
+        }
+        keysToDelete.push(key, receiptKey(eventIdFromExpiryKey(key)));
       }
-      if (expiresAt > now) {
-        nextExpiry = expiresAt;
+      if (nextExpiry !== null || entries.size < limit) {
         break;
       }
-      keysToDelete.push(key, receiptKey(eventIdFromExpiryKey(key)));
+      limit = Math.min(remaining, limit * 4);
     }
 
-    if (keysToDelete.length > 0) {
+    if (keysToDelete.length > STORAGE_DELETE_KEY_LIMIT) {
+      // One receipt has two keys. Keep the whole cleanup atomic even when
+      // Durable Object storage requires multiple delete calls.
+      await this.state.storage.transaction(async (transaction) => {
+        for (let i = 0; i < keysToDelete.length; i += STORAGE_DELETE_KEY_LIMIT) {
+          await transaction.delete(keysToDelete.slice(i, i + STORAGE_DELETE_KEY_LIMIT));
+        }
+      });
+    } else if (keysToDelete.length > 0) {
       await this.state.storage.delete(keysToDelete);
     }
-    if (expiryEntries.size === STATS_RECEIPT_CLEANUP_LIMIT && nextExpiry === null) {
+    this.firstReceiptExpiry = nextExpiry ?? undefined;
+    if (remaining === 0 && nextExpiry === null) {
       return now + 1_000;
     }
     return nextExpiry;
@@ -304,18 +412,9 @@ export class OEMStatsDO {
     this.requireObjectManifestHash(markerIndexHash);
 
     await this.loadSnapshot(markerIndexHash);
-    const currentSnapshot = this.snapshot ?? {
-      markerIndexHash,
-      pointCount,
-      totalSyncedUsers: 0,
-      counts: buildStatsCountsBase64(new Uint32Array(pointCount)),
-      updatedAt: null,
-    };
-    const currentCounts = this.counts ?? new Uint32Array(pointCount);
-
     if (
-      currentSnapshot.markerIndexHash !== markerIndexHash ||
-      currentSnapshot.pointCount !== pointCount
+      this.snapshot &&
+      (this.snapshot.markerIndexHash !== markerIndexHash || this.snapshot.pointCount !== pointCount)
     ) {
       throw new ApiError(
         409,
@@ -324,62 +423,102 @@ export class OEMStatsDO {
       );
     }
 
-    const increments = Array.isArray(payload.increments) ? payload.increments : [];
-    const decrements = Array.isArray(payload.decrements) ? payload.decrements : [];
-    const nextCounts = new Uint32Array(currentCounts);
-    for (const index of increments) {
-      if (!Number.isInteger(index) || index < 0 || index >= pointCount) {
-        continue;
-      }
-      nextCounts[index] = (nextCounts[index] ?? 0) + 1;
-    }
-    for (const index of decrements) {
-      if (!Number.isInteger(index) || index < 0 || index >= pointCount) {
-        continue;
-      }
-      nextCounts[index] = Math.max(0, (nextCounts[index] ?? 0) - 1);
-    }
-
+    const totalSyncedUsers = this.snapshot?.totalSyncedUsers ?? 0;
     const appliedAt = nowTimestampMs();
-    const nextSnapshot: ProgressStatsSnapshot = {
-      markerIndexHash,
-      pointCount,
-      totalSyncedUsers: currentSnapshot.totalSyncedUsers + (payload.firstSync ? 1 : 0),
-      counts: buildStatsCountsBase64(nextCounts),
-      updatedAt: appliedAt,
-    };
-    let duplicate = false;
-    await this.state.storage.transaction(async (transaction) => {
-      const existingReceipt = await transaction.get<number>(receiptKey(eventId));
+    const receipt = receiptKey(eventId);
+    const applied = await this.state.storage.transaction(async (transaction) => {
+      const existingReceipt = await transaction.get<number>(receipt);
       if (existingReceipt !== undefined) {
-        duplicate = true;
-        return;
+        return null;
       }
-      await transaction.put(STATS_STORAGE_KEY, nextSnapshot);
-      await transaction.put(receiptKey(eventId), appliedAt);
-      await transaction.put(receiptExpiryKey(eventId, appliedAt), appliedAt);
-      await transaction.put(STATS_D1_DIRTY_KEY, true);
+      // Never mutate live counters or the pending overlay on rollback.
+      const increments = Array.isArray(payload.increments) ? payload.increments : [];
+      const decrements = Array.isArray(payload.decrements) ? payload.decrements : [];
+      const nextCounts = this.counts ? new Uint32Array(this.counts) : new Uint32Array(pointCount);
+      const sparse =
+        this.env.PROGRESS_STATS_DELTA_WRITES === "1" && pointCount >= MIN_SPARSE_POINTS;
+      const changes =
+        sparse &&
+        this.snapshot?.sparseBase &&
+        increments.length + decrements.length <= MAX_PENDING_COUNTERS
+          ? new Map(this.pending?.values)
+          : undefined;
+      for (const index of increments) {
+        if (!Number.isInteger(index) || index < 0 || index >= pointCount) {
+          continue;
+        }
+        nextCounts[index] = (nextCounts[index] ?? 0) + 1;
+        changes?.set(index, nextCounts[index]!);
+      }
+      for (const index of decrements) {
+        if (!Number.isInteger(index) || index < 0 || index >= pointCount) {
+          continue;
+        }
+        nextCounts[index] = Math.max(0, (nextCounts[index] ?? 0) - 1);
+        changes?.set(index, nextCounts[index]!);
+      }
+      const nextSnapshot = snapshotWithCounts(
+        {
+          markerIndexHash,
+          pointCount,
+          totalSyncedUsers: totalSyncedUsers + (payload.firstSync ? 1 : 0),
+          updatedAt: appliedAt,
+          ...(sparse ? { sparseBase: true } : {}),
+        },
+        nextCounts,
+      );
+      const pending =
+        changes && changes.size <= MAX_PENDING_COUNTERS
+          ? {
+              values: changes,
+              totalSyncedUsers: nextSnapshot.totalSyncedUsers,
+              updatedAt: appliedAt,
+            }
+          : undefined;
+      const writes: Record<string, unknown> = {
+        [receipt]: appliedAt,
+        [receiptExpiryKey(eventId, appliedAt)]: appliedAt,
+      };
+      if (pending || !this.fullSnapshotDirty) {
+        writes[STATS_D1_DIRTY_KEY] = pending ?? true;
+      }
+      if (!pending) {
+        writes[STATS_STORAGE_KEY] = nextSnapshot;
+      }
+      await transaction.put(writes);
+      return { nextCounts, nextSnapshot, pending };
     });
 
+    if (applied) {
+      // A scheduling error can cause a retry after storage has already committed.
+      this.snapshot = applied.nextSnapshot;
+      this.counts = applied.nextCounts;
+      this.pending = applied.pending;
+      this.fullSnapshotDirty = !applied.pending;
+      if (this.firstReceiptExpiry !== undefined) {
+        this.firstReceiptExpiry = Math.min(
+          this.firstReceiptExpiry,
+          appliedAt + STATS_RECEIPT_RETENTION_MS,
+        );
+      }
+    }
     await this.ensureMaintenanceAlarm();
-    if (duplicate) {
+    if (!applied) {
       console.warn("[progress][stats] duplicate event", { eventId, markerIndexHash });
       return jsonResponse({
         ok: true,
         idempotent: true,
         markerIndexHash,
-        totalSyncedUsers: currentSnapshot.totalSyncedUsers,
-        sampleSize: currentSnapshot.totalSyncedUsers,
+        totalSyncedUsers,
+        sampleSize: totalSyncedUsers,
       });
     }
 
-    this.snapshot = nextSnapshot;
-    this.counts = nextCounts;
     return jsonResponse({
       ok: true,
       markerIndexHash,
-      totalSyncedUsers: nextSnapshot.totalSyncedUsers,
-      sampleSize: nextSnapshot.totalSyncedUsers,
+      totalSyncedUsers: applied.nextSnapshot.totalSyncedUsers,
+      sampleSize: applied.nextSnapshot.totalSyncedUsers,
     });
   }
 }

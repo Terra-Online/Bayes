@@ -105,12 +105,36 @@ export function mapVoteValue(value: unknown): ViewerVoteValue {
   return 0;
 }
 
+// Both gallery projections need the same public author and counts, without
+// the moderation, attachment, thread or account fields of a SubmissionRecord.
+export function mapCountedImage(row: Record<string, unknown>) {
+  const flagCount = toCount(row.flag_count);
+  const status = mapStatus(row.status);
+  const uid = row.user_uid_number == null ? NaN : Number(row.user_uid_number);
+  const suffix = String(row.user_uid_suffix ?? "");
+  const nickname = String(row.user_nickname ?? "");
+  return {
+    id: String(row.id),
+    markerId: String(row.poi_id),
+    snapshotId: String(row.snapshot_id),
+    filePath: String(row.file_path ?? ""),
+    content: row.content === null ? null : String(row.content ?? ""),
+    author:
+      String(row.submitter_uid ?? "") && Number.isFinite(uid) && suffix && nickname
+        ? { nickname, publicUid: formatPublicUid(uid, suffix) }
+        : null,
+    status: status === "active" && flagCount > 0 ? ("flagged" as const) : status,
+    flagCount,
+    createdAt: String(row.created_at),
+  };
+}
+
 export function publicImageFromRow(
   row: Record<string, unknown>,
   assetBaseUrl: string,
   viewerUserId?: string,
 ): PublicSubmissionImage {
-  const submission = mapSubmission(row);
+  const submission = mapCountedImage(row);
   const filePath = submission.filePath ?? "";
   return {
     id: submission.id,
@@ -118,16 +142,10 @@ export function publicImageFromRow(
     snapshotId: submission.snapshotId,
     url: `${assetBaseUrl}/${filePath}`,
     content: submission.content,
-    author:
-      submission.submitter?.publicUid && submission.submitter.nickname
-        ? {
-            nickname: submission.submitter.nickname,
-            publicUid: submission.submitter.publicUid,
-          }
-        : null,
+    author: submission.author,
     status: submission.status,
     upvoteCount: toCount(row.upvote_count),
-    flagCount: toCount(row.flag_count),
+    flagCount: submission.flagCount,
     upvoted: viewerUserId ? Boolean(row.viewer_upvoted) : undefined,
     flagged: viewerUserId ? Boolean(row.viewer_flagged) : undefined,
     createdAt: submission.createdAt,
@@ -213,10 +231,8 @@ export function publicCommentFromRow(
 
 export function userCommentFromRow(row: Record<string, unknown>): UserSubmissionComment {
   const comment = publicCommentFromRow(row);
-  const submission = mapSubmission(row);
   return {
     ...comment,
-    snapshotId: submission.snapshotId,
     flagCount: toCount(row.flag_count),
     replies: undefined,
     replyCount: undefined,

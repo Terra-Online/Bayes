@@ -4,6 +4,83 @@ import { createTestDatabase } from "@/test/database/createTestDatabase";
 import { applyMigrations, migrations } from "@/test/database/migrations";
 import { insertUser } from "@/test/fixtures/users";
 
+import { captureCollection, readCollectionBitmaps } from "./progressCollection";
+
+it("caps inline bitmap bytes by rowid interval and falls back to the pinned revision for the rest", async () => {
+  const database = createTestDatabase();
+  const { db, sqlite } = database;
+  try {
+    const rows = [
+      [1, "earlier"],
+      [2, "boundary"],
+      [3, "a".repeat(1024)],
+      [5, "b".repeat(1025)],
+      [6, "字".repeat(342)],
+      [4098, "latest"],
+    ] as const;
+    const seed = sqlite.prepare(`UPDATE users SET rowid=?,progress_cloud_synced=1,
+      progress_version=1,progress_marker=? WHERE id=?`);
+    for (const [id, marker] of rows) {
+      insertUser(sqlite, { uid: "account-" + id, uid_number: 120000 + id });
+      seed.run(id, marker, "account-" + id);
+    }
+    const { accounts } = await captureCollection(db);
+    expect(accounts.map((account) => account.owner)).toEqual(rows.map(([id]) => id));
+    expect(accounts.map((account) => account.inline_marker)).toEqual([
+      null,
+      null,
+      "a".repeat(1024),
+      null,
+      null,
+      "latest",
+    ]);
+    sqlite.exec(`
+      INSERT INTO progress_snapshots(uid,version,marker_index_hash,marker,retained,source,total)
+      SELECT id,1,'hash',progress_marker,'[]','sync',1 FROM users;
+      UPDATE users SET progress_version=2,progress_marker='next';
+    `);
+    const fallback = await readCollectionBitmaps(
+      db,
+      accounts.filter((r) => r.inline_marker == null),
+    );
+    expect(accounts.map((r) => r.inline_marker ?? fallback.get(r.owner))).toEqual(
+      rows.map(([, marker]) => marker),
+    );
+  } finally {
+    database.close();
+  }
+});
+
+it("keeps sparse account positions and pinned revisions through an incomplete final block", async () => {
+  const database = createTestDatabase();
+  const { db, sqlite } = database;
+  try {
+    const seed = sqlite.prepare(`UPDATE users SET progress_cloud_synced=1,progress_version=1,
+      progress_marker=? WHERE id=?`);
+    for (let i = 0; i < 33; i++) {
+      insertUser(sqlite, { uid: "inactive-" + i, uid_number: 110000 + i });
+      insertUser(sqlite, { uid: "account-" + i, uid_number: 120000 + i });
+      seed.run("marker-" + i, "account-" + i);
+    }
+    const { accounts } = await captureCollection(db);
+    sqlite.exec(`
+      INSERT INTO progress_snapshots(uid,version,marker_index_hash,marker,retained,source,total)
+      SELECT id,1,'hash',progress_marker,'[]','sync',1 FROM users
+        WHERE id IN ('account-0','account-15','account-16','account-32');
+      UPDATE users SET progress_version=2,progress_marker='next'
+        WHERE id IN ('account-0','account-15','account-16','account-25','account-32');
+      DELETE FROM users WHERE id='account-19';
+    `);
+    const markers = await readCollectionBitmaps(db, accounts);
+    expect(accounts).toHaveLength(33);
+    expect(accounts.map((row) => markers.get(row.owner) ?? null)).toEqual(
+      Array.from({ length: 33 }, (_, i) => (i === 19 || i === 25 ? null : "marker-" + i)),
+    );
+  } finally {
+    database.close();
+  }
+});
+
 it("keeps old receipts, event-only exposures and untimed current memberships distinct on rollout", () => {
   const migration = "0048_progress_collection.sql";
   const database = createTestDatabase(migrations.filter((name) => name < migration));
