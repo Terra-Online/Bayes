@@ -49,7 +49,7 @@ export async function getUserRegistrationReport(db: D1Database): Promise<UserReg
              providerId,
              ROW_NUMBER() OVER (
                PARTITION BY userId
-               ORDER BY datetime(createdAt) ASC, id ASC
+               ORDER BY julianday(createdAt) ASC, id ASC
              ) AS account_rank
            FROM auth_accounts
          ),
