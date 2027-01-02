@@ -125,7 +125,7 @@ describe("administrator reports HTTP", () => {
     // ID; a newly created identity is already a registered user.
     for (const [id, uid, provider, at] of [
       ["github-first", "github-user", "github", "2026-09-02T10:00:00.000Z"],
-      ["discord-later", "github-user", "discord", "2026-09-05T10:00:00.000Z"],
+      ["discord-later", "github-user", "discord", "2026-09-02T10:00:00.050Z"],
       ["a-email", "email-user", "credential", "2026-09-02T11:00:00.000Z"],
       ["z-google", "email-user", "google", "2026-09-02T11:00:00.000Z"],
       ["new-account", "new-user", "discord", "2026-09-06T10:00:00.000Z"],
