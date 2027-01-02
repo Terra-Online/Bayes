@@ -168,6 +168,23 @@ it("skips uncollected events beyond fourteen days, includes the boundary, and re
   expect(await (await request("/sync", "POST")).json()).toMatchObject({ unread: { total: 2 } });
 });
 
+it("collects a committed like exactly once when the writer clock is slightly ahead", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const now = Date.now();
+  vi.setSystemTime(now + 50);
+  await setSubmissionVote(database.db, {
+    submissionId: "comment",
+    actor: { uid: "voter" } as AuthUser,
+    value: 1,
+  });
+  for (const time of [now, now + 100]) {
+    vi.setSystemTime(time);
+    const sync = await request("/sync", "POST");
+    expect(sync.status).toBe(200);
+    expect(await sync.json()).toMatchObject({ unread: { total: 1 } });
+  }
+});
+
 it("rolls projection and progress back together and retries after a failed batch", async () => {
   await setSubmissionVote(database.db, {
     submissionId: "comment",
