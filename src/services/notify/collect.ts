@@ -14,7 +14,8 @@ export async function collectNotifications(
 ): Promise<NotificationRecord[]> {
   const notifications: NotificationRecord[] = [];
   const completed = new Set<EventSource>();
-  // Capture heads before time: later commits remain beyond these heads for the next run.
+  // Only sequence numbers bound the end of the page. A writer's clock can be
+  // ahead of ours, and advancing past a filtered event would lose it forever.
   const heads = await getCollectionPositions(db, userId);
   const now = new Date().toISOString();
   const cutoff = new Date(Date.parse(now) - WINDOW_MS).toISOString();
@@ -29,14 +30,7 @@ export async function collectNotifications(
     const pending = positions.filter(
       (position) => !completed.has(position.source) && position.after < position.upper,
     );
-    const pages = await readNotificationFacts(
-      db,
-      userId,
-      pending,
-      cutoff,
-      now,
-      COLLECTION_LIMIT + 1,
-    );
+    const pages = await readNotificationFacts(db, userId, pending, cutoff, COLLECTION_LIMIT + 1);
     let conflict = false;
     for (const [index, position] of pending.entries()) {
       const facts = pages[index];

@@ -36,7 +36,6 @@ function prepareFacts(
   userId: string,
   position: CollectionPosition,
   since: string,
-  through: string,
   limit: number,
 ): D1PreparedStatement {
   const review = position.source === "review";
@@ -58,9 +57,9 @@ function prepareFacts(
        WHERE s.user_id=?1`;
   return db
     .prepare(`${query}
-      AND a.event_sequence>?2 AND a.event_sequence<=?3 AND a.created_at>=?4 AND a.created_at<=?5
-      ORDER BY a.event_sequence LIMIT ?6`)
-    .bind(userId, position.after, position.upper, since, through, limit);
+      AND a.event_sequence>?2 AND a.event_sequence<=?3 AND a.created_at>=?4
+      ORDER BY a.event_sequence LIMIT ?5`)
+    .bind(userId, position.after, position.upper, since, limit);
 }
 
 /** Read the user's finite source set in one round trip. */
@@ -69,7 +68,6 @@ export async function readNotificationFacts(
   userId: string,
   positions: CollectionPosition[],
   cutoff: string,
-  through: string,
   limit: number,
 ): Promise<NotificationFact[][]> {
   if (positions.length === 0) {
@@ -82,7 +80,6 @@ export async function readNotificationFacts(
         userId,
         position,
         position.enabledFrom > cutoff ? position.enabledFrom : cutoff,
-        through,
         limit,
       ),
     ),
